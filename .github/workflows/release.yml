@@ -590,6 +590,35 @@ jobs:
         with:
           persist-credentials: false
 
+      # The CLI README links docs/ with relative paths so GitHub (and PR
+      # previews) resolve them from the repository. PyPI cannot resolve relative
+      # links, so rewrite them to absolute URLs pinned to this release tag in the
+      # CI checkout before maturin embeds the README as the wheel's description.
+      - name: Pin CLI README Links to the Release Tag
+        shell: python
+        run: |
+          import os
+          import pathlib
+          import re
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          base = "crates/voyager-cli/docs/"
+          raw = f"https://raw.githubusercontent.com/{repo}/{tag}/{base}"
+          blob = f"https://github.com/{repo}/blob/{tag}/{base}"
+
+          readme = pathlib.Path("crates/voyager-cli/README.md")
+          text = readme.read_text(encoding="utf-8")
+          # Images first (served raw), then every other docs/ link (rendered pages).
+          text, images = re.subn(r"(!\[[^\]]*\]\()docs/", rf"\1{raw}", text)
+          text, links = re.subn(r"(\]\()docs/", rf"\1{blob}", text)
+          leftover = re.findall(r"\]\(\.?/?docs/", text)
+          if leftover:
+              sys.exit(f"ERROR: {len(leftover)} relative docs/ link(s) left in {readme}")
+          readme.write_text(text, encoding="utf-8")
+          print(f"Pinned {images} image(s) and {links} link(s) in {readme} to {tag}.")
+
       - name: Build CLI Wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:

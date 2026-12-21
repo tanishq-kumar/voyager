@@ -504,6 +504,45 @@ bench-ogm:
 bench-charts:
     uv run python scripts/generate_benchmark_charts.py
 
+# Record the CLI GIF gallery from the reproducible VHS tapes (requires vhs and ttyd on PATH)
+[unix]
+gifs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v vhs >/dev/null 2>&1; then
+        echo "error: vhs is required to record the GIF gallery." >&2
+        echo "Install vhs from https://github.com/charmbracelet/vhs#installation (for example: go install github.com/charmbracelet/vhs@latest) and put it on PATH." >&2
+        exit 1
+    fi
+    if ! command -v ttyd >/dev/null 2>&1; then
+        echo "error: ttyd is required by vhs to record the GIF gallery." >&2
+        echo "Install ttyd from https://github.com/tsl0922/ttyd#installation (for example: apt install ttyd or brew install ttyd) and put it on PATH." >&2
+        exit 1
+    fi
+    cargo build -p voyager-cli
+    export VOYAGER_BIN="${VOYAGER_BIN:-target/debug/voyager}"
+    export VOYAGER_PW="${VOYAGER_PW:-voyagerpass123}"
+    export TMPDIR="$PWD/target/gifs/tmp"
+    rm -rf target/gifs/tmp target/gifs/state target/gifs/out
+    mkdir -p "$TMPDIR" target/gifs/state target/gifs/out
+    tapes_dir=crates/voyager-cli/docs/tapes
+    python3 "$tapes_dir/gallery_fixtures.py" seed
+    trap 'python3 "$tapes_dir/gallery_fixtures.py" cleanup >/dev/null 2>&1 || true' EXIT
+    count=0
+    for tape in "$tapes_dir"/*.tape; do
+        echo "Recording $tape"
+        vhs "$tape"
+        gif="crates/voyager-cli/docs/gifs/$(basename "$tape" .tape).gif"
+        if command -v gifsicle >/dev/null 2>&1; then
+            gifsicle -O3 "$gif" -o "$TMPDIR/gifsicle.gif"
+            mv "$TMPDIR/gifsicle.gif" "$gif"
+        fi
+        count=$((count + 1))
+    done
+    python3 "$tapes_dir/gallery_fixtures.py" cleanup
+    trap - EXIT
+    echo "[PASS] Recorded $count GIFs into crates/voyager-cli/docs/gifs/"
+
 # Run complete benchmark suite, save JSON snapshot, and re-generate charts
 bench-all name="":
     uv run cargo bench --workspace

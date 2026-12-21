@@ -1,3 +1,9 @@
 # GitHub Linguist overrides: exclude benchmark artifacts, fixtures, and generated snapshots from language statistics
 benchmarks/** linguist-vendored
 benchmarks/** linguist-generated
+
+# Golden output files are compared byte for byte; keep LF on every platform
+crates/voyager-cli/tests/golden/** text eol=lf
+
+# GIF gallery recordings are binary
+*.gif binary

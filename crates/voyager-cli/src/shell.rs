@@ -6,7 +6,8 @@
 //! and syntax highlighting on top of that processor.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,9 @@ use reedline::{
     ColumnarMenu, Completer, EditCommand, EditMode, Editor, Emacs, FileBackedHistory, Highlighter,
     History, HistoryItem, HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, Menu,
     MenuBuilder, MenuEvent, MenuSettings, MouseClickMode, Painter, Prompt, PromptEditMode,
-    PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, SearchQuery,
-    Signal, Span, StyledText, Suggestion, ValidationResult, Validator, default_emacs_keybindings,
+    PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, SearchDirection,
+    SearchQuery, Signal, Span, StyledText, Suggestion, ValidationResult, Validator,
+    default_emacs_keybindings,
 };
 use serde_json::{Map, Value};
 use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
@@ -40,6 +42,11 @@ use crate::exec_cmd::{
     resolve_connection, resolve_post_connect_spec_engine, usage_error, write_sink,
 };
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text, write_stderr_line};
+
+/// Entities sampled per label or relationship type when the shell loads its
+/// schema for completion. Small enough to stay fast on large graphs while
+/// still discovering unindexed property keys.
+const SHELL_SCHEMA_SAMPLE_SIZE: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MetaGroup {
@@ -66,6 +73,23 @@ impl MetaGroup {
             Self::Transactions => "Transactions",
             Self::Output => "Output",
             Self::Session => "Session",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExpandedMode {
+    Off,
+    On,
+    Auto,
+}
+
+impl ExpandedMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Auto => "auto",
         }
     }
 }
@@ -186,6 +210,14 @@ const META_COMMANDS: &[MetaCommand] = &[
         group: MetaGroup::Output,
     },
     MetaCommand {
+        name: ":datatypes",
+        usage: ":datatypes [on|off]",
+        description: "Show or toggle the datatype row in interactive tables",
+        arguments: "Optional on or off (also true/false/1/0, case-insensitive); omit to show the current setting.",
+        aliases: &[],
+        group: MetaGroup::Output,
+    },
+    MetaCommand {
         name: ":limit",
         usage: ":limit [<n>|0]",
         description: "Show or set the row cap (0 disables it)",
@@ -212,8 +244,8 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":refresh",
         usage: ":refresh",
-        description: "Refresh schema autocomplete without scanning data",
-        arguments: "No arguments.",
+        description: "Refresh schema autocomplete with bounded sampling",
+        arguments: "No arguments. Reads catalog labels, constraints and indexes, then samples at most 100 entities per label or relationship type for property keys and endpoints: one sampling query per label and two per relationship type, each with LIMIT 100, run sequentially on connect and on :refresh.",
         aliases: &[],
         group: MetaGroup::Schema,
     },
@@ -231,6 +263,38 @@ const META_COMMANDS: &[MetaCommand] = &[
         description: "Leave the shell (rolls back an open transaction)",
         arguments: "No arguments.",
         aliases: &[":q"],
+        group: MetaGroup::Session,
+    },
+    MetaCommand {
+        name: ":describe",
+        usage: ":describe <label|:REL_TYPE>",
+        description: "Describe one label or relationship type from the cached schema",
+        arguments: "A node label, or a relationship type prefixed with a colon. Reads only the cached schema without querying the graph; the cached schema samples at most 100 entities per label or relationship type with one sampling query per label and two per relationship type, each with LIMIT 100, run sequentially on connect and on :refresh, and property types show `?` and relationship endpoints are empty when it has no observation for them.",
+        aliases: &[],
+        group: MetaGroup::Schema,
+    },
+    MetaCommand {
+        name: ":expanded",
+        usage: ":expanded [auto|on|off]",
+        description: "Show or toggle the expanded vertical record view",
+        arguments: "Optional auto, on or off (also true/false/1/0, case-insensitive); omit to show the current setting. The default is off; auto uses records only when the table does not fit the terminal width. Applies only to interactive colour table output; zero rows keep the normal header table, a label and type that do not fit put the value on the next line, and each record shows datatypes when they are on.",
+        aliases: &[],
+        group: MetaGroup::Output,
+    },
+    MetaCommand {
+        name: ":history",
+        usage: ":history [text|N]",
+        description: "List numbered history entries or matching entries",
+        arguments: "Optional text to match in history entries (case-insensitive), or a non-negative integer N for the last N distinct entries; omit to list every entry. Each distinct statement is listed once at its latest position. Read-only: it never changes the history and is not recorded.",
+        aliases: &[],
+        group: MetaGroup::Session,
+    },
+    MetaCommand {
+        name: ":rerun",
+        usage: ":rerun <N>",
+        description: "Load a history entry into the prompt for editing",
+        arguments: "One absolute history position N; loads the entry at that chronological position into the prompt without executing it, restoring multiline entries with their newlines. Positions hidden by `:history` dedupe also load, and `:rerun` itself is not recorded.",
+        aliases: &[],
         group: MetaGroup::Session,
     },
 ];
@@ -281,6 +345,7 @@ pub(crate) struct ShellReply {
     pub(crate) stderr: String,
     pub(crate) stderr_dim: String,
     pub(crate) quit: bool,
+    pub(crate) prefill: Option<String>,
 }
 
 impl ShellReply {
@@ -313,6 +378,11 @@ impl ShellReply {
 
     fn error(error: &Failure) -> Self {
         Self::default().stderr(format_shell_failure(error))
+    }
+
+    fn prefill(mut self, text: impl Into<String>) -> Self {
+        self.prefill = Some(text.into());
+        self
     }
 }
 
@@ -365,6 +435,7 @@ fn format_shell_failure(error: &Failure) -> String {
 struct LastResult {
     columns: Vec<String>,
     rows: Vec<Vec<voyager_drivers::ResultValue>>,
+    column_hints: Vec<voyager_drivers::value::ColumnHint>,
     statement: String,
 }
 
@@ -667,6 +738,7 @@ enum ShellCommand {
     Labels,
     Rels,
     Indexes,
+    Describe(String),
     Profile,
     Format(Option<String>),
     Params(Option<String>),
@@ -676,6 +748,10 @@ enum ShellCommand {
     Compile(String),
     Explain { analyze: bool, query: String },
     Timing(Option<String>),
+    Datatypes(Option<String>),
+    Expanded(Option<String>),
+    History(Option<String>),
+    Rerun(String),
     Limit(Option<String>),
     AutoRefresh(Option<String>),
     Export(String),
@@ -710,6 +786,7 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
         Some(":labels") => no_argument(name, rest, ShellCommand::Labels),
         Some(":rels") => no_argument(name, rest, ShellCommand::Rels),
         Some(":indexes") => no_argument(name, rest, ShellCommand::Indexes),
+        Some(":describe") => ShellCommand::Describe(rest.to_string()),
         Some(":profile") => no_argument(name, rest, ShellCommand::Profile),
         Some(":format") => ShellCommand::Format(nonempty(rest)),
         Some(":params") => ShellCommand::Params(nonempty(rest)),
@@ -735,6 +812,10 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
             }
         }
         Some(":timing") => ShellCommand::Timing(nonempty(rest)),
+        Some(":datatypes") => ShellCommand::Datatypes(nonempty(rest)),
+        Some(":expanded") => ShellCommand::Expanded(nonempty(rest)),
+        Some(":history") => ShellCommand::History(nonempty(rest)),
+        Some(":rerun") => ShellCommand::Rerun(rest.to_string()),
         Some(":limit") => ShellCommand::Limit(nonempty(rest)),
         Some(":auto-refresh") => ShellCommand::AutoRefresh(nonempty(rest)),
         Some(":export") => ShellCommand::Export(rest.to_string()),
@@ -772,12 +853,23 @@ fn parse_toggle_arg(value: &str) -> Option<bool> {
     }
 }
 
-/// Completion candidates derived from catalog introspection (no data scan).
+fn parse_expanded_arg(value: &str) -> Option<ExpandedMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(ExpandedMode::Auto),
+        "on" | "true" | "1" => Some(ExpandedMode::On),
+        "off" | "false" | "0" => Some(ExpandedMode::Off),
+        _ => None,
+    }
+}
+
+/// Completion candidates derived from catalog introspection and its bounded
+/// property sample.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionData {
     pub(crate) labels: Vec<String>,
     pub(crate) relationship_types: Vec<String>,
     pub(crate) properties: Vec<String>,
+    pub(crate) label_properties: BTreeMap<String, Vec<String>>,
     pub(crate) meta_commands: Vec<String>,
     pub(crate) params: Vec<String>,
     pub(crate) keywords: Vec<String>,
@@ -788,10 +880,20 @@ impl CompletionData {
         let mut labels = BTreeSet::new();
         let mut relationships = BTreeSet::new();
         let mut properties = BTreeSet::new();
+        let mut label_properties: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for node in &schema.nodes {
             labels.extend(node.labels.iter().cloned());
             labels.insert(node.name.clone());
             properties.extend(node.properties.keys().cloned());
+            for label in node.labels.iter().chain(std::iter::once(&node.name)) {
+                if label.is_empty() {
+                    continue;
+                }
+                label_properties
+                    .entry(label.clone())
+                    .or_default()
+                    .extend(node.properties.keys().cloned());
+            }
         }
         for relationship in &schema.relationships {
             relationships.insert(relationship.type_name.clone());
@@ -808,6 +910,10 @@ impl CompletionData {
             labels: labels.into_iter().collect(),
             relationship_types: relationships.into_iter().collect(),
             properties: properties.into_iter().collect(),
+            label_properties: label_properties
+                .into_iter()
+                .map(|(label, properties)| (label, properties.into_iter().collect()))
+                .collect(),
             meta_commands: META_COMMANDS
                 .iter()
                 .map(|command| command.name.to_string())
@@ -851,7 +957,8 @@ impl CompletionData {
 fn meta_arg_options(name: &str) -> &'static [&'static str] {
     match name {
         ":format" => &["table", "json", "jsonl", "csv"],
-        ":timing" | ":auto-refresh" => &["on", "off"],
+        ":timing" | ":auto-refresh" | ":datatypes" => &["on", "off"],
+        ":expanded" => &["auto", "on", "off"],
         _ => &[],
     }
 }
@@ -867,13 +974,13 @@ pub(super) fn is_meta_line(line: &str) -> bool {
     !line.contains('\n') && line.trim_start().starts_with(':')
 }
 
-fn meta_line_has_suggestions(line: &str) -> bool {
+fn meta_line_has_suggestions(line: &str, data: &CompletionData) -> bool {
     if !is_meta_line(line) {
         return false;
     }
     let trimmed = line.trim_start();
     if trimmed.contains(char::is_whitespace) {
-        meta_arg_has_suggestions(trimmed)
+        meta_arg_has_suggestions(trimmed, data)
     } else {
         meta_name_match_count(trimmed) > 0
     }
@@ -884,12 +991,28 @@ fn help_arg_matches(prefix: &str) -> impl Iterator<Item = &'static MetaCommand> 
     META_COMMANDS.iter().filter(move |command| {
         let raw = command.name.to_ascii_lowercase();
         let bare = raw.trim_start_matches(':');
-        (raw.starts_with(&prefix) && raw.len() > prefix.len())
-            || (bare.starts_with(&prefix) && bare.len() > prefix.len())
+        raw.starts_with(&prefix) || bare.starts_with(&prefix)
     })
 }
 
-fn meta_arg_has_suggestions(trimmed: &str) -> bool {
+/// Splits a single-token meta argument, returning the token and its byte offset.
+fn meta_arg_token(rest_trimmed: &str) -> Option<(&str, usize)> {
+    if rest_trimmed.is_empty()
+        || rest_trimmed
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+        || rest_trimmed.split_whitespace().count() > 1
+    {
+        return None;
+    }
+    Some(match rest_trimmed.rsplit_once(char::is_whitespace) {
+        Some((_, last)) => (last, rest_trimmed.len() - last.len()),
+        None => (rest_trimmed, 0),
+    })
+}
+
+fn meta_arg_has_suggestions(trimmed: &str, data: &CompletionData) -> bool {
     let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
         return false;
     };
@@ -901,15 +1024,19 @@ fn meta_arg_has_suggestions(trimmed: &str) -> bool {
         if rest_trimmed.is_empty() {
             return true;
         }
-        if rest_trimmed
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-            || rest_trimmed.split_whitespace().count() > 1
-        {
+        let Some((token, _)) = meta_arg_token(rest_trimmed) else {
             return false;
+        };
+        return help_arg_matches(token).next().is_some();
+    }
+    if command.name == ":describe" {
+        if rest_trimmed.is_empty() {
+            return true;
         }
-        return help_arg_matches(rest_trimmed).next().is_some();
+        let Some((token, _)) = meta_arg_token(rest_trimmed) else {
+            return false;
+        };
+        return describe_arg_has_suggestions(token, data);
     }
     let options = meta_arg_options(command.name);
     if options.is_empty() {
@@ -918,22 +1045,13 @@ fn meta_arg_has_suggestions(trimmed: &str) -> bool {
     if rest_trimmed.is_empty() {
         return true;
     }
-    if rest_trimmed
-        .chars()
-        .next_back()
-        .is_some_and(char::is_whitespace)
-        || rest_trimmed.split_whitespace().count() > 1
-    {
+    let Some((token, _)) = meta_arg_token(rest_trimmed) else {
         return false;
-    }
-    let (_, token) = match rest_trimmed.rsplit_once(char::is_whitespace) {
-        Some((before, last)) => (before, last),
-        None => ("", rest_trimmed),
     };
     let prefix = token.to_ascii_lowercase();
     options.iter().any(|option| {
         let lower = option.to_ascii_lowercase();
-        lower.starts_with(&prefix) && lower.len() > prefix.len()
+        lower.starts_with(&prefix)
     })
 }
 
@@ -969,6 +1087,235 @@ struct CompletionContext {
     start: usize,
     prefix: String,
     kind: CompletionKind,
+    preferred_labels: Vec<String>,
+}
+
+fn token_ident_text(token: Token, line: &str) -> Option<String> {
+    match token.kind {
+        TokenKind::Ident => Some(token.text(line).to_string()),
+        TokenKind::QuotedIdent => {
+            let raw = token.text(line);
+            let (delim, inner) = if let Some(inner) = raw
+                .strip_prefix('`')
+                .and_then(|text| text.strip_suffix('`'))
+            {
+                ('`', inner)
+            } else {
+                let inner = raw
+                    .strip_prefix('"')
+                    .and_then(|text| text.strip_suffix('"'))?;
+                ('"', inner)
+            };
+            Some(inner.replace(&format!("{delim}{delim}"), &delim.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Finds the positive labels bound to the variable before the dot in the
+/// current statement, for example `n:Person` in `MATCH (n:Person) RETURN n.`.
+/// Label expressions (`n:A|B`, `n:(A|B)`, `n:A&B`, `n:A:B`) contribute their
+/// positive labels; negated labels are ignored and an alias or an expression
+/// this parser does not understand falls back to the global property list.
+fn property_scope_labels(line: &str, tokens: &[Token], boundary: usize) -> Vec<String> {
+    let mut statement = tokens
+        .iter()
+        .copied()
+        .filter(|token| !token.is_trivia() && token.span.as_range().end <= boundary)
+        .collect::<Vec<_>>();
+    if let Some(last_semicolon) = statement
+        .iter()
+        .rposition(|token| token.kind == TokenKind::Semicolon)
+    {
+        statement.drain(..=last_semicolon);
+    }
+    let Some(dot_index) = statement
+        .iter()
+        .rposition(|token| token.kind == TokenKind::Dot)
+    else {
+        return Vec::new();
+    };
+    if dot_index == 0 || dot_index + 1 != statement.len() {
+        return Vec::new();
+    }
+    let Some(variable) = token_ident_text(statement[dot_index - 1], line) else {
+        return Vec::new();
+    };
+    let before_dot = &statement[..dot_index - 1];
+    if has_variable_alias(line, before_dot, &variable) {
+        return Vec::new();
+    }
+    let mut enclosing = Vec::with_capacity(before_dot.len());
+    let mut stack: Vec<(TokenKind, usize)> = Vec::new();
+    for (index, token) in before_dot.iter().enumerate() {
+        enclosing.push(stack.last().copied());
+        match token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                stack.push((token.kind, index));
+            }
+            TokenKind::RParen
+                if stack
+                    .last()
+                    .is_some_and(|(kind, _)| *kind == TokenKind::LParen) =>
+            {
+                stack.pop();
+            }
+            TokenKind::RBracket
+                if stack
+                    .last()
+                    .is_some_and(|(kind, _)| *kind == TokenKind::LBracket) =>
+            {
+                stack.pop();
+            }
+            TokenKind::RBrace
+                if stack
+                    .last()
+                    .is_some_and(|(kind, _)| *kind == TokenKind::LBrace) =>
+            {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut labels = Vec::new();
+    let mut index = 0usize;
+    while index + 2 < before_dot.len() {
+        if token_ident_text(before_dot[index], line).as_deref() == Some(variable.as_str())
+            && before_dot[index + 1].kind == TokenKind::Colon
+        {
+            let inside_map = enclosing[index].is_some_and(|(kind, _)| kind == TokenKind::LBrace);
+            if inside_map {
+                index += 1;
+                continue;
+            }
+            let negated = is_keyword_at(line, before_dot, index as isize - 1, "NOT")
+                || enclosing[index].is_some_and(|(kind, open)| {
+                    kind == TokenKind::LParen
+                        && is_keyword_at(line, before_dot, open as isize - 1, "NOT")
+                });
+            let mut cursor = index + 2;
+            if parse_label_expression(line, before_dot, &mut cursor, negated, &mut labels).is_none()
+                || leaves_label_expression_operator(before_dot.get(cursor).copied())
+            {
+                return Vec::new();
+            }
+            index = cursor;
+            continue;
+        }
+        index += 1;
+    }
+    labels
+}
+
+fn is_keyword_at(line: &str, tokens: &[Token], index: isize, keyword: &str) -> bool {
+    if index < 0 {
+        return false;
+    }
+    tokens.get(index as usize).is_some_and(|token| {
+        token.kind == TokenKind::Ident && token.text(line).eq_ignore_ascii_case(keyword)
+    })
+}
+
+fn has_variable_alias(line: &str, tokens: &[Token], variable: &str) -> bool {
+    tokens.windows(2).any(|pair| {
+        pair[0].kind == TokenKind::Ident
+            && pair[0].text(line).eq_ignore_ascii_case("AS")
+            && token_ident_text(pair[1], line).as_deref() == Some(variable)
+    })
+}
+
+fn leaves_label_expression_operator(token: Option<Token>) -> bool {
+    token.is_some_and(|token| {
+        matches!(
+            token.kind,
+            TokenKind::Pipe
+                | TokenKind::PipePipe
+                | TokenKind::Amp
+                | TokenKind::AmpAmp
+                | TokenKind::Colon
+                | TokenKind::ColonColon
+                | TokenKind::Bang
+        )
+    })
+}
+
+fn parse_label_expression(
+    line: &str,
+    tokens: &[Token],
+    cursor: &mut usize,
+    negated: bool,
+    labels: &mut Vec<String>,
+) -> Option<()> {
+    parse_label_term(line, tokens, cursor, negated, labels)?;
+    while tokens
+        .get(*cursor)
+        .is_some_and(|token| token.kind == TokenKind::Pipe)
+    {
+        *cursor += 1;
+        if tokens
+            .get(*cursor)
+            .is_some_and(|token| token.kind == TokenKind::Colon)
+        {
+            *cursor += 1;
+        }
+        parse_label_term(line, tokens, cursor, negated, labels)?;
+    }
+    Some(())
+}
+
+fn parse_label_term(
+    line: &str,
+    tokens: &[Token],
+    cursor: &mut usize,
+    negated: bool,
+    labels: &mut Vec<String>,
+) -> Option<()> {
+    parse_label_factor(line, tokens, cursor, negated, labels)?;
+    while tokens
+        .get(*cursor)
+        .is_some_and(|token| matches!(token.kind, TokenKind::Amp | TokenKind::Colon))
+    {
+        *cursor += 1;
+        parse_label_factor(line, tokens, cursor, negated, labels)?;
+    }
+    Some(())
+}
+
+fn parse_label_factor(
+    line: &str,
+    tokens: &[Token],
+    cursor: &mut usize,
+    negated: bool,
+    labels: &mut Vec<String>,
+) -> Option<()> {
+    let token = *tokens.get(*cursor)?;
+    match token.kind {
+        TokenKind::Bang => {
+            *cursor += 1;
+            parse_label_factor(line, tokens, cursor, !negated, labels)
+        }
+        TokenKind::LParen => {
+            *cursor += 1;
+            parse_label_expression(line, tokens, cursor, negated, labels)?;
+            if tokens
+                .get(*cursor)
+                .is_some_and(|token| token.kind == TokenKind::RParen)
+            {
+                *cursor += 1;
+                Some(())
+            } else {
+                None
+            }
+        }
+        _ => {
+            let label = token_ident_text(token, line)?;
+            *cursor += 1;
+            if !negated {
+                labels.push(label);
+            }
+            Some(())
+        }
+    }
 }
 
 fn clamp_boundary(line: &str, pos: usize) -> usize {
@@ -1107,10 +1454,16 @@ fn query_completion_context(
     } else {
         line[start..pos].to_string()
     };
+    let preferred_labels = if kind == CompletionKind::Properties {
+        property_scope_labels(line, &tokens, boundary)
+    } else {
+        Vec::new()
+    };
     Some(CompletionContext {
         start,
         prefix,
         kind,
+        preferred_labels,
     })
 }
 
@@ -1125,7 +1478,7 @@ impl ShellCompleter {
     }
 }
 
-fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
+fn complete_meta(before: &str, pos: usize, data: &CompletionData) -> Vec<Suggestion> {
     let trimmed = before.trim_start();
     let lead = before.len() - trimmed.len();
     if let Some((name, rest)) = trimmed.split_once(char::is_whitespace) {
@@ -1147,17 +1500,8 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
                     })
                     .collect();
             }
-            if rest_trimmed
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace)
-                || rest_trimmed.split_whitespace().count() > 1
-            {
+            let Some((token, token_offset)) = meta_arg_token(rest_trimmed) else {
                 return Vec::new();
-            }
-            let (token, token_offset) = match rest_trimmed.rsplit_once(char::is_whitespace) {
-                Some((_, last)) => (last, rest_trimmed.len() - last.len()),
-                None => (rest_trimmed, 0),
             };
             let start = lead + arg_offset + token_offset;
             return help_arg_matches(token)
@@ -1168,6 +1512,57 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
                     ..Suggestion::default()
                 })
                 .collect();
+        }
+        if command.name == ":describe" {
+            let matches_prefix = |candidate: &str, prefix: &str| {
+                let lower = candidate.to_ascii_lowercase();
+                lower.starts_with(prefix)
+            };
+            if rest_trimmed.is_empty() {
+                let start = lead + arg_offset;
+                let mut suggestions = Vec::new();
+                for label in &data.labels {
+                    suggestions.push(Suggestion {
+                        value: label.clone(),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+                for rel_type in &data.relationship_types {
+                    suggestions.push(Suggestion {
+                        value: format!(":{rel_type}"),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+                return suggestions;
+            }
+            let Some((token, token_offset)) = meta_arg_token(rest_trimmed) else {
+                return Vec::new();
+            };
+            let start = lead + arg_offset + token_offset;
+            let prefix = token.to_ascii_lowercase();
+            let mut suggestions = Vec::new();
+            for label in &data.labels {
+                if matches_prefix(label, &prefix) {
+                    suggestions.push(Suggestion {
+                        value: label.clone(),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+            }
+            for rel_type in &data.relationship_types {
+                let value = format!(":{rel_type}");
+                if matches_prefix(&value, &prefix) {
+                    suggestions.push(Suggestion {
+                        value,
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+            }
+            return suggestions;
         }
         let options = meta_arg_options(command.name);
         if options.is_empty() {
@@ -1184,17 +1579,8 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
                 })
                 .collect();
         }
-        if rest_trimmed
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-            || rest_trimmed.split_whitespace().count() > 1
-        {
+        let Some((token, token_offset)) = meta_arg_token(rest_trimmed) else {
             return Vec::new();
-        }
-        let (token, token_offset) = match rest_trimmed.rsplit_once(char::is_whitespace) {
-            Some((_, last)) => (last, rest_trimmed.len() - last.len()),
-            None => (rest_trimmed, 0),
         };
         let start = lead + arg_offset + token_offset;
         let prefix = token.to_ascii_lowercase();
@@ -1202,7 +1588,7 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
             .iter()
             .filter(|option| {
                 let lower = option.to_ascii_lowercase();
-                lower.starts_with(&prefix) && lower.len() > prefix.len()
+                lower.starts_with(&prefix)
             })
             .map(|option| Suggestion {
                 value: (*option).to_string(),
@@ -1235,7 +1621,7 @@ impl Completer for ShellCompleter {
         if !before.contains('\n') {
             let trimmed = before.trim_start();
             if trimmed.starts_with(':') {
-                return complete_meta(before, pos);
+                return complete_meta(before, pos, &data);
             }
         }
         let dialect = *self
@@ -1269,8 +1655,25 @@ impl Completer for ShellCompleter {
                 }
             }
             CompletionKind::Properties => {
-                for candidate in data.properties.iter().filter(|c| starts(c)) {
-                    push(candidate.clone(), None, false);
+                let scoped = if context.preferred_labels.is_empty() {
+                    None
+                } else {
+                    let mut scoped = BTreeSet::new();
+                    for label in &context.preferred_labels {
+                        if let Some(properties) = data.label_properties.get(label) {
+                            scoped.extend(properties.iter().cloned());
+                        }
+                    }
+                    (!scoped.is_empty()).then(|| scoped.into_iter().collect::<Vec<_>>())
+                };
+                if let Some(scoped) = scoped {
+                    for candidate in scoped.iter().filter(|c| starts(c)) {
+                        push(candidate.clone(), None, false);
+                    }
+                } else {
+                    for candidate in data.properties.iter().filter(|c| starts(c)) {
+                        push(candidate.clone(), None, false);
+                    }
                 }
             }
             CompletionKind::Params => {
@@ -1504,13 +1907,17 @@ fn command_valid_without_argument(command: &ShellCommand) -> bool {
         ShellCommand::Format(argument)
         | ShellCommand::Params(argument)
         | ShellCommand::Timing(argument)
+        | ShellCommand::Datatypes(argument)
+        | ShellCommand::Expanded(argument)
+        | ShellCommand::History(argument)
         | ShellCommand::Limit(argument)
         | ShellCommand::AutoRefresh(argument)
         | ShellCommand::Help(argument) => argument.is_none(),
         ShellCommand::Explain { analyze, query } => !analyze && query.is_empty(),
-        ShellCommand::Compile(argument) | ShellCommand::Export(argument) => {
-            !argument.trim().is_empty()
-        }
+        ShellCommand::Compile(argument)
+        | ShellCommand::Export(argument)
+        | ShellCommand::Describe(argument)
+        | ShellCommand::Rerun(argument) => !argument.trim().is_empty(),
         ShellCommand::Usage(_) | ShellCommand::Unknown(_) => false,
     }
 }
@@ -1526,15 +1933,47 @@ fn meta_line_has_empty_argument(line: &str) -> bool {
     meta_command(name).is_some() && rest.trim().is_empty()
 }
 
-fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
-    if !is_meta_line(line) {
+fn meta_line_hides_menu_selection(line: &str) -> bool {
+    if !meta_line_has_empty_argument(line) {
+        return false;
+    }
+    parse_command(line)
+        .as_ref()
+        .is_some_and(command_valid_without_argument)
+}
+
+fn describe_arg_is_exact(target: &str, data: &CompletionData) -> bool {
+    if let Some(rel_type) = target.strip_prefix(':') {
+        !rel_type.is_empty()
+            && data
+                .relationship_types
+                .iter()
+                .any(|candidate| candidate == rel_type)
+    } else {
+        data.labels.iter().any(|candidate| candidate == target)
+    }
+}
+
+fn describe_arg_has_suggestions(target: &str, data: &CompletionData) -> bool {
+    let prefix = target.to_ascii_lowercase();
+    data.labels
+        .iter()
+        .any(|candidate| candidate.to_ascii_lowercase().starts_with(&prefix))
+        || data.relationship_types.iter().any(|rel_type| {
+            format!(":{rel_type}")
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+        })
+}
+
+fn meta_line_submits_complete(line: &str, selection_moved: bool, data: &CompletionData) -> bool {
+    if !is_meta_line(line) || selection_moved {
         return false;
     }
     if meta_line_has_empty_argument(line) {
-        return !selection_moved
-            && parse_command(line)
-                .as_ref()
-                .is_some_and(command_valid_without_argument);
+        return parse_command(line)
+            .as_ref()
+            .is_some_and(command_valid_without_argument);
     }
     if line.ends_with(char::is_whitespace) {
         return false;
@@ -1542,9 +1981,10 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
     match parse_command(line) {
         None | Some(ShellCommand::Unknown(_)) | Some(ShellCommand::Usage(_)) => false,
         Some(ShellCommand::Format(Some(value))) => format_from_name(&value).is_some(),
-        Some(ShellCommand::Timing(Some(value))) | Some(ShellCommand::AutoRefresh(Some(value))) => {
-            parse_toggle_arg(&value).is_some()
-        }
+        Some(ShellCommand::Timing(Some(value)))
+        | Some(ShellCommand::AutoRefresh(Some(value)))
+        | Some(ShellCommand::Datatypes(Some(value))) => parse_toggle_arg(&value).is_some(),
+        Some(ShellCommand::Expanded(Some(value))) => parse_expanded_arg(&value).is_some(),
         Some(ShellCommand::Help(Some(target))) => {
             let normalized = if target.starts_with(':') {
                 target
@@ -1553,6 +1993,12 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
             };
             meta_command(&normalized).is_some()
         }
+        Some(ShellCommand::Describe(argument)) => {
+            let argument = argument.trim();
+            argument.is_empty()
+                || describe_arg_is_exact(argument, data)
+                || !describe_arg_has_suggestions(argument, data)
+        }
         Some(_) => true,
     }
 }
@@ -1560,6 +2006,7 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
 struct ShellEditMode {
     inner: Emacs,
     tracker: Arc<Mutex<LineTracker>>,
+    completion: Arc<RwLock<CompletionData>>,
 }
 
 impl EditMode for ShellEditMode {
@@ -1575,7 +2022,15 @@ impl EditMode for ShellEditMode {
             let meta = is_meta_line(&line_before);
             let menu_selection = tracker.active_menu.is_some();
             let selection_moved = menu_selection && tracker.menu_selection_moved;
-            let submit = meta && meta_line_submits_complete(&line_before, selection_moved);
+            let submit = if meta {
+                let data = self
+                    .completion
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                meta_line_submits_complete(&line_before, selection_moved, &data)
+            } else {
+                false
+            };
             tracker.pending = None;
             if submit {
                 return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
@@ -1605,6 +2060,22 @@ impl EditMode for ShellEditMode {
         }
         if meta_before && is_tab_menu_request(&parsed) {
             tracker.pending = None;
+            let trimmed = line_before.trim_start();
+            let opens_arguments =
+                !trimmed.contains(char::is_whitespace) && meta_command(trimmed).is_some() && {
+                    let data = self
+                        .completion
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    meta_line_has_suggestions(&format!("{trimmed} "), &data)
+                };
+            if opens_arguments {
+                return ReedlineEvent::Multiple(vec![
+                    ReedlineEvent::Esc,
+                    ReedlineEvent::Edit(vec![EditCommand::InsertChar(' ')]),
+                    ReedlineEvent::Menu(SOFT_MENU.to_string()),
+                ]);
+            }
             return ReedlineEvent::Multiple(vec![
                 parsed,
                 ReedlineEvent::Menu(SOFT_MENU.to_string()),
@@ -1648,13 +2119,16 @@ struct CompletionMenu {
     soft: bool,
     auto_accept_on_activate: bool,
     visible: bool,
+    selection_style_hidden: bool,
     skip_quick_enter: Cell<bool>,
     tracker: Arc<Mutex<LineTracker>>,
+    completion: Arc<RwLock<CompletionData>>,
 }
 
 impl CompletionMenu {
     fn new(
         tracker: Arc<Mutex<LineTracker>>,
+        completion: Arc<RwLock<CompletionData>>,
         name: &'static str,
         soft: bool,
         auto_accept_on_activate: bool,
@@ -1665,8 +2139,10 @@ impl CompletionMenu {
             soft,
             auto_accept_on_activate,
             visible: false,
+            selection_style_hidden: false,
             skip_quick_enter: Cell::new(false),
             tracker,
+            completion,
         }
     }
 
@@ -1678,10 +2154,37 @@ impl CompletionMenu {
             .set_menu_active(self.name, active);
     }
 
+    fn set_selection_style_hidden(&mut self, hidden: bool) {
+        if self.selection_style_hidden == hidden {
+            return;
+        }
+        self.selection_style_hidden = hidden;
+        let menu = std::mem::take(&mut self.inner);
+        self.inner = if hidden {
+            menu.with_selected_text_style(Style::default())
+                .with_selected_match_text_style(Style::default().underline())
+        } else {
+            menu.with_selected_text_style(Color::Green.bold().reverse())
+                .with_selected_match_text_style(Color::Green.bold().reverse().underline())
+        };
+    }
+
+    fn sync_selection_style(&mut self, line: &str) {
+        let hidden = {
+            let tracker = self
+                .tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !tracker.menu_selection_moved && meta_line_hides_menu_selection(line)
+        };
+        self.set_selection_style_hidden(hidden);
+    }
+
     fn apply_visibility(&mut self, line: &str) {
         let has_values = !self.inner.get_values().is_empty();
         self.visible = has_values && (!self.soft || is_meta_line(line));
         self.sync_menu_state();
+        self.sync_selection_style(line);
     }
 
     fn current_line(&self) -> String {
@@ -1704,7 +2207,11 @@ impl Menu for CompletionMenu {
         }
         let line = self.current_line();
         if is_meta_line(&line) {
-            if meta_line_has_suggestions(&line) {
+            let data = self
+                .completion
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if meta_line_has_suggestions(&line, &data) {
                 "| "
             } else {
                 "> "
@@ -2156,7 +2663,7 @@ pub(crate) fn should_record_history(line: &str) -> bool {
     }
     if matches!(
         line.split_whitespace().next().unwrap_or(""),
-        ":quit" | ":q" | ":exit"
+        ":quit" | ":q" | ":exit" | ":history" | ":rerun"
     ) {
         return false;
     }
@@ -2236,6 +2743,107 @@ impl History for FilteredHistory {
 
     fn session(&self) -> Option<HistorySessionId> {
         self.inner.session()
+    }
+}
+
+/// Shared handle used by both the line editor and the `:history` command.
+#[derive(Clone)]
+struct SharedHistory {
+    inner: Arc<Mutex<FilteredHistory>>,
+}
+
+impl SharedHistory {
+    fn new(inner: FilteredHistory) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    fn in_memory() -> Self {
+        Self::new(FilteredHistory {
+            inner: FileBackedHistory::new(1000).unwrap_or_else(|_| FileBackedHistory::default()),
+        })
+    }
+
+    fn entries_chronological(&self) -> reedline::Result<Vec<String>> {
+        let history = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(history
+            .search(SearchQuery::everything(SearchDirection::Forward, None))?
+            .into_iter()
+            .map(|item| item.command_line)
+            .collect())
+    }
+}
+
+impl History for SharedHistory {
+    fn save(&mut self, h: HistoryItem) -> reedline::Result<HistoryItem> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .save(h)
+    }
+
+    fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load(id)
+    }
+
+    fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .count(query)
+    }
+
+    fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .search(query)
+    }
+
+    fn update(
+        &mut self,
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> reedline::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update(id, updater)
+    }
+
+    fn clear(&mut self) -> reedline::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear()
+    }
+
+    fn delete(&mut self, h: HistoryItemId) -> reedline::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .delete(h)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync()
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session()
     }
 }
 
@@ -2325,6 +2933,8 @@ pub(crate) struct ShellSession {
     limit: Option<u64>,
     timeout: Option<Duration>,
     timing: bool,
+    datatypes: bool,
+    expanded: ExpandedMode,
     auto_refresh: bool,
     auto_refresh_hint_shown: bool,
     pending_auto_refresh: bool,
@@ -2335,6 +2945,7 @@ pub(crate) struct ShellSession {
     schema_unavailable_hint: Option<&'static str>,
     completion: Arc<RwLock<CompletionData>>,
     last_result: Option<LastResult>,
+    history: SharedHistory,
     buffer: StatementBuffer,
     dialect: DialectConfig,
     shared_dialect: Arc<RwLock<DialectConfig>>,
@@ -2395,6 +3006,7 @@ impl ShellSession {
         let auto_refresh = args
             .auto_refresh_override()
             .unwrap_or(resolved.cfg.shell.auto_refresh);
+        let datatypes = resolved.cfg.shell.datatypes;
         let auto_refresh_requested = auto_refresh;
         let initial_completion = CompletionData {
             meta_commands: META_COMMANDS
@@ -2414,6 +3026,8 @@ impl ShellSession {
             limit,
             timeout,
             timing: false,
+            datatypes,
+            expanded: ExpandedMode::Off,
             auto_refresh,
             auto_refresh_hint_shown: false,
             pending_auto_refresh: false,
@@ -2424,6 +3038,7 @@ impl ShellSession {
             schema_unavailable_hint: None,
             completion: Arc::new(RwLock::new(initial_completion)),
             last_result: None,
+            history: SharedHistory::in_memory(),
             buffer: StatementBuffer::new(dialect),
             dialect,
             shared_dialect,
@@ -2630,6 +3245,7 @@ impl ShellSession {
         let edit_mode = ShellEditMode {
             inner: Emacs::new(keybindings),
             tracker: tracker.clone(),
+            completion: self.completion.clone(),
         };
         let mut editor = Reedline::create()
             .with_completer(Box::new(ShellCompleter::new(
@@ -2637,13 +3253,31 @@ impl ShellSession {
                 self.shared_dialect.clone(),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), COMPLETION_MENU, false, true),
+                CompletionMenu::new(
+                    tracker.clone(),
+                    self.completion.clone(),
+                    COMPLETION_MENU,
+                    false,
+                    true,
+                ),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), OFFER_MENU, false, false),
+                CompletionMenu::new(
+                    tracker.clone(),
+                    self.completion.clone(),
+                    OFFER_MENU,
+                    false,
+                    false,
+                ),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), SOFT_MENU, true, false),
+                CompletionMenu::new(
+                    tracker.clone(),
+                    self.completion.clone(),
+                    SOFT_MENU,
+                    true,
+                    false,
+                ),
             )))
             .with_edit_mode(Box::new(edit_mode))
             .with_quick_completions(true)
@@ -2676,7 +3310,7 @@ impl ShellSession {
         if let Some(path) = &history_path {
             match create_history(path) {
                 Ok(history) => {
-                    editor = editor.with_history(Box::new(FilteredHistory { inner: history }));
+                    self.history = SharedHistory::new(FilteredHistory { inner: history });
                 }
                 Err(error) => {
                     self.out.warn(&format!(
@@ -2686,6 +3320,7 @@ impl ShellSession {
                 }
             }
         }
+        editor = editor.with_history(Box::new(self.history.clone()));
         loop {
             let prompt = ShellPrompt {
                 label: self.prompt_label(),
@@ -2698,6 +3333,12 @@ impl ShellSession {
                     let reply = self.submit_line(&line).await;
                     let quit = reply.quit;
                     self.emit(&reply);
+                    if let Some(text) = reply.prefill {
+                        editor.run_edit_commands(&[
+                            EditCommand::Clear,
+                            EditCommand::InsertString(text),
+                        ]);
+                    }
                     if quit {
                         break;
                     }
@@ -2802,6 +3443,7 @@ impl ShellSession {
                 }
                 Err(error) => ShellReply::error(&error),
             },
+            ShellCommand::Describe(target) => self.describe_command(&target).await,
             ShellCommand::Profile => ShellReply::default().stdout(self.profile_text()),
             ShellCommand::Format(format) => match format {
                 None => {
@@ -2841,6 +3483,39 @@ impl ShellSession {
                     if self.timing { "on" } else { "off" }
                 ))
             }
+            ShellCommand::Datatypes(value) => {
+                match value.as_deref() {
+                    None => {}
+                    Some(value) => match parse_toggle_arg(value) {
+                        Some(desired) => self.datatypes = desired,
+                        None => {
+                            return ShellReply::error(&usage_error(format!(
+                                "datatypes expects on or off, not `{value}`"
+                            )));
+                        }
+                    },
+                }
+                ShellReply::default().stdout(format!(
+                    "datatypes: {}\n",
+                    if self.datatypes { "on" } else { "off" }
+                ))
+            }
+            ShellCommand::Expanded(value) => {
+                match value.as_deref() {
+                    None => {}
+                    Some(value) => match parse_expanded_arg(value) {
+                        Some(desired) => self.expanded = desired,
+                        None => {
+                            return ShellReply::error(&usage_error(format!(
+                                "expanded expects auto, on or off, not `{value}`"
+                            )));
+                        }
+                    },
+                }
+                ShellReply::default().stdout(format!("expanded: {}\n", self.expanded.name()))
+            }
+            ShellCommand::History(argument) => self.history_command(argument),
+            ShellCommand::Rerun(argument) => self.rerun_command(&argument),
             ShellCommand::AutoRefresh(value) => {
                 let desired = match value.as_deref() {
                     None => None,
@@ -2975,6 +3650,10 @@ impl ShellSession {
             if self.auto_refresh { "on" } else { "off" }
         ));
         text.push_str(&format!(
+            "datatypes: {}\n",
+            if self.datatypes { "on" } else { "off" }
+        ));
+        text.push_str(&format!(
             "limit: {}\n",
             self.limit
                 .map(|limit| limit.to_string())
@@ -2991,6 +3670,90 @@ impl ShellSession {
             if self.tx.is_some() { "open" } else { "none" }
         ));
         text
+    }
+
+    fn history_entries(&self) -> Result<Vec<String>, Failure> {
+        self.history.entries_chronological().map_err(|error| {
+            Failure::new(
+                voyager_ogm::ErrorCode::IoError,
+                format!("cannot read shell history: {error}"),
+            )
+            .with_command("shell")
+        })
+    }
+
+    fn history_command(&self, argument: Option<String>) -> ShellReply {
+        let entries = match self.history_entries() {
+            Ok(entries) => entries,
+            Err(error) => return ShellReply::error(&error),
+        };
+        let mut latest: HashMap<&str, usize> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            latest.insert(entry.as_str(), index);
+        }
+        let mut distinct: Vec<(usize, &String)> = latest
+            .into_values()
+            .map(|index| (index, &entries[index]))
+            .collect();
+        distinct.sort_unstable_by_key(|(index, _)| *index);
+        let selected: Vec<(usize, &String)> = match argument.as_deref() {
+            None => distinct,
+            Some(selector) => match selector.parse::<usize>() {
+                Ok(limit) => {
+                    let skip = distinct.len().saturating_sub(limit);
+                    distinct.into_iter().skip(skip).collect()
+                }
+                Err(_) => {
+                    let needle = selector.to_lowercase();
+                    distinct
+                        .into_iter()
+                        .filter(|(_, entry)| entry.to_lowercase().contains(&needle))
+                        .collect()
+                }
+            },
+        };
+        let mut out = String::new();
+        for (index, entry) in selected {
+            let _ = writeln!(
+                out,
+                "{}: {}",
+                index + 1,
+                sanitize_terminal_text(entry, true)
+            );
+        }
+        ShellReply::default().stdout(out)
+    }
+
+    fn rerun_command(&self, argument: &str) -> ShellReply {
+        let argument = argument.trim();
+        if argument.is_empty() {
+            return ShellReply::error(&usage_error(
+                "rerun expects one history entry number; type :history for the numbers",
+            ));
+        }
+        let number = match argument.parse::<usize>() {
+            Ok(number) if number > 0 => number,
+            _ => {
+                return ShellReply::error(&usage_error(format!(
+                    "rerun expects a positive history entry number, not `{argument}`"
+                )));
+            }
+        };
+        let entries = match self.history_entries() {
+            Ok(entries) => entries,
+            Err(error) => return ShellReply::error(&error),
+        };
+        let Some(entry) = number.checked_sub(1).and_then(|index| entries.get(index)) else {
+            let available = if entries.is_empty() {
+                "history has no entries".to_string()
+            } else {
+                format!("1..={}", entries.len())
+            };
+            return ShellReply::error(&usage_error(format!(
+                "history entry {number} is out of range ({available}); type :history for the numbers"
+            )));
+        };
+        ShellReply::default().prefill(entry.clone())
     }
 
     fn params_command(&mut self, text: Option<String>) -> ShellReply {
@@ -3336,36 +4099,55 @@ impl ShellSession {
                 return reply;
             }
         };
+        let server_time_reported = result.server_time_reported();
         let summary = result.summary.clone();
+        let column_hints = result.column_hints.clone();
         let columns = result.columns.clone();
         let rows = result
             .result_rows
             .map(|rows| std::sync::Arc::try_unwrap(rows).unwrap_or_else(|rows| (*rows).clone()))
             .unwrap_or_default();
+        let mut last_result = LastResult {
+            columns,
+            rows,
+            column_hints,
+            statement: statement.to_string(),
+        };
         self.out.clear_warnings();
         let rendered =
             if self.format == QueryFormat::Table && render::interactive_table_enabled(self.out()) {
-                render_shell_table(
+                render_shell_table_with_options(
                     self.out(),
-                    &columns,
-                    &rows,
+                    &last_result.columns,
+                    &last_result.rows,
+                    &last_result.column_hints,
+                    ShellTableOptions {
+                        datatypes: self.datatypes,
+                        expanded: self.expanded,
+                    },
                     self.limit,
                     render::terminal_width(),
                 )
             } else {
-                render_buffered_rows(&columns, &rows, self.format, self.limit, self.out()).text
+                render_buffered_rows(
+                    &last_result.columns,
+                    &last_result.rows,
+                    self.format,
+                    self.limit,
+                    self.out(),
+                )
+                .text
             };
         let mut reply = ShellReply::default().stdout(rendered);
-        let mut stored_rows = rows;
         if let Some(max_rows) = self.limit.and_then(|limit| usize::try_from(limit).ok()) {
-            stored_rows.truncate(max_rows);
+            last_result.rows.truncate(max_rows);
         }
-        let row_count = stored_rows.len();
+        let row_count = last_result.rows.len();
         if self.format == QueryFormat::Table && !self.out.settings().quiet {
             let timing_ms = self
                 .timing
                 .then(|| started.elapsed().as_secs_f64() * 1000.0);
-            let footer = format_footer(row_count, &summary, timing_ms);
+            let footer = format_footer(row_count, &summary, timing_ms, server_time_reported);
             let styled = self.out.style_stdout(StyleRole::Dim, &footer);
             reply = reply.stdout(format!("{styled}\n"));
         } else if self.timing {
@@ -3374,11 +4156,7 @@ impl ShellSession {
                 started.elapsed().as_secs_f64() * 1000.0
             ));
         }
-        self.last_result = Some(LastResult {
-            columns,
-            rows: stored_rows,
-            statement: statement.to_string(),
-        });
+        self.last_result = Some(last_result);
         if should_reload_standard_conforming_strings(statement, self.dialect()) {
             self.reload_standard_conforming_strings().await;
         }
@@ -3428,6 +4206,55 @@ impl ShellSession {
         &self.out
     }
 
+    async fn describe_command(&mut self, target: &str) -> ShellReply {
+        let target = target.trim();
+        if target.is_empty() {
+            return ShellReply::error(&usage_error(":describe expects a label or :REL_TYPE"));
+        }
+        let (is_relationship, name) = match target.strip_prefix(':') {
+            Some(name) => (true, name.trim()),
+            None => (false, target),
+        };
+        if name.is_empty() {
+            return ShellReply::error(&usage_error(
+                ":describe expects a relationship type after `:`",
+            ));
+        }
+        let schema = match self.ensure_schema().await {
+            Ok(schema) => schema.clone(),
+            Err(error) => {
+                if self.schema_unavailable.is_some() {
+                    let code = self.schema_unavailable_code.unwrap_or(error.error_code);
+                    let message = if code == voyager_ogm::ErrorCode::UnsupportedFeature {
+                        ":describe is unavailable: schema introspection is not supported by this engine"
+                            .to_string()
+                    } else {
+                        format!(
+                            ":describe is unavailable: {}",
+                            self.schema_unavailable.as_deref().unwrap_or(&error.message)
+                        )
+                    };
+                    return ShellReply::error(&Failure::new(code, message).with_command("shell"));
+                }
+                return ShellReply::error(&error);
+            }
+        };
+        let rendered = if is_relationship {
+            render::describe_relationship(&schema, name)
+        } else {
+            render::describe_label(&schema, name)
+        };
+        match rendered {
+            Some(text) => ShellReply::default().stdout(text),
+            None if is_relationship => ShellReply::error(&usage_error(format!(
+                "unknown relationship type `:{name}`; type :rels to list relationship types"
+            ))),
+            None => ShellReply::error(&usage_error(format!(
+                "unknown label `{name}`; type :labels to list labels"
+            ))),
+        }
+    }
+
     async fn ensure_schema(&mut self) -> Result<&GraphSchema, Failure> {
         if self.schema.is_none() {
             self.refresh_schema().await?;
@@ -3463,7 +4290,9 @@ impl ShellSession {
         }
         let schema = match voyager_drivers::introspect::introspect(
             &self.resolved.parsed,
-            &IntrospectOptions { sample_size: 0 },
+            &IntrospectOptions {
+                sample_size: SHELL_SCHEMA_SAMPLE_SIZE,
+            },
         )
         .await
         {
@@ -3612,6 +4441,7 @@ fn format_footer(
     rows: usize,
     summary: &voyager_drivers::QuerySummary,
     timing_ms: Option<f64>,
+    server_time_reported: bool,
 ) -> String {
     let mut parts = vec![if rows == 1 {
         "1 row".to_string()
@@ -3634,7 +4464,16 @@ fn format_footer(
         }
     }
     if let Some(timing) = timing_ms {
-        parts.push(format!("time: {timing:.3} ms"));
+        if server_time_reported {
+            let server = if summary.execution_time_ms > 0 {
+                format!("{} ms", summary.execution_time_ms)
+            } else {
+                "<1 ms".to_string()
+            };
+            parts.push(format!("time: {timing:.3} ms (server: {server})"));
+        } else {
+            parts.push(format!("time: {timing:.3} ms"));
+        }
     }
     parts.join(" | ")
 }
@@ -3702,13 +4541,46 @@ fn format_from_name(name: &str) -> Option<QueryFormat> {
         })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShellTableOptions {
+    datatypes: bool,
+    expanded: ExpandedMode,
+}
+
+#[cfg(test)]
 fn render_shell_table(
     out: &OutputWriter,
     columns: &[String],
     rows: &[Vec<voyager_drivers::ResultValue>],
+    column_hints: &[voyager_drivers::value::ColumnHint],
+    datatypes: bool,
     cap: Option<u64>,
     width: usize,
 ) -> String {
+    render_shell_table_with_options(
+        out,
+        columns,
+        rows,
+        column_hints,
+        ShellTableOptions {
+            datatypes,
+            expanded: ExpandedMode::Off,
+        },
+        cap,
+        width,
+    )
+}
+
+fn render_shell_table_with_options(
+    out: &OutputWriter,
+    columns: &[String],
+    rows: &[Vec<voyager_drivers::ResultValue>],
+    column_hints: &[voyager_drivers::value::ColumnHint],
+    options: ShellTableOptions,
+    cap: Option<u64>,
+    width: usize,
+) -> String {
+    let datatypes = options.datatypes;
     let mut seen = BTreeSet::new();
     let mut renamed = false;
     for column in columns {
@@ -3730,7 +4602,29 @@ fn render_shell_table(
         .iter()
         .map(|row| row.iter().map(render::interactive_cell).collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    let rendered = render::render_interactive_table(out, &headers, &cells, width);
+    let types = datatypes.then(|| render::derive_column_types(columns.len(), rows, column_hints));
+    let render_normal = || {
+        if let Some(types) = &types {
+            render::render_interactive_table_with_types(out, &headers, types, &cells, width)
+        } else {
+            render::render_interactive_table(out, &headers, &cells, width)
+        }
+    };
+    let rendered = match options.expanded {
+        ExpandedMode::Off => render_normal().text,
+        ExpandedMode::On if !emitted.is_empty() => {
+            render::render_expanded_records(out, &headers, types.as_deref(), &cells, width)
+        }
+        ExpandedMode::On => render_normal().text,
+        ExpandedMode::Auto => {
+            let normal = render_normal();
+            if !emitted.is_empty() && normal.truncated {
+                render::render_expanded_records(out, &headers, types.as_deref(), &cells, width)
+            } else {
+                normal.text
+            }
+        }
+    };
     if truncated_limit {
         out.warn_coded(
             "ROW_LIMIT_REACHED",
@@ -3740,5 +4634,5 @@ fn render_shell_table(
             ),
         );
     }
-    rendered.text
+    rendered
 }

@@ -7,11 +7,20 @@ use std::io::{Read as _, Write as _};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 fn run_in_pty(args: &[&str], set: &[(&str, &str)], remove: &[&str]) -> (i32, Vec<u8>) {
+    run_in_pty_sized(args, set, remove, 160)
+}
+
+fn run_in_pty_sized(
+    args: &[&str],
+    set: &[(&str, &str)],
+    remove: &[&str],
+    cols: u16,
+) -> (i32, Vec<u8>) {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
             rows: 40,
-            cols: 160,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })
@@ -467,6 +476,136 @@ fn errors_multiline_example_stays_inside_the_table() {
                 || line.starts_with('└')
                 || line.starts_with('│'),
             "line escaped the table: {line:?}"
+        );
+    }
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[test]
+fn exec_table_fits_narrow_tty_and_keeps_noninteractive_and_no_color_bytes() {
+    use std::process::Command;
+    use unicode_width::UnicodeWidthStr as _;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build stub runtime");
+    let stub = runtime
+        .block_on(voyager_drivers::BoltStubServer::start())
+        .expect("start Bolt stub");
+    let uri = format!("bolt://neo4j:test@{}", stub.addr());
+    let args = ["exec", "--uri", &uri, "RETURN 1 AS n", "--format", "table"];
+
+    let (code, bytes) = run_in_pty_sized(&args, &[], &[], 12);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
+    let plain = strip_ansi(&String::from_utf8_lossy(&bytes));
+    assert!(
+        plain.contains('…'),
+        "narrow exec table was not clipped: {plain}"
+    );
+    assert!(plain.contains("cells trunc"), "missing hint: {plain}");
+    for line in plain.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            line.width() <= 12,
+            "narrow exec line overflowed ({} > 12): {line:?}",
+            line.width()
+        );
+    }
+
+    for (label, extra_args, env) in [
+        ("non-interactive", vec!["--non-interactive"], Vec::new()),
+        ("NO_COLOR", Vec::new(), vec![("NO_COLOR", "1")]),
+    ] {
+        let mut run_args = args.to_vec();
+        run_args.extend(extra_args);
+        let (code, bytes) = run_in_pty_sized(&run_args, &env, &[], 12);
+        assert_eq!(code, 0, "{label}: {}", String::from_utf8_lossy(&bytes));
+        let plain = strip_ansi(&String::from_utf8_lossy(&bytes));
+        assert!(plain.contains("Alice"), "{label} lost full cell: {plain}");
+        assert!(!plain.contains('…'), "{label} was clipped: {plain}");
+        assert!(!plain.contains("cells truncated"), "{label} hint: {plain}");
+    }
+
+    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pty-home");
+    std::fs::create_dir_all(&home).expect("create pty home");
+    let output = Command::new(env!("CARGO_BIN_EXE_voyager"))
+        .args(args)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("COLUMNS", "12")
+        .env_remove("NO_COLOR")
+        .env_remove("CI")
+        .env_remove("VOYAGER_URI")
+        .env_remove("VOYAGER_PROFILE")
+        .env_remove("VOYAGER_DIALECT")
+        .output()
+        .expect("run piped exec");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "name   age\nAlice  30\nBob    25\n",
+        "piped exec output changed"
+    );
+}
+
+#[test]
+fn errors_tables_fit_narrow_tty() {
+    use unicode_width::UnicodeWidthStr as _;
+
+    let (code, bytes) = run_in_pty_sized(&["errors"], &[], &[], 40);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
+    let plain = strip_ansi(&String::from_utf8_lossy(&bytes));
+    assert!(
+        plain.contains('…'),
+        "narrow errors table was not clipped: {plain}"
+    );
+    assert!(plain.contains("cells truncated"), "missing hint: {plain}");
+    for line in plain.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            line.width() <= 40,
+            "narrow errors line overflowed ({} > 40): {line:?}",
+            line.width()
+        );
+    }
+
+    let (code, bytes) = run_in_pty_sized(&["errors", "FMT_CHECK_FAILED"], &[], &[], 40);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
+    let plain = strip_ansi(&String::from_utf8_lossy(&bytes));
+    assert!(
+        plain.contains('…'),
+        "narrow errors detail was not clipped: {plain}"
+    );
+    assert!(
+        plain.contains("cells truncated"),
+        "missing detail hint: {plain}"
+    );
+    for line in plain.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            line.width() <= 40,
+            "narrow errors detail overflowed ({} > 40): {line:?}",
+            line.width()
         );
     }
 }

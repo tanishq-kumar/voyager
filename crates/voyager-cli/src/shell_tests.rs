@@ -908,6 +908,14 @@ fn every_meta_command_is_parsed() {
     assert_eq!(parse_command(":labels"), Some(ShellCommand::Labels));
     assert_eq!(parse_command(":rels"), Some(ShellCommand::Rels));
     assert_eq!(parse_command(":indexes"), Some(ShellCommand::Indexes));
+    assert_eq!(
+        parse_command(":describe Person"),
+        Some(ShellCommand::Describe("Person".into()))
+    );
+    assert_eq!(
+        parse_command(":describe :KNOWS"),
+        Some(ShellCommand::Describe(":KNOWS".into()))
+    );
     assert_eq!(parse_command(":profile"), Some(ShellCommand::Profile));
     assert_eq!(
         parse_command(":format json"),
@@ -962,6 +970,31 @@ fn every_meta_command_is_parsed() {
         Some(ShellCommand::Timing(Some("on".into())))
     );
     assert_eq!(
+        parse_command(":datatypes off"),
+        Some(ShellCommand::Datatypes(Some("off".into())))
+    );
+    assert_eq!(
+        parse_command(":expanded"),
+        Some(ShellCommand::Expanded(None))
+    );
+    assert_eq!(
+        parse_command(":expanded auto"),
+        Some(ShellCommand::Expanded(Some("auto".into())))
+    );
+    assert_eq!(parse_command(":history"), Some(ShellCommand::History(None)));
+    assert_eq!(
+        parse_command(":history RETURN"),
+        Some(ShellCommand::History(Some("RETURN".into())))
+    );
+    assert_eq!(
+        parse_command(":rerun"),
+        Some(ShellCommand::Rerun(String::new()))
+    );
+    assert_eq!(
+        parse_command(":rerun 2"),
+        Some(ShellCommand::Rerun("2".into()))
+    );
+    assert_eq!(
         parse_command(":limit 0"),
         Some(ShellCommand::Limit(Some("0".into())))
     );
@@ -1007,6 +1040,9 @@ fn filtered_history_keeps_multiline_statements_as_one_entry_and_drops_credential
             .save(HistoryItem::from_command_line(entry))
             .expect("save history item");
     }
+    history
+        .save(HistoryItem::from_command_line(":history"))
+        .expect("save ignored history command");
     let entries = history
         .search(SearchQuery::everything(SearchDirection::Forward, None))
         .expect("search history");
@@ -1039,6 +1075,10 @@ fn history_filter_drops_credentials_but_keeps_queries() {
     assert!(!should_record_history(":params {\"key\": \"x\"}"));
     assert!(!should_record_history(":quit"));
     assert!(!should_record_history(":exit"));
+    assert!(!should_record_history(":history"));
+    assert!(!should_record_history(":history RETURN"));
+    assert!(!should_record_history(":rerun"));
+    assert!(!should_record_history(":rerun 2"));
     assert!(!should_record_history("  "));
 }
 
@@ -1084,6 +1124,7 @@ fn completion_candidates_include_schema_and_meta_commands() {
         labels: vec!["Person".into(), "Company".into()],
         relationship_types: vec!["WORKS_AT".into()],
         properties: vec!["name".into(), "age".into()],
+        label_properties: BTreeMap::new(),
         meta_commands: META_COMMANDS
             .iter()
             .map(|item| item.name.to_string())
@@ -1103,6 +1144,7 @@ fn completer_returns_a_suggestion_span_and_value() {
         labels: vec!["Person".into()],
         relationship_types: Vec::new(),
         properties: vec!["name".into()],
+        label_properties: BTreeMap::new(),
         meta_commands: META_COMMANDS
             .iter()
             .map(|item| item.name.to_string())
@@ -1129,6 +1171,7 @@ fn completer_suppresses_query_completions_inside_quoted_or_comment_tokens() {
         labels: vec!["Person".into()],
         relationship_types: Vec::new(),
         properties: vec!["name".into()],
+        label_properties: BTreeMap::new(),
         meta_commands: META_COMMANDS
             .iter()
             .map(|item| item.name.to_string())
@@ -1171,6 +1214,7 @@ fn completer_suppresses_query_completions_inside_quoted_or_comment_tokens() {
             labels: vec!["Person".into()],
             relationship_types: Vec::new(),
             properties: Vec::new(),
+            label_properties: BTreeMap::new(),
             meta_commands: META_COMMANDS
                 .iter()
                 .map(|item| item.name.to_string())
@@ -1188,6 +1232,10 @@ fn completion_fixture() -> CompletionData {
         labels: vec!["Person".into(), "Company".into()],
         relationship_types: vec!["WORKS_AT".into(), "KNOWS".into()],
         properties: vec!["name".into(), "age".into()],
+        label_properties: BTreeMap::from([
+            ("Person".to_string(), vec!["name".into(), "age".into()]),
+            ("Company".to_string(), vec!["name".into()]),
+        ]),
         meta_commands: META_COMMANDS
             .iter()
             .map(|command| command.name.to_string())
@@ -1228,6 +1276,13 @@ fn suggestions_complete_meta_commands_with_descriptions() {
         timing[0].description.as_deref(),
         Some("Show or toggle per-query timing")
     );
+    let rerun = completer.complete(":rer", 4);
+    assert_eq!(rerun.len(), 1);
+    assert_eq!(rerun[0].value, ":rerun");
+    assert_eq!(
+        rerun[0].description.as_deref(),
+        Some("Load a history entry into the prompt for editing")
+    );
     assert!(completer.complete(":zzz", 4).is_empty());
 
     let exact = completer.complete(":help", 5);
@@ -1249,6 +1304,7 @@ fn suggestions_complete_meta_commands_with_descriptions() {
 
 #[test]
 fn complete_meta_lines_submit_without_accepting_a_suggestion() {
+    let data = completion_fixture();
     for line in [
         ":help",
         ":quit",
@@ -1265,9 +1321,20 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":params ",
         ":limit ",
         ":explain ",
+        ":describe",
+        ":describe Person",
+        ":describe :KNOWS",
+        ":describe Missing",
+        ":expanded",
+        ":expanded on",
+        ":expanded auto",
+        ":expanded off",
+        ":history",
+        ":history 2",
+        ":history MATCH",
     ] {
         assert!(
-            meta_line_submits_complete(line, false),
+            meta_line_submits_complete(line, false, &data),
             "{line:?} should submit on Enter"
         );
     }
@@ -1275,21 +1342,66 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":he",
         ":format j",
         ":timing o",
+        ":expanded a",
         ":help bogus",
         ":zz",
         ":compile ",
         ":export ",
+        ":describe ",
+        ":describe Pe",
         "RETURN 1;",
     ] {
         assert!(
-            !meta_line_submits_complete(line, false),
+            !meta_line_submits_complete(line, false, &data),
             "{line:?} should accept the highlighted suggestion or submit normally"
         );
     }
-    for line in [":help ", ":timing ", ":format ", ":auto-refresh "] {
+    for line in [
+        ":help ",
+        ":timing ",
+        ":format ",
+        ":auto-refresh ",
+        ":format json",
+        ":describe Person",
+    ] {
         assert!(
-            !meta_line_submits_complete(line, true),
+            !meta_line_submits_complete(line, true, &data),
             "{line:?} should accept the selected argument after menu navigation"
+        );
+    }
+}
+
+#[test]
+fn meta_menu_hides_selection_only_for_optional_empty_arguments() {
+    for line in [
+        ":help ",
+        ":timing ",
+        ":format ",
+        ":auto-refresh ",
+        ":expanded ",
+        ":datatypes ",
+        ":history ",
+        ":explain ",
+        ":q ",
+    ] {
+        assert!(
+            meta_line_hides_menu_selection(line),
+            "{line:?} should draw no selection until the menu is navigated"
+        );
+    }
+    for line in [
+        ":help",
+        ":format j",
+        ":timing o",
+        ":describe ",
+        ":compile ",
+        ":export ",
+        ":describe Pe",
+        "RETURN 1;",
+    ] {
+        assert!(
+            !meta_line_hides_menu_selection(line),
+            "{line:?} should keep the highlighted first suggestion"
         );
     }
 }
@@ -1342,6 +1454,14 @@ fn suggestions_complete_meta_command_arguments() {
             .collect::<Vec<_>>(),
         vec!["on", "off"]
     );
+    let datatypes = completer.complete(":datatypes ", ":datatypes ".len());
+    assert_eq!(
+        datatypes
+            .iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["on", "off"]
+    );
     assert!(
         completer
             .complete(":timing maybe", ":timing maybe".len())
@@ -1364,6 +1484,157 @@ fn suggestions_complete_meta_command_arguments() {
             .complete(":timing on ", ":timing on ".len())
             .is_empty()
     );
+}
+
+#[test]
+fn describe_completion_suggests_labels_and_relationship_types() {
+    let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
+    let all = completer.complete(":describe ", ":describe ".len());
+    assert_eq!(
+        all.iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Person", "Company", ":WORKS_AT", ":KNOWS"]
+    );
+    assert!(all.iter().all(|suggestion| suggestion.span.start == 10));
+    let labels = completer.complete(":describe Per", ":describe Per".len());
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].value, "Person");
+    let relationships = completer.complete(":describe :K", ":describe :K".len());
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(relationships[0].value, ":KNOWS");
+    assert!(
+        completer
+            .complete(":describe Person ", ":describe Person ".len())
+            .is_empty()
+    );
+    let exact_label = completer.complete(":describe Person", ":describe Person".len());
+    assert_eq!(exact_label.len(), 1);
+    assert_eq!(exact_label[0].value, "Person");
+    let exact_relationship = completer.complete(":describe :KNOWS", ":describe :KNOWS".len());
+    assert_eq!(exact_relationship.len(), 1);
+    assert_eq!(exact_relationship[0].value, ":KNOWS");
+    let data = completion_fixture();
+    assert!(meta_arg_has_suggestions(":describe ", &data));
+    assert!(meta_arg_has_suggestions(":describe Per", &data));
+    assert!(meta_arg_has_suggestions(":describe :K", &data));
+    assert!(!meta_arg_has_suggestions(":describe Missing", &data));
+    assert!(!meta_arg_has_suggestions(":describe Person ", &data));
+    assert!(!meta_arg_has_suggestions(":describe Person extra", &data));
+}
+
+#[test]
+fn expanded_completion_offers_auto_on_off_and_history_has_no_argument_menu() {
+    let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
+    let all = completer.complete(":expanded ", ":expanded ".len());
+    assert_eq!(
+        all.iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["auto", "on", "off"]
+    );
+    let auto = completer.complete(":expanded a", ":expanded a".len());
+    assert_eq!(auto.len(), 1);
+    assert_eq!(auto[0].value, "auto");
+    assert!(
+        completer
+            .complete(":expanded z", ":expanded z".len())
+            .is_empty()
+    );
+    assert!(meta_arg_has_suggestions(
+        ":expanded ",
+        &completion_fixture()
+    ));
+    assert!(meta_arg_has_suggestions(
+        ":expanded a",
+        &completion_fixture()
+    ));
+    assert!(!meta_arg_has_suggestions(
+        ":expanded z",
+        &completion_fixture()
+    ));
+    assert!(
+        completer
+            .complete(":history ", ":history ".len())
+            .is_empty()
+    );
+    assert!(
+        completer
+            .complete(":history M", ":history M".len())
+            .is_empty()
+    );
+    assert!(completer.complete(":rerun ", ":rerun ".len()).is_empty());
+    assert!(!meta_arg_has_suggestions(":rerun ", &completion_fixture()));
+}
+
+#[test]
+fn meta_argument_completion_offers_and_submits_exact_matches() {
+    let mut data = completion_fixture();
+    data.labels = vec!["zz_fix704_P".into(), "zz_fix704_PQ".into()];
+    data.relationship_types = vec!["ZZ_FIX704_REL".into(), "ZZ_FIX704_REL2".into()];
+    let mut completer = ShellCompleter::new(
+        Arc::new(RwLock::new(data.clone())),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
+    let labels = completer.complete(":describe zz_fix704_P", ":describe zz_fix704_P".len());
+    assert_eq!(
+        labels
+            .iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["zz_fix704_P", "zz_fix704_PQ"]
+    );
+    let rels = completer.complete(":describe :ZZ_FIX704_REL", ":describe :ZZ_FIX704_REL".len());
+    assert_eq!(
+        rels.iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec![":ZZ_FIX704_REL", ":ZZ_FIX704_REL2"]
+    );
+    assert!(meta_line_submits_complete(
+        ":describe zz_fix704_P",
+        false,
+        &data
+    ));
+    assert!(meta_line_submits_complete(
+        ":describe :ZZ_FIX704_REL",
+        false,
+        &data
+    ));
+    assert!(!meta_line_submits_complete(
+        ":describe zz_fix704_",
+        false,
+        &data
+    ));
+    assert!(!meta_line_submits_complete(
+        ":describe zz_fix704_P",
+        true,
+        &data
+    ));
+    assert!(!meta_line_submits_complete(
+        ":describe :ZZ_FIX704_REL",
+        true,
+        &data
+    ));
+
+    let fixture = completion_fixture();
+    let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
+    let help_colon = completer.complete(":help :format", ":help :format".len());
+    assert_eq!(help_colon.len(), 1);
+    assert_eq!(help_colon[0].value, ":format");
+    let help_bare = completer.complete(":help format", ":help format".len());
+    assert_eq!(help_bare.len(), 1);
+    assert_eq!(help_bare[0].value, ":format");
+    let format_exact = completer.complete(":format json", ":format json".len());
+    assert_eq!(
+        format_exact
+            .iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["json", "jsonl"]
+    );
+    assert!(meta_line_submits_complete(":format json", false, &fixture));
+    assert!(!meta_line_submits_complete(":format json", true, &fixture));
 }
 
 #[test]
@@ -1393,10 +1664,11 @@ fn suggestions_complete_help_command_names() {
             .complete(":help zzz", ":help zzz".len())
             .is_empty()
     );
-    assert!(meta_arg_has_suggestions(":help "));
-    assert!(meta_arg_has_suggestions(":help fo"));
-    assert!(!meta_arg_has_suggestions(":help :format"));
-    assert!(!meta_arg_has_suggestions(":help :format "));
+    let data = completion_fixture();
+    assert!(meta_arg_has_suggestions(":help ", &data));
+    assert!(meta_arg_has_suggestions(":help fo", &data));
+    assert!(meta_arg_has_suggestions(":help :format", &data));
+    assert!(!meta_arg_has_suggestions(":help :format ", &data));
 }
 
 #[test]
@@ -1414,6 +1686,7 @@ fn meta_completion_and_hint_are_case_sensitive_like_parsing() {
     assert_eq!(meta_command_hint(":he").as_deref(), Some("lp"));
     assert_eq!(meta_command_hint(":HE"), None);
     assert_eq!(meta_command_hint(":p"), None);
+    assert_eq!(meta_command_hint(":h"), None);
     assert_eq!(meta_command_hint(":"), None);
 }
 
@@ -1457,6 +1730,7 @@ fn completion_skips_invalid_param_names_and_positional_placeholders() {
             labels: vec!["Person".into()],
             relationship_types: Vec::new(),
             properties: Vec::new(),
+            label_properties: BTreeMap::new(),
             meta_commands: META_COMMANDS
                 .iter()
                 .map(|item| item.name.to_string())
@@ -1542,6 +1816,97 @@ fn suggestions_are_aware_of_query_context() {
         completer
             .complete("RETURN 1 // MAT", "RETURN 1 // MAT".len())
             .is_empty()
+    );
+}
+
+#[test]
+fn property_completion_is_scoped_to_the_variable_label_when_known() {
+    let data = CompletionData {
+        labels: vec!["Person".into(), "Company".into()],
+        relationship_types: Vec::new(),
+        properties: vec!["name".into(), "age".into(), "industry".into()],
+        label_properties: BTreeMap::from([
+            ("Person".to_string(), vec!["name".into(), "age".into()]),
+            (
+                "Company".to_string(),
+                vec!["industry".into(), "name".into()],
+            ),
+        ]),
+        meta_commands: META_COMMANDS
+            .iter()
+            .map(|command| command.name.to_string())
+            .collect(),
+        params: Vec::new(),
+        keywords: Vec::new(),
+    };
+    let mut completer = ShellCompleter::new(
+        Arc::new(RwLock::new(data)),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
+    let mut values = |line: &str| {
+        completer
+            .complete(line, line.len())
+            .into_iter()
+            .map(|suggestion| suggestion.value)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values("MATCH (n:Person) RETURN n."), vec!["age", "name"]);
+    assert_eq!(values("MATCH (n:Company) WHERE n.i"), vec!["industry"]);
+    assert_eq!(
+        values("MATCH (n:Person {name: 'Ada'}) RETURN n.na"),
+        vec!["name"]
+    );
+    assert_eq!(values("MATCH (n:Person)\nRETURN n."), vec!["age", "name"]);
+    assert_eq!(
+        values("MATCH (n) WHERE n:Person RETURN n."),
+        vec!["age", "name"]
+    );
+    assert_eq!(
+        values("MATCH (n:Person:Company) RETURN n."),
+        vec!["age", "industry", "name"]
+    );
+    // Label expressions and repeated bindings collect every positive label.
+    for line in [
+        "MATCH (n:Person|Company) RETURN n.",
+        "MATCH (n:(Person|Company)) RETURN n.",
+        "MATCH (n:Person&Company) RETURN n.",
+        "MATCH (n:Person) MATCH (n:Company) RETURN n.",
+        "MATCH (n:Person) OPTIONAL MATCH (n:Company) RETURN n.",
+        "MATCH (n:Person) WHERE n:Company RETURN n.",
+        "MATCH (n) WHERE n:Person OR n:Company RETURN n.",
+    ] {
+        assert_eq!(values(line), vec!["age", "industry", "name"], "{line}");
+    }
+    assert_eq!(
+        values("MATCH (n:Person) RETURN n; MATCH (m:Company) RETURN m."),
+        vec!["industry", "name"]
+    );
+    assert_eq!(values("MATCH (n:`Person`) RETURN n."), vec!["age", "name"]);
+    // Negated labels never contribute properties.
+    for line in [
+        "MATCH (n:Person) WHERE NOT n:Company RETURN n.",
+        "MATCH (n:Person) WHERE NOT (n:Company) RETURN n.",
+        "MATCH (n:Person:!Company) RETURN n.",
+    ] {
+        assert_eq!(values(line), vec!["age", "name"], "{line}");
+    }
+    for line in [
+        "MATCH (n:!Company) RETURN n.",
+        "MATCH (n) WHERE NOT n:Company RETURN n.",
+        "MATCH (p:Person) WITH p AS n RETURN n.",
+        "MATCH (n:Person) WHERE n:$label RETURN n.",
+    ] {
+        assert_eq!(values(line), vec!["name", "age", "industry"], "{line}");
+    }
+    // An unlabeled or differently named variable keeps the global property list.
+    assert_eq!(values("MATCH (n:Person) RETURN n. "), vec!["age", "name"]);
+    assert_eq!(
+        values("MATCH (n) RETURN n."),
+        vec!["name", "age", "industry"]
+    );
+    assert_eq!(
+        values("MATCH (n:Person) RETURN m."),
+        vec!["name", "age", "industry"]
     );
 }
 
@@ -1908,7 +2273,7 @@ fn interactive_table_truncates_wide_cells_and_points_at_full_formats() {
         ResultValue::Str("Ada Lovelace".into()),
         ResultValue::Str("a very long biography that cannot fit in a narrow terminal".into()),
     ]];
-    let text = render_shell_table(&out, &columns, &rows, None, 44);
+    let text = render_shell_table(&out, &columns, &rows, &[], false, None, 44);
     assert!(text.contains('…'), "{text}");
     assert!(text.contains(":format json"), "{text}");
     assert!(text.contains(":export"), "{text}");
@@ -1920,11 +2285,14 @@ fn interactive_table_truncates_wide_cells_and_points_at_full_formats() {
 
 #[test]
 fn terminal_width_keeps_narrow_columns_below_twenty() {
-    assert_eq!(render::resolve_terminal_width(Some(10), None), 10);
-    assert_eq!(render::resolve_terminal_width(Some(4), None), 5);
-    assert_eq!(render::resolve_terminal_width(Some(5), None), 5);
-    assert_eq!(render::resolve_terminal_width(None, Some("12")), 12);
-    assert_eq!(render::resolve_terminal_width(None, None), 80);
+    assert_eq!(crate::table_fit::resolve_terminal_width(Some(10), None), 10);
+    assert_eq!(crate::table_fit::resolve_terminal_width(Some(4), None), 5);
+    assert_eq!(crate::table_fit::resolve_terminal_width(Some(5), None), 5);
+    assert_eq!(
+        crate::table_fit::resolve_terminal_width(None, Some("12")),
+        12
+    );
+    assert_eq!(crate::table_fit::resolve_terminal_width(None, None), 80);
 }
 
 #[test]
@@ -1937,7 +2305,7 @@ fn interactive_table_fits_widths_five_to_seven_and_expands_tabs() {
         ResultValue::Str("tab\tvalue".into()),
     ]];
     for width in [5, 6, 7] {
-        let text = render_shell_table(&out, &columns, &rows, None, width);
+        let text = render_shell_table(&out, &columns, &rows, &[], false, None, width);
         assert!(!text.contains('\t'), "width {width}: {text:?}");
         for line in text.lines() {
             let plain = strip_ansi(line);
@@ -1970,7 +2338,7 @@ fn interactive_table_never_overflows_narrow_widths_with_cjk_and_emoji() {
         ),
     ]];
     for width in [5, 6, 7, 10, 40, 80] {
-        let text = render_shell_table(&out, &columns, &rows, None, width);
+        let text = render_shell_table(&out, &columns, &rows, &[], false, None, width);
         for line in text.lines() {
             let plain = strip_ansi(line);
             let line_width = plain.width();
@@ -1999,7 +2367,7 @@ fn interactive_table_renders_null_dimmed_and_distinct_from_the_string_null() {
     let out = interactive_out(true);
     let columns = vec!["a".to_string(), "b".to_string()];
     let rows = vec![vec![ResultValue::Null, ResultValue::Str("NULL".into())]];
-    let text = render_shell_table(&out, &columns, &rows, None, 80);
+    let text = render_shell_table(&out, &columns, &rows, &[], false, None, 80);
     assert!(text.contains("\x1b[2mNULL\x1b[0m"), "{text:?}");
     assert!(text.contains("│ NULL │"), "{text:?}");
     assert_eq!(text.matches("NULL").count(), 2, "{text:?}");
@@ -2035,7 +2403,7 @@ fn interactive_table_renders_compact_nodes_and_relationships() {
     ]];
     let out = interactive_out(true);
     let columns = vec!["node".to_string(), "rel".to_string()];
-    let text = render_shell_table(&out, &columns, &rows, None, 100);
+    let text = render_shell_table(&out, &columns, &rows, &[], false, None, 100);
     assert!(text.contains("(:Person {name: \"Ada\", …})"), "{text}");
     assert!(text.contains("[:KNOWS {since: 2020}]"), "{text}");
     assert!(!text.contains("element_id"), "{text}");
@@ -2048,6 +2416,653 @@ fn interactive_table_renders_compact_nodes_and_relationships() {
         "{}",
         json.text
     );
+}
+
+#[test]
+fn compact_node_prefers_identifying_properties_over_map_order() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{ResultMap, ResultNode};
+    let node = |entries: Vec<(&str, ResultValue)>| ResultNode {
+        id: 1,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(
+            entries
+                .into_iter()
+                .map(|(key, value)| (Arc::from(key), value))
+                .collect(),
+        ),
+        element_id: None,
+    };
+    let cases: Vec<(Vec<(&str, ResultValue)>, &str)> = vec![
+        (
+            vec![
+                ("tag", ResultValue::Str("x".into())),
+                ("age", ResultValue::Int(30)),
+                ("name", ResultValue::Str("Ada".into())),
+            ],
+            "(:Person {name: \"Ada\", …})",
+        ),
+        (
+            vec![
+                ("tag", ResultValue::Str("x".into())),
+                ("email", ResultValue::Str("ada@example.com".into())),
+            ],
+            "(:Person {email: \"ada@example.com\", …})",
+        ),
+        (
+            vec![
+                ("other", ResultValue::Str("x".into())),
+                ("id", ResultValue::Int(7)),
+            ],
+            "(:Person {id: 7, …})",
+        ),
+        (
+            vec![
+                ("key", ResultValue::Str("k".into())),
+                ("title", ResultValue::Str("T".into())),
+            ],
+            "(:Person {title: \"T\", …})",
+        ),
+        (
+            vec![
+                ("email", ResultValue::Str("e".into())),
+                ("name", ResultValue::Str("N".into())),
+            ],
+            "(:Person {name: \"N\", …})",
+        ),
+        (
+            vec![("tag", ResultValue::Str("x".into()))],
+            "(:Person {tag: \"x\"})",
+        ),
+    ];
+    for (entries, expected) in cases {
+        assert_eq!(render::compact_node(&node(entries)), expected);
+    }
+}
+
+#[test]
+fn compact_path_cells_show_forward_reverse_and_folded_multi_hop_chains() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{ResultMap, ResultNode, ResultPath, ResultRelationship};
+    let node = |id: i64, label: &str, name: &str| ResultNode {
+        id,
+        labels: vec![Arc::from(label)],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str(name.into()),
+        )]),
+        element_id: None,
+    };
+    let rel = |id: i64, start: i64, end: i64, rel_type: &str| ResultRelationship {
+        id,
+        start_node_id: start,
+        end_node_id: end,
+        rel_type: Arc::from(rel_type),
+        properties: ResultMap::new(),
+        element_id: None,
+        start_element_id: None,
+        end_element_id: None,
+    };
+    let cell = |path: ResultPath| render::interactive_cell(&ResultValue::Path(Box::new(path))).text;
+
+    let forward = cell(ResultPath {
+        nodes: vec![node(1, "Person", "Ada"), node(2, "Person", "Grace")],
+        relationships: vec![rel(10, 1, 2, "KNOWS")],
+    });
+    assert_eq!(
+        forward,
+        "(:Person {name: \"Ada\"})-[:KNOWS]->(:Person {name: \"Grace\"})"
+    );
+
+    let reverse = cell(ResultPath {
+        nodes: vec![node(1, "Person", "Ada"), node(2, "Person", "Grace")],
+        relationships: vec![rel(10, 2, 1, "KNOWS")],
+    });
+    assert_eq!(
+        reverse,
+        "(:Person {name: \"Ada\"})<-[:KNOWS]-(:Person {name: \"Grace\"})"
+    );
+
+    let three_hops = cell(ResultPath {
+        nodes: vec![
+            node(1, "N", "N1"),
+            node(2, "N", "N2"),
+            node(3, "N", "N3"),
+            node(4, "N", "N4"),
+        ],
+        relationships: vec![
+            rel(10, 1, 2, "R1"),
+            rel(11, 2, 3, "R2"),
+            rel(12, 3, 4, "R3"),
+        ],
+    });
+    assert_eq!(
+        three_hops,
+        "(:N {name: \"N1\"})-[:R1]->…(+1 hop)…-[:R3]->(:N {name: \"N4\"})"
+    );
+
+    let four_hops = cell(ResultPath {
+        nodes: vec![
+            node(10, "N", "N10"),
+            node(11, "N", "N11"),
+            node(12, "N", "N12"),
+            node(13, "N", "N13"),
+            node(14, "N", "N14"),
+        ],
+        relationships: vec![
+            rel(20, 10, 11, "R1"),
+            rel(21, 11, 12, "R2"),
+            rel(22, 12, 13, "R3"),
+            rel(23, 14, 13, "R4"),
+        ],
+    });
+    assert_eq!(
+        four_hops,
+        "(:N {name: \"N10\"})-[:R1]->…(+2 hops)…<-[:R4]-(:N {name: \"N14\"})"
+    );
+}
+
+#[test]
+fn compact_cells_render_bytes_points_lists_and_maps() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, Point3D, ResultMap, ResultNode};
+    let cell = |value: &ResultValue| render::interactive_cell(value).text;
+
+    assert_eq!(
+        cell(&ResultValue::Bytes(
+            vec![0xde, 0xad, 0xbe, 0xef, 0x01].into_boxed_slice()
+        )),
+        "<5 bytes: deadbeef…>"
+    );
+    assert_eq!(
+        cell(&ResultValue::Bytes(vec![0x01, 0x02].into_boxed_slice())),
+        "<2 bytes: 0102>"
+    );
+    assert_eq!(
+        cell(&ResultValue::Bytes(Vec::new().into_boxed_slice())),
+        "<0 bytes>"
+    );
+
+    assert_eq!(
+        cell(&ResultValue::Point2D(Box::new(Point2D {
+            srid: 4326,
+            x: 1.5,
+            y: 2.0,
+        }))),
+        "point(x: 1.5, y: 2.0, srid: 4326)"
+    );
+    assert_eq!(
+        cell(&ResultValue::Point3D(Box::new(Point3D {
+            srid: 4979,
+            x: 1.5,
+            y: 2.0,
+            z: 3.0,
+        }))),
+        "point(x: 1.5, y: 2.0, z: 3.0, srid: 4979)"
+    );
+
+    let seven_ints = ResultValue::List(
+        (1..=7)
+            .map(ResultValue::Int)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    assert_eq!(cell(&seven_ints), "[1, 2, 3, 4, 5, … (+2)]");
+    assert_eq!(
+        cell(&ResultValue::List(
+            vec![ResultValue::Str("a".into()), ResultValue::Str("b".into())].into_boxed_slice()
+        )),
+        "[\"a\", \"b\"]"
+    );
+    assert_eq!(
+        cell(&ResultValue::List(Vec::new().into_boxed_slice())),
+        "[]"
+    );
+
+    let six_entries = ResultMap::from_entries(
+        (1..=6)
+            .map(|index| {
+                (
+                    Arc::from(format!("k{index}").as_str()),
+                    ResultValue::Int(index),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        cell(&ResultValue::Map(six_entries)),
+        "{k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, … (+1)}"
+    );
+    let mixed_keys = ResultMap::from_entries(vec![
+        (Arc::from("first name"), ResultValue::Str("Ada".into())),
+        (Arc::from("count"), ResultValue::Int(2)),
+    ]);
+    assert_eq!(
+        cell(&ResultValue::Map(mixed_keys)),
+        "{\"first name\": \"Ada\", count: 2}"
+    );
+
+    let node = ResultNode {
+        id: 1,
+        labels: vec![Arc::from("N")],
+        properties: ResultMap::from_entries(vec![(Arc::from("items"), seven_ints.clone())]),
+        element_id: None,
+    };
+    assert_eq!(
+        cell(&ResultValue::Node(Box::new(node))),
+        "(:N {items: [1, 2, 3, 4, 5, … (+2)]})"
+    );
+}
+
+#[test]
+fn compact_cells_keep_datatype_labels_and_alignment() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, ResultMap, ResultNode, ResultPath};
+    let out = interactive_out(true);
+    let columns = vec![
+        "p".to_string(),
+        "b".to_string(),
+        "pt".to_string(),
+        "list".to_string(),
+        "map".to_string(),
+    ];
+    let path = ResultValue::Path(Box::new(ResultPath {
+        nodes: vec![ResultNode {
+            id: 1,
+            labels: vec![Arc::from("N")],
+            properties: ResultMap::new(),
+            element_id: None,
+        }],
+        relationships: Vec::new(),
+    }));
+    let rows = vec![vec![
+        path,
+        ResultValue::Bytes(vec![1, 2].into_boxed_slice()),
+        ResultValue::Point2D(Box::new(Point2D {
+            srid: 4326,
+            x: 1.5,
+            y: 2.0,
+        })),
+        ResultValue::List(vec![ResultValue::Int(1)].into_boxed_slice()),
+        ResultValue::Map(ResultMap::new()),
+    ]];
+    let rendered = render_shell_table(&out, &columns, &rows, &[], true, None, 100);
+    let plain = strip_ansi(&rendered);
+    assert_type_cells(
+        &plain,
+        &["path", "bytes", "point", "list<int>", "map"],
+        "compact cell datatypes",
+    );
+    assert!(plain.contains("(:N)"), "{plain}");
+    assert!(plain.contains("<2 bytes: 0102>"), "{plain}");
+    assert!(
+        plain.contains("point(x: 1.5, y: 2.0, srid: 4326)"),
+        "{plain}"
+    );
+    assert!(plain.contains("[1]"), "{plain}");
+    assert!(plain.contains("{}"), "{plain}");
+}
+
+#[test]
+fn compact_cells_keep_non_interactive_output_values_full() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, ResultMap, ResultNode, ResultPath};
+    let node = ResultNode {
+        id: 1,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str("Ada".into()),
+        )]),
+        element_id: Some(Arc::from("el-1")),
+    };
+    let path = ResultValue::Path(Box::new(ResultPath {
+        nodes: vec![node],
+        relationships: Vec::new(),
+    }));
+    let bytes = ResultValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef, 0x01].into_boxed_slice());
+    let point = ResultValue::Point2D(Box::new(Point2D {
+        srid: 4326,
+        x: 1.5,
+        y: 2.0,
+    }));
+    let list = ResultValue::List(
+        (1..=7)
+            .map(ResultValue::Int)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let map = ResultValue::Map(ResultMap::from_entries(
+        (1..=6)
+            .map(|index| {
+                (
+                    Arc::from(format!("k{index}").as_str()),
+                    ResultValue::Int(index),
+                )
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let columns = vec![
+        "path".to_string(),
+        "bytes".to_string(),
+        "point".to_string(),
+        "list".to_string(),
+        "map".to_string(),
+    ];
+    let rows = vec![vec![path, bytes, point, list, map]];
+    let out = output_with(false, false);
+
+    let json = render_buffered_rows(&columns, &rows, QueryFormat::Json, None, &out);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).expect("json output");
+    let row = &parsed["rows"][0];
+    assert_eq!(row["path"]["kind"], "path");
+    assert_eq!(row["path"]["nodes"][0]["element_id"], "el-1");
+    assert_eq!(
+        row["bytes"],
+        serde_json::json!([222, 173, 190, 239, 1]),
+        "{}",
+        json.text
+    );
+    assert_eq!(
+        row["point"],
+        serde_json::json!({"srid": 4326, "x": 1.5, "y": 2.0}),
+        "{}",
+        json.text
+    );
+    assert_eq!(
+        row["list"],
+        serde_json::json!([1, 2, 3, 4, 5, 6, 7]),
+        "{}",
+        json.text
+    );
+    assert_eq!(row["map"]["k6"], 6, "{}", json.text);
+
+    let csv = render_buffered_rows(&columns, &rows, QueryFormat::Csv, None, &out);
+    assert!(csv.text.contains("222,173,190,239,1"), "{}", csv.text);
+    assert!(csv.text.contains("relationships"), "{}", csv.text);
+    assert!(csv.text.contains("k6"), "{}", csv.text);
+    let jsonl = render_buffered_rows(&columns, &rows, QueryFormat::Jsonl, None, &out);
+    assert!(jsonl.text.contains("\"kind\":\"path\""), "{}", jsonl.text);
+    assert!(jsonl.text.contains("[222,173,190,239,1]"), "{}", jsonl.text);
+    assert!(jsonl.text.contains("\"k6\":6"), "{}", jsonl.text);
+
+    for out in [output_with(false, true), output_with(true, false)] {
+        let table = render_buffered_rows(&columns, &rows, QueryFormat::Table, None, &out);
+        assert!(table.text.contains("\"kind\":\"path\""), "{}", table.text);
+        assert!(table.text.contains("[222,173,190,239,1]"), "{}", table.text);
+        assert!(table.text.contains("el-1"), "{}", table.text);
+        assert!(!table.text.contains("deadbeef"), "{}", table.text);
+        assert!(!table.text.contains("point(x:"), "{}", table.text);
+        assert!(!table.text.contains("… (+"), "{}", table.text);
+    }
+}
+
+#[tokio::test]
+async fn compact_cells_keep_export_output_values_full() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, ResultMap, ResultNode, ResultPath};
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect export session");
+    let columns = vec![
+        "path".to_string(),
+        "bytes".to_string(),
+        "point".to_string(),
+        "list".to_string(),
+        "map".to_string(),
+    ];
+    let rows = vec![vec![
+        ResultValue::Path(Box::new(ResultPath {
+            nodes: vec![ResultNode {
+                id: 1,
+                labels: vec![Arc::from("Person")],
+                properties: ResultMap::from_entries(vec![(
+                    Arc::from("name"),
+                    ResultValue::Str("Ada".into()),
+                )]),
+                element_id: None,
+            }],
+            relationships: Vec::new(),
+        })),
+        ResultValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef, 0x01].into_boxed_slice()),
+        ResultValue::Point2D(Box::new(Point2D {
+            srid: 4326,
+            x: 1.5,
+            y: 2.0,
+        })),
+        ResultValue::List(
+            (1..=7)
+                .map(ResultValue::Int)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+        ResultValue::Map(ResultMap::from_entries(
+            (1..=6)
+                .map(|index| {
+                    (
+                        Arc::from(format!("k{index}").as_str()),
+                        ResultValue::Int(index),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )),
+    ]];
+    session.last_result = Some(LastResult {
+        columns,
+        rows,
+        column_hints: Vec::new(),
+        statement: "RETURN path, bytes, point, list, map".to_string(),
+    });
+    let dir = std::env::temp_dir().join(unique("compact-export"));
+    fs::create_dir_all(&dir).expect("create export dir");
+    let path = dir.join("out.txt");
+    let reply = submit(&mut session, &format!(":export {}", path.display())).await;
+    assert_ok(&reply, ":export compact cells");
+    let exported = fs::read_to_string(&path).expect("read export");
+    assert!(exported.contains("\"kind\":\"path\""), "{exported}");
+    assert!(exported.contains("[222,173,190,239,1]"), "{exported}");
+    assert!(exported.contains("\"srid\":4326"), "{exported}");
+    assert!(exported.contains("k6"), "{exported}");
+    assert!(!exported.contains("deadbeef"), "{exported}");
+    assert!(!exported.contains("point(x:"), "{exported}");
+    session.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn describe_test_schema() -> voyager_drivers::introspect::GraphSchema {
+    use voyager_drivers::introspect::{
+        ConstraintEntry, ConstraintKind, EntityKind, IndexEntry, SchemaBuilder, SourceInfo,
+    };
+    let mut builder = SchemaBuilder::new();
+    builder.declare_property_type(EntityKind::Node, "Person", "name", "STRING");
+    builder.declare_property_type(EntityKind::Node, "Person", "age", "INTEGER");
+    builder.add_property_type(EntityKind::Node, "Person", "email", Some("STRING"));
+    builder.add_endpoint("KNOWS", Some("Person"), Some("Person"));
+    builder.declare_property_type(EntityKind::Relationship, "KNOWS", "since", "INTEGER");
+    builder.add_constraint(ConstraintEntry {
+        entity: EntityKind::Node,
+        label_or_type: "Person".to_string(),
+        properties: vec!["email".to_string()],
+        kind: ConstraintKind::Unique,
+        property_type: None,
+        name: Some("person_email".to_string()),
+        engine_type: "UNIQUENESS".to_string(),
+        confidence: None,
+    });
+    builder.add_constraint(ConstraintEntry {
+        entity: EntityKind::Node,
+        label_or_type: "Person".to_string(),
+        properties: vec!["age".to_string()],
+        kind: ConstraintKind::Type,
+        property_type: Some("INTEGER".to_string()),
+        name: Some("person_age_type".to_string()),
+        engine_type: "TYPE".to_string(),
+        confidence: None,
+    });
+    builder.add_index(IndexEntry {
+        entity: EntityKind::Node,
+        labels_or_types: vec!["Person".to_string()],
+        properties: vec!["name".to_string()],
+        index_type: "BTREE".to_string(),
+        name: Some("person_name".to_string()),
+        owning_constraint: None,
+        engine_type: "BTREE".to_string(),
+        options: None,
+        confidence: None,
+    });
+    builder.add_index(IndexEntry {
+        entity: EntityKind::Relationship,
+        labels_or_types: vec!["KNOWS".to_string()],
+        properties: vec!["since".to_string()],
+        index_type: "BTREE".to_string(),
+        name: Some("knows_since".to_string()),
+        owning_constraint: None,
+        engine_type: "BTREE".to_string(),
+        options: None,
+        confidence: None,
+    });
+    builder.finish(SourceInfo {
+        engine: "neo4j".to_string(),
+        server_version: Some("5.26.0".to_string()),
+        edition: None,
+        database: None,
+        sample_size: 0,
+    })
+}
+
+#[test]
+fn describe_renders_label_and_relationship_from_cached_schema() {
+    let schema = describe_test_schema();
+    let label = render::describe_label(&schema, "Person").expect("label description");
+    assert!(
+        label.starts_with("label Person (3 properties, 2 constraints, 1 index)\n"),
+        "{label}"
+    );
+    assert!(label.contains("properties (3):\n"), "{label}");
+    assert!(label.contains("  age: INTEGER\n"), "{label}");
+    assert!(label.contains("  email: STRING, unique\n"), "{label}");
+    assert!(label.contains("  name: STRING, indexed BTREE\n"), "{label}");
+    assert!(
+        label.contains("  unique node Person(email) [person_email]\n"),
+        "{label}"
+    );
+    assert!(
+        label.contains("  type node Person(age) :: INTEGER [person_age_type]\n"),
+        "{label}"
+    );
+    assert!(
+        label.contains("  BTREE node Person(name) [person_name]\n"),
+        "{label}"
+    );
+
+    let relationship =
+        render::describe_relationship(&schema, "KNOWS").expect("relationship description");
+    assert!(
+        relationship.starts_with("relationship type KNOWS (1 property, 0 constraints, 1 index)\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("endpoints: (:Person)-[:KNOWS]->(:Person)\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("  since: INTEGER, indexed BTREE\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("constraints (0):\n  none\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("  BTREE relationship KNOWS(since) [knows_since]\n"),
+        "{relationship}"
+    );
+    assert!(render::describe_label(&schema, "Missing").is_none());
+    assert!(render::describe_relationship(&schema, "MISSING").is_none());
+}
+
+#[tokio::test]
+async fn describe_meta_command_reports_errors_and_unavailable_engines() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect describe session");
+    session.schema = Some(describe_test_schema());
+
+    let label = submit(&mut session, ":describe Person").await;
+    assert_ok(&label, ":describe label");
+    assert!(
+        label
+            .stdout
+            .starts_with("label Person (3 properties, 2 constraints, 1 index)\n"),
+        "{label:?}"
+    );
+    let relationship = submit(&mut session, ":describe :KNOWS").await;
+    assert_ok(&relationship, ":describe relationship");
+    assert!(
+        relationship.stdout.contains("relationship type KNOWS"),
+        "{relationship:?}"
+    );
+
+    let unknown = submit(&mut session, ":describe Missing").await;
+    assert!(unknown.stdout.is_empty(), "{unknown:?}");
+    assert!(
+        unknown.stderr.contains("unknown label `Missing`"),
+        "{unknown:?}"
+    );
+    assert!(unknown.stderr.contains("INVALID_INPUT"), "{unknown:?}");
+    let unknown_rel = submit(&mut session, ":describe :MISSING").await;
+    assert!(unknown_rel.stdout.is_empty(), "{unknown_rel:?}");
+    assert!(
+        unknown_rel
+            .stderr
+            .contains("unknown relationship type `:MISSING`"),
+        "{unknown_rel:?}"
+    );
+    let no_arg = submit(&mut session, ":describe").await;
+    assert!(
+        no_arg
+            .stderr
+            .contains(":describe expects a label or :REL_TYPE"),
+        "{no_arg:?}"
+    );
+    let colon_only = submit(&mut session, ":describe :").await;
+    assert!(
+        colon_only
+            .stderr
+            .contains(":describe expects a relationship type after `:`"),
+        "{colon_only:?}"
+    );
+
+    session.schema = None;
+    session.schema_unavailable =
+        Some("cannot introspect schema: live schema introspection is not supported".to_string());
+    session.schema_unavailable_code = Some(voyager_ogm::ErrorCode::UnsupportedFeature);
+    session.schema_unavailable_hint = None;
+    let unavailable = submit(&mut session, ":describe Person").await;
+    assert!(unavailable.stdout.is_empty(), "{unavailable:?}");
+    assert!(
+        unavailable.stderr.contains(":describe is unavailable"),
+        "{unavailable:?}"
+    );
+    assert!(
+        unavailable
+            .stderr
+            .contains("schema introspection is not supported by this engine"),
+        "{unavailable:?}"
+    );
+    assert!(
+        unavailable.stderr.contains("UNSUPPORTED_FEATURE"),
+        "{unavailable:?}"
+    );
+    session.shutdown().await;
 }
 
 #[test]
@@ -2082,6 +3097,1324 @@ fn non_tty_and_no_color_table_output_stays_on_the_shared_renderer() {
     );
     assert!(exported.contains("\"kind\":\"node\""), "{exported}");
     assert!(!exported.contains('…'), "{exported}");
+}
+
+#[test]
+fn datatype_labels_cover_every_result_value_kind() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{
+        DurationParts, Point2D, Point3D, ResultDateTime, ResultMap, ResultNode, ResultPath,
+        ResultRelationship, ResultStructure, ResultTimezone, ResultTypedText,
+    };
+
+    let node = ResultNode {
+        id: 1,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::new(),
+        element_id: None,
+    };
+    let relationship = ResultRelationship {
+        id: 2,
+        start_node_id: 1,
+        end_node_id: 1,
+        rel_type: Arc::from("KNOWS"),
+        properties: ResultMap::new(),
+        element_id: None,
+        start_element_id: None,
+        end_element_id: None,
+    };
+    let cases = vec![
+        (ResultValue::Null, None),
+        (ResultValue::Bool(true), Some("bool")),
+        (ResultValue::Int(1), Some("int")),
+        (ResultValue::Float(1.5), Some("float")),
+        (
+            ResultValue::Bytes(vec![1, 2].into_boxed_slice()),
+            Some("bytes"),
+        ),
+        (ResultValue::Str("x".into()), Some("str")),
+        (ResultValue::Decimal("1.20".into()), Some("decimal")),
+        (ResultValue::Uuid([0; 16]), Some("uuid")),
+        (ResultValue::Json("{}".into()), Some("json")),
+        (ResultValue::Date(0), Some("date")),
+        (ResultValue::LocalTime(0), Some("local_time")),
+        (
+            ResultValue::Time {
+                nanoseconds: 0,
+                tz_offset_seconds: 0,
+            },
+            Some("time"),
+        ),
+        (
+            ResultValue::LocalDateTime {
+                seconds: 0,
+                nanoseconds: 0,
+            },
+            Some("local_datetime"),
+        ),
+        (
+            ResultValue::DateTime(Box::new(ResultDateTime {
+                seconds: 0,
+                nanoseconds: 0,
+                tz: ResultTimezone::Offset(0),
+            })),
+            Some("datetime"),
+        ),
+        (
+            ResultValue::Duration(Box::new(DurationParts {
+                months: 1,
+                days: 2,
+                seconds: 3,
+                nanoseconds: 4,
+            })),
+            Some("duration"),
+        ),
+        (
+            ResultValue::Point2D(Box::new(Point2D {
+                srid: 4326,
+                x: 0.0,
+                y: 0.0,
+            })),
+            Some("point"),
+        ),
+        (
+            ResultValue::Point3D(Box::new(Point3D {
+                srid: 4979,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            })),
+            Some("point"),
+        ),
+        (
+            ResultValue::List(vec![ResultValue::Int(1), ResultValue::Int(2)].into_boxed_slice()),
+            Some("list<int>"),
+        ),
+        (
+            ResultValue::List(
+                vec![ResultValue::Int(1), ResultValue::Str("x".into())].into_boxed_slice(),
+            ),
+            Some("list"),
+        ),
+        (
+            ResultValue::List(Vec::<ResultValue>::new().into_boxed_slice()),
+            Some("list"),
+        ),
+        (
+            ResultValue::List(vec![ResultValue::Int(1), ResultValue::Null].into_boxed_slice()),
+            Some("list<int>"),
+        ),
+        (
+            ResultValue::List(
+                vec![ResultValue::List(
+                    vec![ResultValue::Int(1)].into_boxed_slice(),
+                )]
+                .into_boxed_slice(),
+            ),
+            Some("list<list<int>>"),
+        ),
+        (ResultValue::Map(ResultMap::new()), Some("map")),
+        (ResultValue::Node(Box::new(node.clone())), Some("node")),
+        (
+            ResultValue::Relationship(Box::new(relationship)),
+            Some("relationship"),
+        ),
+        (
+            ResultValue::Path(Box::new(ResultPath {
+                nodes: vec![node],
+                relationships: Vec::new(),
+            })),
+            Some("path"),
+        ),
+        (
+            ResultValue::Structure(Box::new(ResultStructure {
+                tag: 0x58,
+                fields: Vec::new(),
+            })),
+            Some("struct"),
+        ),
+        (
+            ResultValue::TypedText(Box::new(ResultTypedText {
+                meta_type: "hugeint",
+                text: "1".into(),
+            })),
+            Some("hugeint"),
+        ),
+    ];
+    for (value, expected) in cases {
+        let actual = render::ColumnType::from_value(&value).map(|kind| kind.label());
+        assert_eq!(actual.as_deref(), expected, "{value:?}");
+    }
+}
+
+#[test]
+fn datatype_labels_cover_mixed_all_null_and_list_columns() {
+    use voyager_drivers::value::ColumnHint;
+    let rows = vec![
+        vec![
+            ResultValue::Null,
+            ResultValue::Int(1),
+            ResultValue::Int(1),
+            ResultValue::List(vec![ResultValue::Int(1)].into_boxed_slice()),
+        ],
+        vec![
+            ResultValue::Null,
+            ResultValue::Str("x".into()),
+            ResultValue::Float(1.5),
+            ResultValue::List(vec![ResultValue::Str("x".into())].into_boxed_slice()),
+        ],
+        vec![
+            ResultValue::Null,
+            ResultValue::Null,
+            ResultValue::Bool(true),
+            ResultValue::List(vec![ResultValue::Int(2)].into_boxed_slice()),
+        ],
+    ];
+    let labels = render::derive_column_types(4, &rows, &[])
+        .into_iter()
+        .map(|kind| kind.label())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        vec!["unknown", "int|str", "mixed", "list<int>|list<str>"]
+    );
+
+    let all_null = vec![vec![ResultValue::Null], vec![ResultValue::Null]];
+    assert_eq!(
+        render::ColumnType::for_column(Some(&ColumnHint::Auto), &all_null, 0).label(),
+        "unknown"
+    );
+    assert_eq!(
+        render::ColumnType::for_column(Some(&ColumnHint::Age), &all_null, 0).label(),
+        "agtype"
+    );
+    let age_rows = vec![vec![ResultValue::Int(7)]];
+    assert_eq!(
+        render::ColumnType::for_column(Some(&ColumnHint::Age), &age_rows, 0).label(),
+        "int"
+    );
+}
+
+#[test]
+fn datatype_row_uses_postgresql_declared_types_on_zero_row_results() {
+    use voyager_drivers::value::ColumnHint;
+    use voyager_drivers::value::arrow::EmptyColumnKind;
+    let hints = vec![
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Int),
+        ColumnHint::PgDecimal { typmod: Some(6) },
+        ColumnHint::PgDecimalText,
+        ColumnHint::PgLocalTimeUs,
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Bool),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Float),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Str),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Bytes),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Uuid),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Date),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::TimeTz),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampUs),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampTzUtc),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::DurationUs),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Json),
+        ColumnHint::PgArray {
+            depth: 1,
+            elem_hint: Box::new(ColumnHint::PgEmptyTyped(EmptyColumnKind::Int)),
+        },
+        ColumnHint::JsonColumn { meta_type: None },
+        ColumnHint::PgMixedArray {
+            meta_type: Some("decimal"),
+        },
+        ColumnHint::Auto,
+        ColumnHint::Age,
+    ];
+    let labels = render::derive_column_types(hints.len(), &[], &hints)
+        .into_iter()
+        .map(|kind| kind.label())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        vec![
+            "int",
+            "decimal",
+            "decimal",
+            "local_time",
+            "bool",
+            "float",
+            "str",
+            "bytes",
+            "uuid",
+            "date",
+            "time",
+            "local_datetime",
+            "datetime",
+            "duration",
+            "json",
+            "list<int>",
+            "json",
+            "list<decimal>",
+            "unknown",
+            "agtype",
+        ]
+    );
+
+    let out = interactive_out(true);
+    let columns = vec![
+        "id".to_string(),
+        "amount".to_string(),
+        "created_at".to_string(),
+    ];
+    let hints = vec![
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Int),
+        ColumnHint::PgDecimal { typmod: None },
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampTzUtc),
+    ];
+    let text = render_shell_table(&out, &columns, &[], &hints, true, None, 80);
+    let plain = strip_ansi(&text);
+    assert_eq!(plain.lines().count(), 4, "{plain}");
+    assert!(plain.contains("int"), "{plain}");
+    assert!(plain.contains("decimal"), "{plain}");
+    assert!(plain.contains("datetime"), "{plain}");
+    assert!(text.contains("\x1b[2mint"), "{text:?}");
+}
+
+#[test]
+fn datatype_row_right_aligns_numeric_columns_and_null() {
+    let out = output_with(true, false);
+    let columns = vec![
+        "count".to_string(),
+        "ratio".to_string(),
+        "amount".to_string(),
+        "label".to_string(),
+    ];
+    let rows = vec![
+        vec![
+            ResultValue::Int(5),
+            ResultValue::Float(1.5),
+            ResultValue::Decimal("12.50".into()),
+            ResultValue::Str("x".into()),
+        ],
+        vec![
+            ResultValue::Null,
+            ResultValue::Float(100.25),
+            ResultValue::Decimal("0.5".into()),
+            ResultValue::Null,
+        ],
+    ];
+    let text = render_shell_table(&out, &columns, &rows, &[], true, None, 80);
+    assert!(
+        text.contains("│     5 │    1.5 │   12.50 │ x     │"),
+        "{text}"
+    );
+    assert!(
+        text.contains("│  NULL │ 100.25 │     0.5 │ NULL  │"),
+        "{text}"
+    );
+}
+
+#[test]
+fn numbers_render_raw_without_thousands_separators() {
+    let out = output_with(true, false);
+    let columns = vec!["n".to_string(), "d".to_string(), "f".to_string()];
+    let rows = vec![vec![
+        ResultValue::Int(1234567890),
+        ResultValue::Decimal("9876543210.25".into()),
+        ResultValue::Float(1234567.5),
+    ]];
+    let text = render_shell_table(&out, &columns, &rows, &[], true, None, 80);
+    assert!(text.contains("1234567890"), "{text}");
+    assert!(text.contains("9876543210.25"), "{text}");
+    assert!(text.contains("1234567.5"), "{text}");
+    assert!(!text.contains("1,234,567"), "{text}");
+    assert!(!text.contains("9,876,543"), "{text}");
+}
+
+#[test]
+fn datatypes_off_reproduces_the_previous_interactive_layout() {
+    let out = interactive_out(true);
+    let columns = vec!["name".to_string(), "age".to_string()];
+    let rows = vec![
+        vec![ResultValue::Str("Alice".into()), ResultValue::Int(30)],
+        vec![ResultValue::Null, ResultValue::Int(25)],
+    ];
+    let headers = columns.iter().map(String::as_str).collect::<Vec<_>>();
+    let cells = rows
+        .iter()
+        .map(|row| row.iter().map(render::interactive_cell).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let legacy = render::render_interactive_table(&out, &headers, &cells, 80).text;
+    let off = render_shell_table(&out, &columns, &rows, &[], false, None, 80);
+    assert_eq!(off, legacy);
+    assert!(!off.contains("│ str"));
+    let on = render_shell_table(&out, &columns, &rows, &[], true, None, 80);
+    let on_plain = strip_ansi(&on);
+    assert!(on_plain.contains("│ str"), "{on_plain}");
+    assert!(on_plain.contains("│ int"), "{on_plain}");
+}
+
+#[test]
+fn narrow_terminals_shorten_datatype_names_and_count_type_row_width() {
+    use unicode_width::UnicodeWidthStr as _;
+    use voyager_drivers::value::arrow::EmptyColumnKind;
+    let out = output_with(true, false);
+    let columns = vec!["created_at".to_string()];
+    let rows = vec![vec![ResultValue::LocalDateTime {
+        seconds: 0,
+        nanoseconds: 0,
+    }]];
+    let narrow = render_shell_table(&out, &columns, &rows, &[], true, None, 14);
+    let plain = strip_ansi(&narrow);
+    assert!(plain.contains("local_dt"), "{plain}");
+    assert!(!plain.contains("local_datetime"), "{plain}");
+    for line in narrow.lines() {
+        assert!(strip_ansi(line).width() <= 14, "{line:?}");
+    }
+
+    let columns = vec!["t".to_string()];
+    let rows = vec![vec![ResultValue::Int(1)]];
+    let wide = render_shell_table(
+        &out,
+        &columns,
+        &rows,
+        &[voyager_drivers::value::ColumnHint::PgEmptyTyped(
+            EmptyColumnKind::TimestampUs,
+        )],
+        true,
+        None,
+        80,
+    );
+    assert!(wide.contains("local_datetime"), "{wide}");
+
+    let columns = vec![
+        "created_at".to_string(),
+        "duration".to_string(),
+        "relationship".to_string(),
+    ];
+    let rows = vec![vec![
+        ResultValue::LocalDateTime {
+            seconds: 0,
+            nanoseconds: 0,
+        },
+        ResultValue::Duration(Box::new(voyager_drivers::value::DurationParts {
+            months: 0,
+            days: 1,
+            seconds: 0,
+            nanoseconds: 0,
+        })),
+        ResultValue::Null,
+    ]];
+    for width in [5, 6, 7, 10, 20, 40] {
+        let text = render_shell_table(&out, &columns, &rows, &[], true, None, width);
+        for line in text.lines() {
+            assert!(strip_ansi(line).width() <= width, "width {width}: {line:?}");
+        }
+    }
+}
+
+#[test]
+fn datatype_row_width_participates_in_column_dropping() {
+    use voyager_drivers::value::ResultTypedText;
+    let out = output_with(true, false);
+    let columns = vec!["when".to_string(), "second".to_string()];
+    let rows = vec![vec![
+        ResultValue::TypedText(Box::new(ResultTypedText {
+            meta_type: "local_datetime",
+            text: "x".into(),
+        })),
+        ResultValue::Int(1),
+    ]];
+    let kept = strip_ansi(&render_shell_table(
+        &out,
+        &columns,
+        &rows,
+        &[],
+        true,
+        None,
+        24,
+    ));
+    assert!(kept.contains("second"), "{kept}");
+    assert!(!kept.contains("more columns"), "{kept}");
+    let dropped = strip_ansi(&render_shell_table(
+        &out,
+        &columns,
+        &rows,
+        &[],
+        true,
+        None,
+        23,
+    ));
+    assert!(!dropped.contains("second"), "{dropped}");
+    assert!(dropped.contains("1 more columns"), "{dropped}");
+    assert!(dropped.contains("local_datetime"), "{dropped}");
+}
+
+#[test]
+fn typed_text_meta_types_normalize_like_declared_column_hints() {
+    use voyager_drivers::value::arrow::EmptyColumnKind;
+    use voyager_drivers::value::{ColumnHint, ResultTypedText};
+    let typed = |meta_type: &'static str| {
+        render::ColumnType::from_value(&ResultValue::TypedText(Box::new(ResultTypedText {
+            meta_type,
+            text: "x".into(),
+        })))
+        .expect("typed text column type")
+    };
+    let labels = [
+        ("date", "date"),
+        ("time", "local_time"),
+        ("time_tz", "time"),
+        ("local_datetime", "local_datetime"),
+        ("datetime_tz", "datetime"),
+        ("duration", "duration"),
+        ("decimal", "decimal"),
+        ("int", "int"),
+        ("uuid", "uuid"),
+        ("point", "point"),
+        ("json", "json"),
+        ("hugeint", "hugeint"),
+        ("custom_type", "custom_type"),
+    ];
+    for (meta_type, expected) in labels {
+        assert_eq!(typed(meta_type).label(), expected, "TypedText {meta_type}");
+    }
+    let declared_cases = [
+        ("date", ColumnHint::PgEmptyTyped(EmptyColumnKind::Date)),
+        ("time", ColumnHint::PgEmptyTyped(EmptyColumnKind::TimeUs)),
+        ("time_tz", ColumnHint::PgEmptyTyped(EmptyColumnKind::TimeTz)),
+        (
+            "local_datetime",
+            ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampUs),
+        ),
+        (
+            "datetime_tz",
+            ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampTzUtc),
+        ),
+        (
+            "duration",
+            ColumnHint::PgEmptyTyped(EmptyColumnKind::DurationUs),
+        ),
+        ("decimal", ColumnHint::PgDecimal { typmod: None }),
+        ("uuid", ColumnHint::PgEmptyTyped(EmptyColumnKind::Uuid)),
+    ];
+    for (meta_type, hint) in declared_cases {
+        let typed_kind = typed(meta_type);
+        let declared = render::ColumnType::for_column(Some(&hint), &[], 0);
+        assert_eq!(
+            typed_kind.label(),
+            declared.label(),
+            "TypedText {meta_type} diverged from declared hint"
+        );
+        assert_eq!(
+            typed_kind.is_right_aligned(),
+            declared.is_right_aligned(),
+            "TypedText {meta_type} alignment diverged from declared hint"
+        );
+    }
+    assert!(typed("decimal").is_right_aligned());
+    assert!(typed("int").is_right_aligned());
+    assert!(typed("hugeint").is_right_aligned());
+    assert!(!typed("time_tz").is_right_aligned());
+
+    let out = output_with(true, false);
+    let columns = vec!["t".to_string()];
+    let rows = vec![vec![ResultValue::TypedText(Box::new(ResultTypedText {
+        meta_type: "time_tz",
+        text: "12:30:00+00".into(),
+    }))]];
+    let non_empty = strip_ansi(&render_shell_table(
+        &out,
+        &columns,
+        &rows,
+        &[],
+        true,
+        None,
+        80,
+    ));
+    assert_type_cells(&non_empty, &["time"], "non-empty timetz");
+    let zero_rows = strip_ansi(&render_shell_table(
+        &out,
+        &columns,
+        &[],
+        &[ColumnHint::PgEmptyTyped(EmptyColumnKind::TimeTz)],
+        true,
+        None,
+        80,
+    ));
+    assert_type_cells(&zero_rows, &["time"], "zero-row timetz");
+}
+
+#[tokio::test]
+async fn datatypes_meta_command_controls_the_type_row_and_alignment() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect interactive session");
+    assert!(session.datatypes);
+    let shown = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&shown, "interactive query");
+    let shown_plain = strip_ansi(&shown.stdout);
+    assert!(shown_plain.contains("│ str"), "{shown_plain}");
+    assert!(shown_plain.contains("│ int"), "{shown_plain}");
+    assert!(shown_plain.contains("  30 │"), "{shown_plain}");
+
+    let state = submit(&mut session, ":datatypes").await;
+    assert_ok(&state, ":datatypes");
+    assert_eq!(state.stdout, "datatypes: on\n");
+    let error = submit(&mut session, ":datatypes maybe").await;
+    assert!(
+        error
+            .stderr
+            .contains("datatypes expects on or off, not `maybe`"),
+        "{error:?}"
+    );
+
+    let off = submit(&mut session, ":datatypes OFF").await;
+    assert_ok(&off, ":datatypes OFF");
+    assert_eq!(off.stdout, "datatypes: off\n");
+    let hidden = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&hidden, "interactive query after off");
+    let hidden_plain = strip_ansi(&hidden.stdout);
+    assert!(!hidden_plain.contains("│ str"), "{hidden_plain}");
+    assert!(!hidden_plain.contains("│ int"), "{hidden_plain}");
+    session.shutdown().await;
+}
+
+#[test]
+fn shell_config_datatypes_parses_defaults_and_rejects_unknown_keys() {
+    let dir = std::env::temp_dir().join(unique("shellf703cfg"));
+    fs::create_dir_all(&dir).expect("create config dir");
+    let load = || {
+        voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+            start_dir: Some(dir.clone()),
+            user_config_path: Some(dir.join("missing-user.toml")),
+            trust_file_path: Some(dir.join("trusted.toml")),
+            ignore_process_env: true,
+            ..voyager_ogm::config::ConfigLoadOptions::default()
+        })
+    };
+    assert!(load().expect("default config").shell.datatypes);
+
+    fs::write(dir.join("voyager.toml"), "[shell]\ndatatypes = false\n").expect("write config");
+    assert!(!load().expect("datatypes false").shell.datatypes);
+
+    fs::write(dir.join("voyager.toml"), "[shell]\nbogus = true\n")
+        .expect("write unknown key config");
+    let err = load().expect_err("unknown [shell] key");
+    assert_eq!(err.code(), voyager_ogm::ErrorCode::ConfigError);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn datatypes_do_not_change_non_interactive_export_or_json_csv_output() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut table = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect non-color table session");
+    let first = submit(&mut table, "RETURN 1 AS n;").await;
+    assert_ok(&first, "first non-color query");
+    assert_ok(
+        &submit(&mut table, ":datatypes off").await,
+        ":datatypes off",
+    );
+    let second = submit(&mut table, "RETURN 1 AS n;").await;
+    assert_eq!(first.stdout, second.stdout);
+
+    let export_dir = std::env::temp_dir().join(unique("shellf703export"));
+    fs::create_dir_all(&export_dir).expect("create export dir");
+    let on_path = export_dir.join("on.txt");
+    let off_path = export_dir.join("off.txt");
+    assert_ok(&submit(&mut table, ":datatypes on").await, ":datatypes on");
+    assert_ok(
+        &submit(&mut table, &format!(":export {}", off_path.display())).await,
+        "export on",
+    );
+    assert_ok(
+        &submit(&mut table, ":datatypes off").await,
+        ":datatypes off",
+    );
+    assert_ok(
+        &submit(&mut table, &format!(":export {}", on_path.display())).await,
+        "export off",
+    );
+    assert_eq!(
+        fs::read(&off_path).expect("read on export"),
+        fs::read(&on_path).expect("read off export")
+    );
+    table.shutdown().await;
+
+    for format in [QueryFormat::Json, QueryFormat::Jsonl, QueryFormat::Csv] {
+        let out = session_out(false, OutputFormat::Text, true, false);
+        let mut session = try_session_with(&stub.uri(), None, format, &out)
+            .await
+            .unwrap_or_else(|error| panic!("connect {format:?} session: {error:?}"));
+        let first = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&first, "first structured query");
+        assert_ok(
+            &submit(&mut session, ":datatypes off").await,
+            ":datatypes off",
+        );
+        let second = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_eq!(first.stdout, second.stdout);
+        assert!(
+            !first.stdout.contains("│ str"),
+            "{}",
+            strip_ansi(&first.stdout)
+        );
+        session.shutdown().await;
+    }
+    let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn expanded_records_show_values_types_compact_cells_and_clipping() {
+    use std::sync::Arc;
+    use unicode_width::UnicodeWidthStr as _;
+    use voyager_drivers::value::{ResultMap, ResultNode, ResultPath, ResultRelationship};
+    let node_a = ResultNode {
+        id: 1,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str("Ada".into()),
+        )]),
+        element_id: None,
+    };
+    let node_b = ResultNode {
+        id: 3,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str("Grace".into()),
+        )]),
+        element_id: None,
+    };
+    let relationship = ResultRelationship {
+        id: 2,
+        start_node_id: 1,
+        end_node_id: 3,
+        rel_type: Arc::from("KNOWS"),
+        properties: ResultMap::new(),
+        element_id: None,
+        start_element_id: None,
+        end_element_id: None,
+    };
+    let path = ResultPath {
+        nodes: vec![node_a.clone(), node_b],
+        relationships: vec![relationship],
+    };
+    let out = output_with(true, false);
+    let columns = vec![
+        "name".to_string(),
+        "age".to_string(),
+        "note".to_string(),
+        "node".to_string(),
+        "path".to_string(),
+    ];
+    let rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Int(36),
+        ResultValue::Null,
+        ResultValue::Node(Box::new(node_a)),
+        ResultValue::Path(Box::new(path)),
+    ]];
+    let options = |datatypes| ShellTableOptions {
+        datatypes,
+        expanded: ExpandedMode::On,
+    };
+
+    let with_types =
+        render_shell_table_with_options(&out, &columns, &rows, &[], options(true), None, 100);
+    let plain = strip_ansi(&with_types);
+    assert_eq!(plain.lines().next().map(|line| line.width()), Some(100));
+    assert!(plain.contains("─[ RECORD 1 ]"), "{plain}");
+    for label in ["(str)", "(int)", "(unknown)", "(node)", "(path)"] {
+        assert!(plain.contains(label), "missing {label} in:\n{plain}");
+    }
+    assert!(plain.contains("NULL"), "{plain}");
+    assert!(plain.contains("(:Person {name: \"Ada\"})"), "{plain}");
+    assert!(
+        plain.contains("(:Person {name: \"Ada\"})-[:KNOWS]->(:Person {name: \"Grace\"})"),
+        "{plain}"
+    );
+
+    let without_types =
+        render_shell_table_with_options(&out, &columns, &rows, &[], options(false), None, 100);
+    for label in ["(str)", "(int)", "(unknown)", "(node)", "(path)"] {
+        assert!(!without_types.contains(label), "{without_types}");
+    }
+    assert!(without_types.contains("─[ RECORD 1 ]"), "{without_types}");
+    assert!(without_types.contains("Ada"), "{without_types}");
+
+    let narrow =
+        render_shell_table_with_options(&out, &columns, &rows, &[], options(true), None, 30);
+    for line in narrow.lines() {
+        assert!(
+            strip_ansi(line).width() <= 30,
+            "expanded line overflowed: {line:?}"
+        );
+    }
+    assert!(strip_ansi(&narrow).contains('…'), "{narrow}");
+
+    let evil_rows = vec![vec![ResultValue::TypedText(Box::new(
+        voyager_drivers::value::ResultTypedText {
+            meta_type: "\u{1b}[31m",
+            text: "x".into(),
+        },
+    ))]];
+    let evil = render_shell_table_with_options(
+        &out,
+        &["t".to_string()],
+        &evil_rows,
+        &[],
+        options(true),
+        None,
+        80,
+    );
+    assert!(!evil.contains('\u{1b}'), "{evil:?}");
+}
+
+#[test]
+fn expanded_auto_switches_only_when_the_table_does_not_fit() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = output_with(true, false);
+    let columns = vec!["name".to_string(), "bio".to_string()];
+    let rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Str("a very long biography value that cannot fit in a narrow terminal".into()),
+    ]];
+    for datatypes in [false, true] {
+        let render = |expanded, width| {
+            render_shell_table_with_options(
+                &out,
+                &columns,
+                &rows,
+                &[],
+                ShellTableOptions {
+                    datatypes,
+                    expanded,
+                },
+                None,
+                width,
+            )
+        };
+        let off_wide = render(ExpandedMode::Off, 100);
+        assert!(off_wide.contains('┌'), "{off_wide}");
+        let auto_wide = render(ExpandedMode::Auto, 100);
+        assert_eq!(auto_wide, off_wide);
+        let on_wide = render(ExpandedMode::On, 100);
+        assert!(on_wide.contains("─[ RECORD 1 ]"), "{on_wide}");
+        assert!(!on_wide.contains('┌'), "{on_wide}");
+
+        let auto_narrow = render(ExpandedMode::Auto, 30);
+        assert!(auto_narrow.contains("─[ RECORD 1 ]"), "{auto_narrow}");
+        assert!(!auto_narrow.contains('┌'), "{auto_narrow}");
+        for line in auto_narrow.lines() {
+            assert!(strip_ansi(line).width() <= 30, "{line:?}");
+        }
+        let off_narrow = render(ExpandedMode::Off, 30);
+        assert!(off_narrow.contains('┌'), "{off_narrow}");
+        assert!(!off_narrow.contains("RECORD"), "{off_narrow}");
+    }
+}
+
+#[test]
+fn expanded_on_with_zero_rows_keeps_the_normal_header_table() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = output_with(true, true);
+    let columns = vec!["n".to_string(), "name".to_string()];
+    let rows: Vec<Vec<ResultValue>> = Vec::new();
+    for datatypes in [false, true] {
+        for width in [10, 20, 30, 40] {
+            let render = |expanded| {
+                render_shell_table_with_options(
+                    &out,
+                    &columns,
+                    &rows,
+                    &[],
+                    ShellTableOptions {
+                        datatypes,
+                        expanded,
+                    },
+                    None,
+                    width,
+                )
+            };
+            let off = strip_ansi(&render(ExpandedMode::Off));
+            let auto = strip_ansi(&render(ExpandedMode::Auto));
+            let on = strip_ansi(&render(ExpandedMode::On));
+            assert!(off.contains('┌'), "{off}");
+            assert_eq!(auto, off);
+            assert_eq!(on, off);
+            assert!(!on.contains("RECORD"), "{on}");
+            for line in on.lines() {
+                assert!(
+                    line.width() <= width,
+                    "zero-row line overflowed width {width}: {line:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_narrow_widths_keep_values_for_ascii_cjk_emoji_and_many_columns() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = output_with(true, true);
+    let check = |label: &str,
+                 columns: &[String],
+                 rows: &[Vec<ResultValue>],
+                 expected: &[String]| {
+        for datatypes in [false, true] {
+            for width in [10, 20, 30, 40] {
+                let rendered = render_shell_table_with_options(
+                    &out,
+                    columns,
+                    rows,
+                    &[],
+                    ShellTableOptions {
+                        datatypes,
+                        expanded: ExpandedMode::On,
+                    },
+                    None,
+                    width,
+                );
+                let plain = strip_ansi(&rendered);
+                assert!(
+                    plain.contains("─["),
+                    "{label}: missing record header at width {width}:\n{plain}"
+                );
+                for line in plain.lines() {
+                    assert!(
+                        line.width() <= width,
+                        "{label}: line overflowed width {width}: {line:?}"
+                    );
+                }
+                for needle in expected {
+                    assert!(
+                        plain.contains(needle.as_str()),
+                        "{label}: missing value {needle:?} at width {width}, datatypes={datatypes}:\n{plain}"
+                    );
+                }
+            }
+        }
+    };
+    let ascii_columns = vec!["name".to_string(), "note".to_string()];
+    let ascii_rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Str("ok".into()),
+    ]];
+    check(
+        "ascii",
+        &ascii_columns,
+        &ascii_rows,
+        &["name".to_string(), "Ada".to_string(), "ok".to_string()],
+    );
+    let long_columns = vec!["very_long_column_name".to_string(), "x".to_string()];
+    let long_rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Str("ok".into()),
+    ]];
+    check(
+        "long-header",
+        &long_columns,
+        &long_rows,
+        &["Ada".to_string(), "ok".to_string()],
+    );
+    let cjk_columns = vec!["名字".to_string(), "备注".to_string()];
+    let cjk_rows = vec![vec![
+        ResultValue::Str("你好".into()),
+        ResultValue::Str("世界".into()),
+    ]];
+    check(
+        "cjk",
+        &cjk_columns,
+        &cjk_rows,
+        &["名字".to_string(), "你好".to_string(), "世界".to_string()],
+    );
+    let emoji_columns = vec!["icon".to_string(), "face".to_string()];
+    let emoji_rows = vec![vec![
+        ResultValue::Str("😀😀".into()),
+        ResultValue::Str("🎉".into()),
+    ]];
+    check(
+        "emoji",
+        &emoji_columns,
+        &emoji_rows,
+        &["😀😀".to_string(), "🎉".to_string()],
+    );
+    let mut many_columns = Vec::new();
+    let mut many_row = Vec::new();
+    let mut many_expected = Vec::new();
+    for index in 0..35 {
+        many_columns.push(format!("column_{index:02}"));
+        let value = format!("value_{index:02}");
+        many_expected.push(value.clone());
+        many_row.push(ResultValue::Str(value.into()));
+    }
+    check("many-columns", &many_columns, &[many_row], &many_expected);
+}
+
+#[tokio::test]
+async fn expanded_meta_command_controls_the_record_view_and_rejects_invalid() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect interactive session");
+    let default = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&default, "default table query");
+    assert!(default.stdout.contains('┌'), "{}", default.stdout);
+    assert!(!default.stdout.contains("RECORD"), "{}", default.stdout);
+
+    let state = submit(&mut session, ":expanded").await;
+    assert_ok(&state, ":expanded");
+    assert_eq!(state.stdout, "expanded: off\n");
+    let invalid = submit(&mut session, ":expanded wide").await;
+    assert!(
+        invalid
+            .stderr
+            .contains("expanded expects auto, on or off, not `wide`"),
+        "{invalid:?}"
+    );
+    let on = submit(&mut session, ":expanded ON").await;
+    assert_ok(&on, ":expanded ON");
+    assert_eq!(on.stdout, "expanded: on\n");
+    let shown = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&shown, "expanded query");
+    let shown_plain = strip_ansi(&shown.stdout);
+    assert!(shown_plain.contains("─[ RECORD 1 ]"), "{shown_plain}");
+    assert!(shown_plain.contains("(str)"), "{shown_plain}");
+    assert!(shown_plain.contains("(int)"), "{shown_plain}");
+    assert!(!shown.stdout.contains('┌'), "{shown_plain}");
+
+    let auto = submit(&mut session, ":expanded auto").await;
+    assert_ok(&auto, ":expanded auto");
+    assert_eq!(auto.stdout, "expanded: auto\n");
+    let off = submit(&mut session, ":expanded off").await;
+    assert_ok(&off, ":expanded off");
+    assert_eq!(off.stdout, "expanded: off\n");
+    let table = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&table, "table query after off");
+    assert!(table.stdout.contains('┌'), "{}", table.stdout);
+    assert!(!table.stdout.contains("RECORD"), "{}", table.stdout);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn expanded_does_not_change_non_interactive_export_or_json_csv_output() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    for (stdout_tty, color) in [(true, false), (false, false), (false, true)] {
+        let out = session_out(false, OutputFormat::Text, stdout_tty, color);
+        let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+            .await
+            .expect("connect non-interactive table session");
+        let before = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&before, "query before expanded");
+        assert_ok(&submit(&mut session, ":expanded on").await, ":expanded on");
+        let after = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&after, "query after expanded");
+        assert_eq!(before.stdout, after.stdout);
+        assert!(!after.stdout.contains("RECORD"), "{}", after.stdout);
+        session.shutdown().await;
+    }
+
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut table = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect export table session");
+    assert_ok(&submit(&mut table, "RETURN 1 AS n;").await, "export query");
+    let export_dir = std::env::temp_dir().join(unique("shellexpandexport"));
+    fs::create_dir_all(&export_dir).expect("create export dir");
+    let off_path = export_dir.join("off.txt");
+    let on_path = export_dir.join("on.txt");
+    assert_ok(
+        &submit(&mut table, &format!(":export {}", off_path.display())).await,
+        "export off",
+    );
+    assert_ok(&submit(&mut table, ":expanded on").await, ":expanded on");
+    assert_ok(
+        &submit(&mut table, &format!(":export {}", on_path.display())).await,
+        "export on",
+    );
+    assert_eq!(
+        fs::read(&off_path).expect("read off export"),
+        fs::read(&on_path).expect("read on export")
+    );
+    table.shutdown().await;
+    let _ = fs::remove_dir_all(&export_dir);
+
+    for format in [QueryFormat::Json, QueryFormat::Jsonl, QueryFormat::Csv] {
+        let out = session_out(false, OutputFormat::Text, true, false);
+        let mut session = try_session_with(&stub.uri(), None, format, &out)
+            .await
+            .unwrap_or_else(|error| panic!("connect {format:?} session: {error:?}"));
+        let before = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&before, "structured query before expanded");
+        assert_ok(&submit(&mut session, ":expanded on").await, ":expanded on");
+        let after = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&after, "structured query after expanded");
+        assert_eq!(before.stdout, after.stdout);
+        assert!(!after.stdout.contains("RECORD"), "{}", after.stdout);
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn history_command_lists_numbers_filters_and_limits_without_mutating() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect history session");
+    let mut inner = FileBackedHistory::new(10).expect("in-memory history");
+    for line in [
+        "MATCH (n:Person)\nRETURN n;",
+        "RETURN 1;",
+        "MATCH (a)-[:KNOWS]->(b) RETURN b;",
+        ":params {\"n\": 1}",
+    ] {
+        inner
+            .save(HistoryItem::from_command_line(line))
+            .expect("seed history item");
+    }
+    session.history = SharedHistory::new(FilteredHistory { inner });
+    let before = session
+        .history
+        .entries_chronological()
+        .expect("history before");
+
+    let all = submit(&mut session, ":history").await;
+    assert_ok(&all, ":history");
+    assert_eq!(
+        all.stdout,
+        "1: MATCH (n:Person)\\nRETURN n;\n2: RETURN 1;\n3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n4: :params {\"n\": 1}\n"
+    );
+    let filtered = submit(&mut session, ":history match").await;
+    assert_ok(&filtered, ":history match");
+    assert_eq!(
+        filtered.stdout,
+        "1: MATCH (n:Person)\\nRETURN n;\n3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n"
+    );
+    let last_two = submit(&mut session, ":history 2").await;
+    assert_ok(&last_two, ":history 2");
+    assert_eq!(
+        last_two.stdout,
+        "3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n4: :params {\"n\": 1}\n"
+    );
+    assert!(submit(&mut session, ":history 0").await.stdout.is_empty());
+    assert!(submit(&mut session, ":history zzz").await.stdout.is_empty());
+    let after = session
+        .history
+        .entries_chronological()
+        .expect("history after");
+    assert_eq!(before, after);
+    assert_eq!(after.len(), 4);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn history_dedupes_exact_entries_and_counts_distinct_for_limit_and_filter() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect history session");
+    let mut inner = FileBackedHistory::new(10).expect("in-memory history");
+    for line in [
+        "MATCH (n:Person)\nRETURN n;",
+        "RETURN 1;",
+        "MATCH (a)-[:KNOWS]->(b) RETURN b;",
+        ":params {\"n\": 1}",
+        "RETURN 1;",
+        "MATCH (n:Person)\nRETURN n;",
+    ] {
+        inner
+            .save(HistoryItem::from_command_line(line))
+            .expect("seed history item");
+    }
+    session.history = SharedHistory::new(FilteredHistory { inner });
+    let before = session
+        .history
+        .entries_chronological()
+        .expect("history before");
+
+    let all = submit(&mut session, ":history").await;
+    assert_ok(&all, ":history");
+    assert_eq!(
+        all.stdout,
+        "3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n4: :params {\"n\": 1}\n5: RETURN 1;\n6: MATCH (n:Person)\\nRETURN n;\n"
+    );
+    let filtered = submit(&mut session, ":history match").await;
+    assert_ok(&filtered, ":history match");
+    assert_eq!(
+        filtered.stdout,
+        "3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n6: MATCH (n:Person)\\nRETURN n;\n"
+    );
+    let filtered_dup = submit(&mut session, ":history return 1").await;
+    assert_ok(&filtered_dup, ":history return 1");
+    assert_eq!(filtered_dup.stdout, "5: RETURN 1;\n");
+    let person = submit(&mut session, ":history person").await;
+    assert_ok(&person, ":history person");
+    assert_eq!(person.stdout, "6: MATCH (n:Person)\\nRETURN n;\n");
+    let last_two = submit(&mut session, ":history 2").await;
+    assert_ok(&last_two, ":history 2");
+    assert_eq!(
+        last_two.stdout,
+        "5: RETURN 1;\n6: MATCH (n:Person)\\nRETURN n;\n"
+    );
+    let last_one = submit(&mut session, ":history 1").await;
+    assert_ok(&last_one, ":history 1");
+    assert_eq!(last_one.stdout, "6: MATCH (n:Person)\\nRETURN n;\n");
+    let all_large = submit(&mut session, ":history 99").await;
+    assert_ok(&all_large, ":history 99");
+    assert_eq!(all_large.stdout, all.stdout);
+    assert!(submit(&mut session, ":history 0").await.stdout.is_empty());
+    let after = session
+        .history
+        .entries_chronological()
+        .expect("history after");
+    assert_eq!(before, after);
+    assert_eq!(after.len(), 6);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn rerun_loads_history_entry_for_editing_without_executing_or_recording() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect rerun session");
+    let mut inner = FileBackedHistory::new(10).expect("in-memory history");
+    for line in ["RETURN 1;", "MATCH (n)\nRETURN n;", "RETURN 1;"] {
+        inner
+            .save(HistoryItem::from_command_line(line))
+            .expect("seed history item");
+    }
+    session.history = SharedHistory::new(FilteredHistory { inner });
+    let before = session
+        .history
+        .entries_chronological()
+        .expect("history before");
+
+    let first = submit(&mut session, ":rerun 1").await;
+    assert_ok(&first, ":rerun 1");
+    assert!(first.stdout.is_empty());
+    assert_eq!(first.prefill.as_deref(), Some("RETURN 1;"));
+
+    let multiline = submit(&mut session, ":rerun 2").await;
+    assert_ok(&multiline, ":rerun 2");
+    assert_eq!(multiline.prefill.as_deref(), Some("MATCH (n)\nRETURN n;"));
+
+    let duplicate_position = submit(&mut session, ":rerun 3").await;
+    assert_ok(&duplicate_position, ":rerun 3");
+    assert_eq!(duplicate_position.prefill.as_deref(), Some("RETURN 1;"));
+
+    for (line, expected) in [
+        (
+            ":rerun",
+            "rerun expects one history entry number; type :history for the numbers",
+        ),
+        (
+            ":rerun 0",
+            "rerun expects a positive history entry number, not `0`",
+        ),
+        (
+            ":rerun -1",
+            "rerun expects a positive history entry number, not `-1`",
+        ),
+        (
+            ":rerun 1 extra",
+            "rerun expects a positive history entry number, not `1 extra`",
+        ),
+        (
+            ":rerun 4",
+            "history entry 4 is out of range (1..=3); type :history for the numbers",
+        ),
+    ] {
+        let reply = submit(&mut session, line).await;
+        assert!(reply.prefill.is_none(), "{line} should not load a buffer");
+        assert!(
+            reply.stderr.contains(expected),
+            "{line} error mismatch: {}",
+            reply.stderr
+        );
+    }
+
+    let after = session
+        .history
+        .entries_chronological()
+        .expect("history after");
+    assert_eq!(before, after);
+    assert_eq!(after.len(), 3);
+    session.shutdown().await;
+}
+
+#[test]
+fn golden_non_interactive_table_output_bytes() {
+    let out = output_with(false, false);
+    let columns = vec!["name".to_string(), "age".to_string()];
+    let rows = vec![
+        vec![ResultValue::Str("Alice".into()), ResultValue::Int(30)],
+        vec![ResultValue::Str("Bob".into()), ResultValue::Int(25)],
+    ];
+    let rendered = render_buffered_rows(&columns, &rows, QueryFormat::Table, None, &out);
+    assert_eq!(rendered.text, "name   age\nAlice  30\nBob    25\n");
+}
+
+#[tokio::test]
+async fn golden_export_table_csv_json_bytes() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let export_dir = std::env::temp_dir().join(unique("f703golden"));
+    fs::create_dir_all(&export_dir).expect("create golden export dir");
+    let cases = [
+        (
+            QueryFormat::Table,
+            "table",
+            "name   age\nAlice  30\nBob    25\n",
+        ),
+        (QueryFormat::Csv, "csv", "name,age\nAlice,30\nBob,25\n"),
+        (
+            QueryFormat::Json,
+            "json",
+            "{\"columns\":[\"name\",\"age\"],\"rows\":[{\"name\":\"Alice\",\"age\":30},{\"name\":\"Bob\",\"age\":25}],\"row_count\":2,\"truncated\":false,\"warnings\":[]}\n",
+        ),
+    ];
+    for (format, name, expected) in cases {
+        let out = session_out(false, OutputFormat::Text, false, false);
+        let mut session = try_session_with(&stub.uri(), None, format, &out)
+            .await
+            .unwrap_or_else(|error| panic!("connect {format:?} session: {error:?}"));
+        assert_ok(
+            &submit(&mut session, "RETURN 1 AS n;").await,
+            "golden export query",
+        );
+        let path = export_dir.join(name);
+        assert_ok(
+            &submit(&mut session, &format!(":export {}", path.display())).await,
+            "golden export",
+        );
+        session.shutdown().await;
+        let actual = fs::read_to_string(&path).expect("read golden export");
+        assert_eq!(actual, expected, "{name} export bytes");
+    }
+    let _ = fs::remove_dir_all(&export_dir);
 }
 
 #[test]
@@ -2507,17 +4840,42 @@ fn banner_and_footer_formatting_cover_reads_writes_and_timing() {
     assert!(missing_graph.contains("--graph-name"), "{missing_graph}");
     assert_eq!(missing_graph.lines().count(), 2, "{missing_graph}");
 
-    let read = format_footer(1, &voyager_drivers::QuerySummary::default(), None);
+    let read = format_footer(1, &voyager_drivers::QuerySummary::default(), None, true);
     assert_eq!(read, "1 row");
-    let read_many = format_footer(3, &voyager_drivers::QuerySummary::default(), Some(1.5));
+    let read_many = format_footer(
+        3,
+        &voyager_drivers::QuerySummary::default(),
+        Some(1.5),
+        false,
+    );
     assert_eq!(read_many, "3 rows | time: 1.500 ms");
+    let reported_zero = format_footer(
+        3,
+        &voyager_drivers::QuerySummary::default(),
+        Some(1.5),
+        true,
+    );
+    assert_eq!(reported_zero, "3 rows | time: 1.500 ms (server: <1 ms)");
+    let server = voyager_drivers::QuerySummary {
+        execution_time_ms: 12,
+        ..voyager_drivers::QuerySummary::default()
+    };
+    assert_eq!(
+        format_footer(2, &server, Some(1.5), true),
+        "2 rows | time: 1.500 ms (server: 12 ms)"
+    );
+    assert_eq!(
+        format_footer(2, &server, Some(1.5), false),
+        "2 rows | time: 1.500 ms"
+    );
+    assert_eq!(format_footer(2, &server, None, true), "2 rows");
     let write = voyager_drivers::QuerySummary {
         nodes_created: 2,
         relationships_created: 1,
         properties_set: 4,
         ..voyager_drivers::QuerySummary::default()
     };
-    let write_footer = format_footer(0, &write, None);
+    let write_footer = format_footer(0, &write, None, true);
     assert_eq!(
         write_footer,
         "0 rows | nodes created: 2 | relationships created: 1 | properties set: 4"
@@ -3047,6 +5405,23 @@ fn assert_ok(reply: &ShellReply, what: &str) {
         reply.stderr,
         reply.stdout
     );
+}
+
+fn completion_values(session: &ShellSession, line: &str) -> Vec<String> {
+    let data = session
+        .completion
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut completer = ShellCompleter::new(
+        Arc::new(RwLock::new(data)),
+        Arc::new(RwLock::new(session.dialect())),
+    );
+    completer
+        .complete(line, line.len())
+        .into_iter()
+        .map(|suggestion| suggestion.value)
+        .collect()
 }
 
 #[tokio::test]
@@ -4167,4 +6542,1315 @@ async fn shell_compile_bolt_unknown_product_and_server_info_error_fail_closed() 
     );
     assert!(fk_compile.stderr.contains("4.22.6"), "{fk_compile:?}");
     fk_session.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Live shell datatype-row tests. Every test skips when its database port is
+// unreachable unless VOYAGER_LIVE_REQUIRED turns it into a failure.
+// ---------------------------------------------------------------------------
+
+fn live_required_shell() -> bool {
+    matches!(
+        std::env::var("VOYAGER_LIVE_REQUIRED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn require_live_shell(port: u16, label: &str) -> bool {
+    if reachable(port) {
+        return true;
+    }
+    let message = format!("{label} is not reachable on {}:{port}", live_host());
+    assert!(
+        !live_required_shell(),
+        "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+    );
+    eprintln!("[SKIP] {message}");
+    false
+}
+
+fn literal_to_json_live(value: &LiteralValue) -> serde_json::Value {
+    match value {
+        LiteralValue::Null => serde_json::Value::Null,
+        LiteralValue::Bool(value) => serde_json::Value::Bool(*value),
+        LiteralValue::Int64(value) => serde_json::json!(value),
+        LiteralValue::Float64(value) => serde_json::Number::from_f64(*value)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        LiteralValue::String(value)
+        | LiteralValue::Date(value)
+        | LiteralValue::DateTime(value)
+        | LiteralValue::LocalDateTime(value)
+        | LiteralValue::Time(value)
+        | LiteralValue::LocalTime(value)
+        | LiteralValue::Duration(value) => serde_json::Value::String(value.clone()),
+        LiteralValue::List(items) => {
+            serde_json::Value::Array(items.iter().map(literal_to_json_live).collect())
+        }
+        LiteralValue::Map(entries) => serde_json::Value::Object(
+            entries
+                .iter()
+                .map(|(key, value)| (key.clone(), literal_to_json_live(value)))
+                .collect(),
+        ),
+        LiteralValue::Point2D { srid, x, y } => {
+            serde_json::json!({"srid": srid, "x": x, "y": y})
+        }
+        LiteralValue::Point3D { srid, x, y, z } => {
+            serde_json::json!({"srid": srid, "x": x, "y": y, "z": z})
+        }
+        LiteralValue::ParameterRef(name) => serde_json::Value::String(name.clone()),
+    }
+}
+
+fn compile_live_query(
+    dialect: voyager_ogm::Dialect,
+    build: impl FnOnce(&mut QueryBuilder),
+) -> (String, String) {
+    let mut builder = QueryBuilder::new();
+    build(&mut builder);
+    let compiled = builder
+        .compile(dialect, &voyager_ogm::CompileOptions::default())
+        .expect("compile live shell query");
+    let params = compiled
+        .parameters
+        .iter()
+        .map(|(key, value)| (key.clone(), literal_to_json_live(value)))
+        .collect::<serde_json::Map<_, _>>();
+    (
+        compiled.statement,
+        serde_json::Value::Object(params).to_string(),
+    )
+}
+
+async fn submit_compiled(session: &mut ShellSession, compiled: &(String, String)) -> ShellReply {
+    let params = submit(session, &format!(":params {}", compiled.1)).await;
+    assert_ok(&params, ":params for compiled query");
+    submit(session, &terminated(compiled.0.clone())).await
+}
+
+fn assert_type_cells(plain: &str, expected: &[&str], what: &str) {
+    let lines = plain
+        .lines()
+        .filter(|line| line.starts_with('│'))
+        .collect::<Vec<_>>();
+    let type_row = lines.get(1).unwrap_or_else(|| {
+        panic!("{what}: no datatype row in output:\n{plain}");
+    });
+    let cells = type_row
+        .split('│')
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(cells, expected, "{what}: type row mismatch in:\n{plain}");
+}
+
+#[tokio::test]
+async fn live_shell_neo4j_inferred_datatypes_and_toggle() {
+    let host = live_host();
+    if !require_live_shell(7687, "Neo4j") {
+        return;
+    }
+    let started = Instant::now();
+    let uri = format!("bolt://neo4j:voyagerpass123@{host}:7687");
+    let label = unique("ZzF703Neo");
+    let rel_type = unique("ZZ_F703_REL").to_ascii_uppercase();
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let _guard = lock_live_shell().await;
+    let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+        .await
+        .expect("connect Neo4j shell");
+
+    let create_a = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("a"),
+            vec![label.clone()],
+            vec![
+                ("tag", LiteralValue::String("a".to_string())),
+                ("name", LiteralValue::String("Ada".to_string())),
+                ("birth_year", LiteralValue::Int64(1815)),
+            ],
+        );
+    });
+    let create_b = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("b"),
+            vec![label.clone()],
+            vec![
+                ("tag", LiteralValue::String("b".to_string())),
+                ("name", LiteralValue::String("Grace".to_string())),
+            ],
+        );
+    });
+    let create_rel = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node_with_props(
+            Some("a"),
+            vec![label.clone()],
+            vec![("tag", LiteralValue::String("a".to_string()))],
+        );
+        b.r#match().node_with_props(
+            Some("b"),
+            vec![label.clone()],
+            vec![("tag", LiteralValue::String("b".to_string()))],
+        );
+        b.create_relationship(
+            "a",
+            rel_type.clone(),
+            voyager_ogm::ast::Direction::Outgoing,
+            Some("r"),
+            "b",
+            vec![("since", LiteralValue::Int64(2020))],
+        )
+        .expect("relationship creation compiles");
+    });
+    for statement in [create_a, create_b, create_rel] {
+        let reply = submit_compiled(&mut session, &statement).await;
+        assert_ok(&reply, "Neo4j fixture setup");
+    }
+
+    let scalars = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#return();
+        let i = b.literal(LiteralValue::Int64(42));
+        b.select_expr(i, Some("i"));
+        let f = b.literal(LiteralValue::Float64(1.5));
+        b.select_expr(f, Some("f"));
+        let flag = b.literal(LiteralValue::Bool(true));
+        b.select_expr(flag, Some("b"));
+        let s = b.literal(LiteralValue::String("ada".to_string()));
+        b.select_expr(s, Some("s"));
+        let big = b.literal(LiteralValue::Int64(1_234_567_890));
+        b.select_expr(big, Some("big"));
+    });
+    let date_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#return();
+        let date = b.lit_date("1815-12-10").expect("date literal");
+        b.select_expr(date, Some("d"));
+        let lt = b.lit_localtime("12:30:00").expect("local time literal");
+        b.select_expr(lt, Some("lt"));
+        let t = b.lit_time("12:30:00Z").expect("time literal");
+        b.select_expr(t, Some("t"));
+    });
+    let datetime_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#return();
+        let ldt = b
+            .lit_localdatetime("1815-12-10T12:30:00")
+            .expect("local datetime literal");
+        b.select_expr(ldt, Some("ldt"));
+        let dt = b
+            .lit_datetime("1815-12-10T12:30:00Z")
+            .expect("datetime literal");
+        b.select_expr(dt, Some("dt"));
+        let dur = b.lit_duration("P1Y2M3D").expect("duration literal");
+        b.select_expr(dur, Some("dur"));
+    });
+    let list_map_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#return();
+        let ints = b.literal(LiteralValue::List(vec![
+            LiteralValue::Int64(1),
+            LiteralValue::Int64(2),
+        ]));
+        b.select_expr(ints, Some("ints"));
+        let mixed = b.literal(LiteralValue::List(vec![
+            LiteralValue::String("x".to_string()),
+            LiteralValue::Int64(1),
+        ]));
+        b.select_expr(mixed, Some("mixed"));
+        let map = b.literal(LiteralValue::Map(vec![(
+            "k".to_string(),
+            LiteralValue::Int64(1),
+        )]));
+        b.select_expr(map, Some("map"));
+    });
+    let graph_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match()
+            .node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![("tag", LiteralValue::String("a".to_string()))],
+            )
+            .to(vec![rel_type.clone()], Some("r"))
+            .node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![("tag", LiteralValue::String("b".to_string()))],
+            );
+        let a = b.ident("a");
+        b.select_expr(a, Some("node"));
+        let r = b.ident("r");
+        b.select_expr(r, Some("rel"));
+    });
+    let cleanup = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node(Some("n"), vec![label.clone()]);
+        b.detach_delete(vec!["n"]);
+    });
+
+    let scalars_reply = submit_compiled(&mut session, &scalars).await;
+    assert_ok(&scalars_reply, "Neo4j scalars query");
+    let date_reply = submit_compiled(&mut session, &date_query).await;
+    assert_ok(&date_reply, "Neo4j date/time query");
+    let datetime_reply = submit_compiled(&mut session, &datetime_query).await;
+    assert_ok(&datetime_reply, "Neo4j datetime/duration query");
+    let list_map_reply = submit_compiled(&mut session, &list_map_query).await;
+    assert_ok(&list_map_reply, "Neo4j list/map query");
+    let graph_reply = submit_compiled(&mut session, &graph_query).await;
+    assert_ok(&graph_reply, "Neo4j node/relationship query");
+    let cleanup_reply = submit_compiled(&mut session, &cleanup).await;
+    assert_ok(&cleanup_reply, "Neo4j cleanup");
+
+    assert_ok(
+        &submit(&mut session, ":datatypes off").await,
+        ":datatypes off",
+    );
+    let off_reply = submit_compiled(&mut session, &scalars).await;
+    assert_ok(&off_reply, "Neo4j scalars after :datatypes off");
+    session.shutdown().await;
+
+    let scalars_plain = strip_ansi(&scalars_reply.stdout);
+    assert_type_cells(
+        &scalars_plain,
+        &["int", "float", "bool", "str", "int"],
+        "Neo4j scalars",
+    );
+    assert!(scalars_plain.contains("│  42 │"), "{scalars_plain}");
+    assert!(scalars_plain.contains("1234567890"), "{scalars_plain}");
+    assert!(!scalars_plain.contains("1,234,567,890"), "{scalars_plain}");
+    let date_plain = strip_ansi(&date_reply.stdout);
+    assert_type_cells(
+        &date_plain,
+        &["date", "local_time", "time"],
+        "Neo4j date/time",
+    );
+    let datetime_plain = strip_ansi(&datetime_reply.stdout);
+    assert_type_cells(
+        &datetime_plain,
+        &["local_datetime", "datetime", "duration"],
+        "Neo4j datetime/duration",
+    );
+    let list_map_plain = strip_ansi(&list_map_reply.stdout);
+    assert_type_cells(
+        &list_map_plain,
+        &["list<int>", "list", "map"],
+        "Neo4j list/map",
+    );
+    let graph_plain = strip_ansi(&graph_reply.stdout);
+    assert_type_cells(
+        &graph_plain,
+        &["node", "relationship"],
+        "Neo4j node/relationship",
+    );
+    let off_plain = strip_ansi(&off_reply.stdout);
+    assert!(
+        !off_plain.lines().any(|line| line.starts_with("│ str")),
+        "datatypes off kept the type row:\n{off_plain}"
+    );
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell Neo4j inferred datatypes in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "Neo4j live datatype test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_shell_memgraph_inferred_datatypes() {
+    let host = live_host();
+    if !require_live_shell(7688, "Memgraph") {
+        return;
+    }
+    let started = Instant::now();
+    let uri = format!("bolt://{host}:7688");
+    let label = unique("ZzF703Mem");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let _guard = lock_live_shell().await;
+    let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+        .await
+        .expect("connect Memgraph shell");
+
+    let create = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![label.clone()],
+            vec![
+                ("name", LiteralValue::String("Ada".to_string())),
+                ("birth_year", LiteralValue::Int64(1815)),
+            ],
+        );
+    });
+    assert_ok(
+        &submit_compiled(&mut session, &create).await,
+        "Memgraph fixture setup",
+    );
+    let scalars = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#return();
+        let i = b.literal(LiteralValue::Int64(7));
+        b.select_expr(i, Some("i"));
+        let f = b.literal(LiteralValue::Float64(2.5));
+        b.select_expr(f, Some("f"));
+        let s = b.literal(LiteralValue::String("ada".to_string()));
+        b.select_expr(s, Some("s"));
+        let ints = b.literal(LiteralValue::List(vec![
+            LiteralValue::Int64(1),
+            LiteralValue::Int64(2),
+        ]));
+        b.select_expr(ints, Some("ints"));
+        let map = b.literal(LiteralValue::Map(vec![(
+            "k".to_string(),
+            LiteralValue::Int64(1),
+        )]));
+        b.select_expr(map, Some("map"));
+    });
+    let node_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node_with_props(
+            Some("n"),
+            vec![label.clone()],
+            Vec::<(&str, LiteralValue)>::new(),
+        );
+        let n = b.ident("n");
+        b.select_expr(n, Some("node"));
+    });
+    let cleanup = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node(Some("n"), vec![label.clone()]);
+        b.detach_delete(vec!["n"]);
+    });
+
+    let scalars_reply = submit_compiled(&mut session, &scalars).await;
+    assert_ok(&scalars_reply, "Memgraph scalars query");
+    let node_reply = submit_compiled(&mut session, &node_query).await;
+    assert_ok(&node_reply, "Memgraph node query");
+    assert_ok(
+        &submit_compiled(&mut session, &cleanup).await,
+        "Memgraph cleanup",
+    );
+    session.shutdown().await;
+
+    assert_type_cells(
+        &strip_ansi(&scalars_reply.stdout),
+        &["int", "float", "str", "list<int>", "map"],
+        "Memgraph scalars",
+    );
+    assert_type_cells(&strip_ansi(&node_reply.stdout), &["node"], "Memgraph node");
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell Memgraph inferred datatypes in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "Memgraph live datatype test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_shell_property_completion_on_memgraph() {
+    let host = live_host();
+    if !require_live_shell(7688, "Memgraph") {
+        return;
+    }
+    let started = Instant::now();
+    let label = format!("zz_fix708_m_{}", unique("l"));
+    let other = format!("zz_fix708_m_{}", unique("o"));
+    let prop_a = "zz_fix708_alpha";
+    let prop_b = "zz_fix708_beta";
+    let prop_c = "zz_fix708_gamma";
+    let uri = format!("bolt://{host}:7688");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let _guard = lock_live_shell().await;
+    let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+        .await
+        .expect("connect Memgraph shell");
+
+    let create = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![label.clone()],
+            vec![
+                (prop_a, LiteralValue::String("a".to_string())),
+                (prop_b, LiteralValue::Int64(7)),
+            ],
+        );
+    });
+    let create_other = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![other.clone()],
+            vec![(prop_c, LiteralValue::String("c".to_string()))],
+        );
+    });
+    assert_ok(
+        &submit_compiled(&mut session, &create).await,
+        "Memgraph property fixture",
+    );
+    assert_ok(
+        &submit_compiled(&mut session, &create_other).await,
+        "Memgraph second property fixture",
+    );
+    assert_ok(
+        &submit(&mut session, ":refresh").await,
+        "Memgraph property completion refresh",
+    );
+
+    let global = session
+        .completion
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .properties
+        .clone();
+    for property in [prop_a, prop_b, prop_c] {
+        assert!(
+            global.iter().any(|key| key == property),
+            "Memgraph completion missing {property}: {global:?}"
+        );
+    }
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.")),
+        vec![prop_a.to_string(), prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.zz_fix708_b")),
+        vec![prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{other}) RETURN n.")),
+        vec![prop_c.to_string()]
+    );
+
+    let cleanup = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node(Some("n"), vec![label.clone()]);
+        b.detach_delete(vec!["n"]);
+    });
+    let cleanup_other = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node(Some("n"), vec![other.clone()]);
+        b.detach_delete(vec!["n"]);
+    });
+    assert_ok(
+        &submit_compiled(&mut session, &cleanup).await,
+        "Memgraph property cleanup",
+    );
+    assert_ok(
+        &submit_compiled(&mut session, &cleanup_other).await,
+        "Memgraph second property cleanup",
+    );
+    session.shutdown().await;
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell Memgraph property completion in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "Memgraph property completion test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_shell_property_completion_on_falkordb() {
+    let host = live_host();
+    if !require_live_shell(6379, "FalkorDB") {
+        return;
+    }
+    let started = Instant::now();
+    let graph = unique("zz_fix708_falk");
+    let label = format!("zz_fix708_f_{}", unique("l"));
+    let other = format!("zz_fix708_f_{}", unique("o"));
+    let prop_a = "zz_fix708_alpha";
+    let prop_b = "zz_fix708_beta";
+    let prop_c = "zz_fix708_gamma";
+    let uri = format!("falkordb://{host}:6379?graph={graph}");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let _guard = lock_live_shell().await;
+    let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+        .await
+        .expect("connect FalkorDB shell");
+
+    let create = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![label.clone()],
+            vec![
+                (prop_a, LiteralValue::String("a".to_string())),
+                (prop_b, LiteralValue::Int64(7)),
+            ],
+        );
+    });
+    let create_other = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![other.clone()],
+            vec![(prop_c, LiteralValue::String("c".to_string()))],
+        );
+    });
+    assert_ok(
+        &submit_compiled(&mut session, &create).await,
+        "FalkorDB property fixture",
+    );
+    assert_ok(
+        &submit_compiled(&mut session, &create_other).await,
+        "FalkorDB second property fixture",
+    );
+    assert_ok(
+        &submit(&mut session, ":refresh").await,
+        "FalkorDB property completion refresh",
+    );
+
+    let global = session
+        .completion
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .properties
+        .clone();
+    for property in [prop_a, prop_b, prop_c] {
+        assert!(
+            global.iter().any(|key| key == property),
+            "FalkorDB completion missing {property}: {global:?}"
+        );
+    }
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.")),
+        vec![prop_a.to_string(), prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.zz_fix708_b")),
+        vec![prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{other}) RETURN n.")),
+        vec![prop_c.to_string()]
+    );
+
+    session.shutdown().await;
+    let parsed = ParsedUri::parse(&uri).expect("parse FalkorDB property URI");
+    if let Ok(mut connection) = voyager_drivers::RedisConnection::connect(&parsed).await {
+        let _ = connection.graph_delete(&graph).await;
+        let _ = connection.close().await;
+    }
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell FalkorDB property completion in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "FalkorDB property completion test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_shell_postgres19_and_age_declared_datatypes_on_zero_rows() {
+    let host = live_host();
+    let started = Instant::now();
+    let mut ran_any = false;
+
+    if require_live_shell(5456, "PostgreSQL 19") {
+        ran_any = true;
+        let uri = format!("postgresql://postgres:voyagerpass123@{host}:5456/voyager_graph");
+        let query = compile_live_query(voyager_ogm::Dialect::SqlPgq, |b| {
+            b.r#return();
+            let id = b.literal(LiteralValue::Int64(1));
+            b.select_expr(id, Some("id"));
+            let score = b.literal(LiteralValue::Float64(1.5));
+            b.select_expr(score, Some("score"));
+            let name = b.literal(LiteralValue::String("ada".to_string()));
+            b.select_expr(name, Some("name"));
+            let active = b.literal(LiteralValue::Bool(true));
+            b.select_expr(active, Some("active"));
+            let born = b.lit_date("1815-12-10").expect("date literal");
+            b.select_expr(born, Some("born"));
+            let seen = b
+                .lit_localdatetime("1815-12-10T12:30:00")
+                .expect("local datetime literal");
+            b.select_expr(seen, Some("seen"));
+            b.limit(0);
+        });
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect PostgreSQL 19 shell");
+        let reply = submit_compiled(&mut session, &query).await;
+        assert_ok(&reply, "PostgreSQL 19 zero-row declared types");
+        session.shutdown().await;
+
+        let plain = strip_ansi(&reply.stdout);
+        let type_row = plain
+            .lines()
+            .filter(|line| line.starts_with('│'))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no type row in PostgreSQL 19 output:\n{plain}"));
+        for label in ["int", "str", "bool", "date", "local_datetime"] {
+            assert!(
+                type_row.split('│').any(|cell| cell.trim() == label),
+                "missing declared type {label} in:\n{plain}"
+            );
+        }
+        assert!(
+            type_row
+                .split('│')
+                .any(|cell| matches!(cell.trim(), "decimal" | "float")),
+            "missing numeric declared type in:\n{plain}"
+        );
+        assert!(plain.contains("0 rows"), "{plain}");
+    }
+
+    if require_live_shell(5455, "Apache AGE") {
+        ran_any = true;
+        let graph = unique("zz_f703_age");
+        let uri = format!("age://postgres:voyagerpass123@{host}:5455/voyager_graph");
+        let query = compile_live_query(voyager_ogm::Dialect::age(&graph), |b| {
+            b.r#return();
+            let id = b.literal(LiteralValue::Int64(1));
+            b.select_expr(id, Some("id"));
+            let name = b.literal(LiteralValue::String("ada".to_string()));
+            b.select_expr(name, Some("name"));
+            b.limit(0);
+        });
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Apache AGE shell");
+        assert_ok(
+            &submit(&mut session, &format!("SELECT create_graph('{graph}');")).await,
+            "create AGE graph",
+        );
+        let reply = submit_compiled(&mut session, &query).await;
+        assert_ok(&reply, "Apache AGE zero-row declared types");
+        assert_ok(
+            &submit(
+                &mut session,
+                &format!("SELECT drop_graph('{graph}', true);"),
+            )
+            .await,
+            "drop AGE graph",
+        );
+        session.shutdown().await;
+
+        let plain = strip_ansi(&reply.stdout);
+        assert_type_cells(&plain, &["agtype", "agtype"], "Apache AGE zero rows");
+        assert!(plain.contains("0 rows"), "{plain}");
+    }
+
+    if !ran_any {
+        return;
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell PostgreSQL 19/AGE declared datatypes in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "PostgreSQL 19/AGE live datatype test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
+    let host = live_host();
+    let started = Instant::now();
+    let mut ran_any = false;
+
+    if require_live_shell(7687, "Neo4j") {
+        ran_any = true;
+        let label = format!("zz_feat704_{}", unique("n"));
+        let rel_type = format!("ZZ_FEAT704_REL_{}", unique("r").to_ascii_uppercase());
+        let constraint_name = format!("zz_feat704_c_{}", unique("c").to_ascii_lowercase());
+        let index_name = format!("zz_feat704_i_{}", unique("i").to_ascii_lowercase());
+        let rel_index_name = format!("zz_feat704_r_{}", unique("ri").to_ascii_lowercase());
+        let email_a = format!("zz_feat704_a_{}@example.test", unique("e"));
+        let email_b = format!("zz_feat704_b_{}@example.test", unique("e"));
+        let uri = format!("bolt://neo4j:voyagerpass123@{host}:7687");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Neo4j shell");
+
+        for statement in [
+            format!(
+                "CREATE CONSTRAINT {constraint_name} IF NOT EXISTS FOR (n:{label}) REQUIRE n.email IS UNIQUE;"
+            ),
+            format!("CREATE INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.name);"),
+            format!(
+                "CREATE INDEX {rel_index_name} IF NOT EXISTS FOR ()-[r:{rel_type}]-() ON (r.since);"
+            ),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Neo4j describe fixture DDL",
+            );
+        }
+
+        let create_a = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_a.clone())),
+                    ("name", LiteralValue::String("Ada".to_string())),
+                    ("birth_year", LiteralValue::Int64(1815)),
+                ],
+            );
+        });
+        let create_b = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_b.clone())),
+                    ("name", LiteralValue::String("Grace".to_string())),
+                    ("birth_year", LiteralValue::Int64(1906)),
+                ],
+            );
+        });
+        let create_rel = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.r#match().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_a.clone()))],
+            );
+            b.r#match().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_b.clone()))],
+            );
+            b.create_relationship(
+                "a",
+                rel_type.clone(),
+                voyager_ogm::ast::Direction::Outgoing,
+                Some("r"),
+                "b",
+                vec![("since", LiteralValue::Int64(2020))],
+            )
+            .expect("Neo4j path fixture relationship compiles");
+        });
+        for (statement, what) in [
+            (&create_a, "Neo4j path fixture node a"),
+            (&create_b, "Neo4j path fixture node b"),
+            (&create_rel, "Neo4j path fixture relationship"),
+        ] {
+            assert_ok(&submit_compiled(&mut session, statement).await, what);
+        }
+
+        let path_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.r#match();
+            b.path_variable("p");
+            b.node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_a.clone()))],
+            )
+            .to(vec![rel_type.clone()], Some("r"))
+            .node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_b.clone()))],
+            );
+            b.r#return();
+            let p = b.ident("p");
+            b.select_expr(p, Some("p"));
+        });
+        let path_reply = submit_compiled(&mut session, &path_query).await;
+        assert_ok(&path_reply, "Neo4j live path query");
+        let path_value = session
+            .last_result
+            .as_ref()
+            .and_then(|result| result.rows.first())
+            .and_then(|row| row.first())
+            .cloned()
+            .expect("Neo4j live path cell");
+        assert!(
+            matches!(path_value, ResultValue::Path(_)),
+            "Neo4j live path query did not return a path: {path_value:?}"
+        );
+        let path_cell = render::interactive_cell(&path_value).text;
+        assert_eq!(
+            path_cell,
+            format!(
+                "(:{label} {{name: \"Ada\", …}})-[:{rel_type} {{since: 2020}}]->(:{label} {{name: \"Grace\", …}})"
+            )
+        );
+        let path_plain = strip_ansi(&path_reply.stdout);
+        assert!(
+            path_plain.contains(&format!("(:{label} {{name: \"Ada\", …}})")),
+            "{path_plain}"
+        );
+        assert!(!path_plain.contains("\"kind\":\"path\""), "{path_plain}");
+
+        assert_ok(
+            &submit(&mut session, ":refresh").await,
+            "Neo4j describe refresh",
+        );
+        let label_reply = submit(&mut session, &format!(":describe {label}")).await;
+        assert_ok(&label_reply, "Neo4j :describe label");
+        let rel_reply = submit(&mut session, &format!(":describe :{rel_type}")).await;
+        assert_ok(&rel_reply, "Neo4j :describe relationship");
+
+        for statement in [
+            format!("MATCH (n:{label}) DETACH DELETE n;"),
+            format!("DROP INDEX {index_name} IF EXISTS;"),
+            format!("DROP INDEX {rel_index_name} IF EXISTS;"),
+            format!("DROP CONSTRAINT {constraint_name} IF EXISTS;"),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Neo4j describe cleanup",
+            );
+        }
+        session.shutdown().await;
+
+        let label_text = label_reply.stdout;
+        assert!(
+            label_text.contains(&format!(
+                "label {label} (3 properties, 1 constraint, 2 indexes)"
+            )),
+            "{label_text}"
+        );
+        assert!(label_text.contains("email: STRING, unique"), "{label_text}");
+        assert!(
+            label_text.contains("name: STRING, indexed BTREE"),
+            "{label_text}"
+        );
+        assert!(label_text.contains("birth_year: INTEGER"), "{label_text}");
+        assert!(
+            label_text.contains(&format!("unique node {label}(email)")),
+            "{label_text}"
+        );
+        assert!(
+            label_text.contains(&format!("BTREE node {label}(name)")),
+            "{label_text}"
+        );
+        let rel_text = rel_reply.stdout;
+        assert!(
+            rel_text.contains(&format!(
+                "relationship type {rel_type} (1 property, 0 constraints, 1 index)"
+            )),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains(&format!("endpoints: (:{label})-[:{rel_type}]->(:{label})")),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains("since: INTEGER, indexed BTREE"),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains(&format!("BTREE relationship {rel_type}(since)")),
+            "{rel_text}"
+        );
+    }
+
+    if require_live_shell(7688, "Memgraph") {
+        ran_any = true;
+        let label = format!("zz_feat704_{}", unique("m"));
+        let rel_type = format!("ZZ_FEAT704_MR_{}", unique("mr").to_ascii_uppercase());
+        let email_a = format!("zz_feat704_a_{}@example.test", unique("e"));
+        let email_b = format!("zz_feat704_b_{}@example.test", unique("e"));
+        let uri = format!("bolt://{host}:7688");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Memgraph shell");
+
+        for statement in [
+            format!("CREATE CONSTRAINT ON (n:{label}) ASSERT n.email IS UNIQUE;"),
+            format!("CREATE CONSTRAINT ON (n:{label}) ASSERT n.birth_year IS TYPED INTEGER;"),
+            format!("CREATE INDEX ON :{label}(name);"),
+            format!("CREATE EDGE INDEX ON :{rel_type}(since);"),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Memgraph describe fixture DDL",
+            );
+        }
+        let create_a = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_a.clone())),
+                    ("name", LiteralValue::String("Ada".to_string())),
+                    ("birth_year", LiteralValue::Int64(1815)),
+                ],
+            );
+        });
+        let create_b = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_b.clone())),
+                    ("name", LiteralValue::String("Grace".to_string())),
+                    ("birth_year", LiteralValue::Int64(1906)),
+                ],
+            );
+        });
+        let create_rel = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.r#match().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_a.clone()))],
+            );
+            b.r#match().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_b.clone()))],
+            );
+            b.create_relationship(
+                "a",
+                rel_type.clone(),
+                voyager_ogm::ast::Direction::Outgoing,
+                Some("r"),
+                "b",
+                vec![("since", LiteralValue::Int64(2020))],
+            )
+            .expect("Memgraph describe fixture relationship compiles");
+        });
+        for (statement, what) in [
+            (&create_a, "Memgraph describe fixture node a"),
+            (&create_b, "Memgraph describe fixture node b"),
+            (&create_rel, "Memgraph describe fixture relationship"),
+        ] {
+            assert_ok(&submit_compiled(&mut session, statement).await, what);
+        }
+
+        assert_ok(
+            &submit(&mut session, ":refresh").await,
+            "Memgraph describe refresh",
+        );
+        let label_reply = submit(&mut session, &format!(":describe {label}")).await;
+        assert_ok(&label_reply, "Memgraph :describe label");
+        let rel_reply = submit(&mut session, &format!(":describe :{rel_type}")).await;
+        assert_ok(&rel_reply, "Memgraph :describe relationship");
+
+        for statement in [
+            format!("MATCH (n:{label}) DETACH DELETE n;"),
+            format!("DROP CONSTRAINT ON (n:{label}) ASSERT n.email IS UNIQUE;"),
+            format!("DROP CONSTRAINT ON (n:{label}) ASSERT n.birth_year IS TYPED INTEGER;"),
+            format!("DROP INDEX ON :{label}(name);"),
+            format!("DROP EDGE INDEX ON :{rel_type}(since);"),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Memgraph describe cleanup",
+            );
+        }
+        session.shutdown().await;
+
+        let label_text = label_reply.stdout;
+        assert!(
+            label_text.contains(&format!("label {label} (3 properties, 2 constraints, ")),
+            "{label_text}"
+        );
+        assert!(label_text.contains("email: STRING, unique"), "{label_text}");
+        assert!(label_text.contains("birth_year: INTEGER"), "{label_text}");
+        assert!(
+            label_text.contains("name: STRING, indexed BTREE"),
+            "{label_text}"
+        );
+        assert!(
+            label_text.contains(&format!("unique node {label}(email)")),
+            "{label_text}"
+        );
+        assert!(
+            label_text.contains(&format!("type node {label}(birth_year) :: INTEGER")),
+            "{label_text}"
+        );
+        let rel_text = rel_reply.stdout;
+        assert!(
+            rel_text.contains(&format!(
+                "relationship type {rel_type} (1 property, 0 constraints, 1 index)"
+            )),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains(&format!("endpoints: (:{label})-[:{rel_type}]->(:{label})")),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains("since: INTEGER, indexed BTREE"),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains(&format!("BTREE relationship {rel_type}(since)")),
+            "{rel_text}"
+        );
+    }
+
+    if !ran_any {
+        return;
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell describe on Neo4j/Memgraph and compact path in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "live describe/path test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+fn footer_server_ms(footer: &str) -> Option<u64> {
+    let start = footer.find("(server: ")? + "(server: ".len();
+    let rest = &footer[start..];
+    let end = rest.find(" ms)")?;
+    rest[..end].parse().ok()
+}
+
+fn footer_has_server_time(footer: &str) -> bool {
+    footer.contains("(server: <1 ms)") || footer_server_ms(footer).is_some_and(|server| server > 0)
+}
+
+#[tokio::test]
+async fn live_shell_server_timing_on_all_engines() {
+    let host = live_host();
+    let started = Instant::now();
+    let mut ran_any = false;
+    let small_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#return();
+        let one = b.literal(LiteralValue::Int64(1));
+        b.select_expr(one, Some("n"));
+    });
+    let large_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        let start = b.literal(LiteralValue::Int64(1));
+        let end = b.literal(LiteralValue::Int64(200_000));
+        let range = b.function("range", vec![start, end]);
+        b.unwind(range, "x");
+        b.r#return();
+        let x = b.ident("x");
+        let counted = b.function("count", vec![x]);
+        b.select_expr(counted, Some("c"));
+    });
+
+    if require_live_shell(7687, "Neo4j") {
+        ran_any = true;
+        let uri = format!("bolt://neo4j:voyagerpass123@{host}:7687");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Neo4j shell");
+        assert_ok(&submit(&mut session, ":timing on").await, "Neo4j timing on");
+        let small = submit_compiled(&mut session, &small_query).await;
+        assert_ok(&small, "Neo4j RETURN 1 timing query");
+        let small_plain = strip_ansi(&small.stdout);
+        let small_footer = small_plain.lines().last().unwrap_or("");
+        assert!(
+            small_footer.contains("time: ") && small_footer.contains("(server: "),
+            "Neo4j RETURN 1 footer missing server time:\n{small_plain}"
+        );
+        assert!(
+            footer_has_server_time(small_footer),
+            "Neo4j RETURN 1 server time was absent or zero: {small_footer:?}"
+        );
+        let reply = submit_compiled(&mut session, &large_query).await;
+        assert_ok(&reply, "Neo4j server timing query");
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: ") && footer.contains("(server: "),
+            "Neo4j footer missing server time:\n{plain}"
+        );
+        assert!(
+            footer_server_ms(footer).is_some_and(|server| server > 0),
+            "Neo4j server time was absent or zero: {footer:?}"
+        );
+    }
+
+    if require_live_shell(7688, "Memgraph") {
+        ran_any = true;
+        let uri = format!("bolt://{host}:7688");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Memgraph shell");
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "Memgraph timing on",
+        );
+        let small = submit_compiled(&mut session, &small_query).await;
+        assert_ok(&small, "Memgraph RETURN 1 timing query");
+        let small_plain = strip_ansi(&small.stdout);
+        let small_footer = small_plain.lines().last().unwrap_or("");
+        assert!(
+            small_footer.contains("time: ") && small_footer.contains("(server: "),
+            "Memgraph RETURN 1 footer missing server time:\n{small_plain}"
+        );
+        assert!(
+            footer_has_server_time(small_footer),
+            "Memgraph RETURN 1 server time was absent or zero: {small_footer:?}"
+        );
+        let reply = submit_compiled(&mut session, &large_query).await;
+        assert_ok(&reply, "Memgraph server timing query");
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: ") && footer.contains("(server: "),
+            "Memgraph footer missing server time:\n{plain}"
+        );
+        assert!(
+            footer_server_ms(footer).is_some_and(|server| server > 0),
+            "Memgraph server time was absent or zero: {footer:?}"
+        );
+    }
+
+    if require_live_shell(5456, "PostgreSQL 19") {
+        ran_any = true;
+        let uri = format!("postgresql://postgres:voyagerpass123@{host}:5456/voyager_graph");
+        let query = compile_live_query(voyager_ogm::Dialect::SqlPgq, |b| {
+            b.r#return();
+            let delay = b.literal(LiteralValue::Float64(0.05));
+            let slept = b.function("pg_sleep", vec![delay]);
+            b.select_expr(slept, Some("s"));
+        });
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect PostgreSQL 19 shell");
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "PostgreSQL 19 timing on",
+        );
+        let reply = submit_compiled(&mut session, &query).await;
+        assert_ok(&reply, "PostgreSQL 19 server timing query");
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: "),
+            "PostgreSQL 19 footer missing client time:\n{plain}"
+        );
+        assert!(
+            !footer.contains("(server:") && footer_server_ms(footer).is_none(),
+            "PostgreSQL 19 must not report client elapsed time as server time: {footer:?}"
+        );
+        let client_ms = footer
+            .split("time: ")
+            .nth(1)
+            .and_then(|rest| rest.split(" ms").next())
+            .and_then(|value| value.trim().parse::<f64>().ok());
+        assert!(
+            client_ms.is_some_and(|ms| ms >= 40.0),
+            "PostgreSQL 19 client time did not include pg_sleep: {footer:?}"
+        );
+    }
+
+    if require_live_shell(6379, "FalkorDB") {
+        ran_any = true;
+        let graph = unique("zz_feat705_falktiming");
+        let uri = format!("falkordb://{host}:6379?graph={graph}");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect FalkorDB shell");
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "FalkorDB timing on",
+        );
+        let small = submit_compiled(&mut session, &small_query).await;
+        assert_ok(&small, "FalkorDB RETURN 1 timing query");
+        let small_plain = strip_ansi(&small.stdout);
+        let small_footer = small_plain.lines().last().unwrap_or("");
+        assert!(
+            small_footer.contains("time: ") && small_footer.contains("(server: "),
+            "FalkorDB RETURN 1 footer missing server time:\n{small_plain}"
+        );
+        assert!(
+            footer_has_server_time(small_footer),
+            "FalkorDB RETURN 1 server time was absent or zero: {small_footer:?}"
+        );
+        let reply = submit_compiled(&mut session, &large_query).await;
+        assert_ok(&reply, "FalkorDB server timing query");
+        session.shutdown().await;
+        if let Ok(parsed) = ParsedUri::parse(&uri)
+            && let Ok(mut connection) = voyager_drivers::RedisConnection::connect(&parsed).await
+        {
+            let _ = connection.execute_raw(&["GRAPH.DELETE", &graph]).await;
+            let _ = connection.close().await;
+        }
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: ") && footer.contains("(server: "),
+            "FalkorDB footer missing server time:\n{plain}"
+        );
+        assert!(
+            footer_server_ms(footer).is_some_and(|server| server > 0),
+            "FalkorDB server time was absent or zero: {footer:?}"
+        );
+    }
+
+    if require_live_shell(5455, "Apache AGE") {
+        ran_any = true;
+        let graph = unique("zz_feat705_agetiming");
+        let uri = format!("age://postgres:voyagerpass123@{host}:5455/voyager_graph");
+        let query = compile_live_query(voyager_ogm::Dialect::age(&graph), |b| {
+            b.r#return();
+            let one = b.literal(LiteralValue::Int64(1));
+            b.select_expr(one, Some("n"));
+        });
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Apache AGE shell");
+        assert_ok(
+            &submit(&mut session, &format!("SELECT create_graph('{graph}');")).await,
+            "create Apache AGE timing graph",
+        );
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "Apache AGE timing on",
+        );
+        let reply = submit_compiled(&mut session, &query).await;
+        assert_ok(&reply, "Apache AGE server timing query");
+        assert_ok(
+            &submit(
+                &mut session,
+                &format!("SELECT drop_graph('{graph}', true);"),
+            )
+            .await,
+            "drop Apache AGE timing graph",
+        );
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: "),
+            "Apache AGE footer missing client time:\n{plain}"
+        );
+        assert!(
+            !footer.contains("(server:") && footer_server_ms(footer).is_none(),
+            "Apache AGE must not report client elapsed time as server time: {footer:?}"
+        );
+    }
+
+    if !ran_any {
+        return;
+    }
+    let elapsed = started.elapsed();
+    eprintln!("live shell server timing in {:.3}s", elapsed.as_secs_f64());
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "live server timing test returned suspiciously fast: {elapsed:?}"
+    );
 }

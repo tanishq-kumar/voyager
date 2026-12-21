@@ -1,0 +1,11 @@
+code: FMT_CHECK_FAILED
+severity: error
+area: cli
+cause_kind: user
+raised_as: exception
+engines: all
+summary: The Query Spec JSON document is not canonically formatted (`voyager fmt --check`).
+why: `voyager fmt --check` detected formatting differences relative to the canonical Query Spec JSON format.
+fix: Run `voyager fmt <spec.json>` without `--check` to reformat the document canonically.
+example: # Format a Query Spec file in place, then re-run --check:
+# voyager fmt query.spec.json && voyager fmt query.spec.json --check

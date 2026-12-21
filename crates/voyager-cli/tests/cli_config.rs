@@ -684,7 +684,11 @@ fn config_show_text_renders_the_shell_section() {
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
-    fs::write(repo.join("voyager.toml"), "[shell]\nauto_refresh = true\n").unwrap();
+    fs::write(
+        repo.join("voyager.toml"),
+        "[shell]\nauto_refresh = true\ndatatypes = false\n",
+    )
+    .unwrap();
 
     let output = base_cmd(&repo, &home)
         .args(["config", "show", "-f", "text"])
@@ -693,8 +697,8 @@ fn config_show_text_renders_the_shell_section() {
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
     assert!(
-        text.contains("[shell]\n  auto_refresh = true\n"),
-        "config show text omitted [shell]: {text}"
+        text.contains("[shell]\n  auto_refresh = true\n  datatypes = false\n"),
+        "config show text omitted [shell] fields: {text}"
     );
 }
 

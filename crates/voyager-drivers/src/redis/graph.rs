@@ -564,14 +564,29 @@ impl FalkorQueryResult {
     /// Converts this tabular query result into the workspace's unified [`QueryResult`].
     pub fn to_query_result(&self) -> Result<QueryResult> {
         let summary = self.statistics.to_query_summary();
+        let server_time_reported = falkor_statistics_report_execution_time(&self.statistics);
 
         if self.columns.is_empty() {
-            return Ok(QueryResult::empty(summary));
+            return Ok(QueryResult::empty(summary).with_server_time_reported(server_time_reported));
         }
 
         let batch = self.to_arrow_record_batch()?;
-        Ok(QueryResult::new(self.columns.clone(), vec![batch], summary))
+        Ok(QueryResult::new(self.columns.clone(), vec![batch], summary)
+            .with_server_time_reported(server_time_reported))
     }
+}
+
+fn falkor_statistics_report_execution_time(stats: &FalkorStatistics) -> bool {
+    stats.raw_stats.iter().any(|line| {
+        let Some((key, value)) = line.split_once(':') else {
+            return false;
+        };
+        key.trim() == "Query internal execution time"
+            && value
+                .split_whitespace()
+                .next()
+                .is_some_and(|number| number.parse::<f64>().is_ok_and(f64::is_finite))
+    })
 }
 
 /// Cached label, relationship type, and property key index tables for one FalkorDB graph.
@@ -764,8 +779,9 @@ impl FalkorCompactResult {
         mode: Option<ResultMode>,
     ) -> Result<QueryResult> {
         let summary = self.statistics.to_query_summary();
+        let server_time_reported = falkor_statistics_report_execution_time(&self.statistics);
         if self.columns.is_empty() {
-            return Ok(QueryResult::empty(summary));
+            return Ok(QueryResult::empty(summary).with_server_time_reported(server_time_reported));
         }
 
         let mut result_rows = Vec::with_capacity(self.rows.len());
@@ -778,20 +794,22 @@ impl FalkorCompactResult {
         }
 
         match mode {
-            Some(ResultMode::Rows) => Ok(QueryResult::from_rows(
-                self.columns.clone(),
-                result_rows,
-                Vec::new(),
-                summary,
-            )),
+            Some(ResultMode::Rows) => {
+                Ok(
+                    QueryResult::from_rows(self.columns.clone(), result_rows, Vec::new(), summary)
+                        .with_server_time_reported(server_time_reported),
+                )
+            }
             Some(ResultMode::Arrow) => {
                 let batch = values_to_record_batch(&self.columns, &result_rows)?;
-                Ok(QueryResult::new(self.columns.clone(), vec![batch], summary))
+                Ok(QueryResult::new(self.columns.clone(), vec![batch], summary)
+                    .with_server_time_reported(server_time_reported))
             }
             None => {
                 let batch = values_to_record_batch(&self.columns, &result_rows)?;
                 let needs_raw = crate::value::arrow::batch_needs_raw_rows(&batch);
-                let result = QueryResult::new(self.columns.clone(), vec![batch], summary);
+                let result = QueryResult::new(self.columns.clone(), vec![batch], summary)
+                    .with_server_time_reported(server_time_reported);
                 if needs_raw {
                     Ok(result.with_result_rows(result_rows))
                 } else {

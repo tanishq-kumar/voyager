@@ -1,0 +1,4 @@
+-- Removes only the exact PostgreSQL demo rows created by the gallery fixtures.
+DELETE FROM person WHERE (id = 1 AND name = 'Ada Lovelace' AND age = 36 AND bio = 'Writes the first algorithm intended for a machine.') OR (id = 2 AND name = 'Grace Hopper' AND age = 45 AND bio = 'Leads the compiler group and keeps the toolchain small.') OR (id = 3 AND name = 'Linus Torvalds' AND age = 34 AND bio = 'Maintains the kernel and reviews every patch.') OR (id = 4 AND name = 'Margaret Hamilton' AND age = 41 AND bio = 'Builds the guidance computer software and tests every branch.')
+DELETE FROM company WHERE (id = 1 AND name = 'Compiler Works' AND industry = 'software') OR (id = 2 AND name = 'Analytical Engine Labs' AND industry = 'computing')
+DELETE FROM knows WHERE (id = 1 AND source_id = 1 AND target_id = 2 AND since = 2020) OR (id = 2 AND source_id = 2 AND target_id = 3 AND since = 2021) OR (id = 3 AND source_id = 3 AND target_id = 4 AND since = 2022)

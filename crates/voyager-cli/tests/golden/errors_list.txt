@@ -1,0 +1,84 @@
+Code                                Severity  Area    Cause      Summary
+UNSUPPORTED_DIALECT                 error     query   engine     The target dialect is unknown or does not support the requested operation.
+UNSUPPORTED_FEATURE                 error     query   engine     The target dialect does not support a query construct or function, or the connected engine does not support the requested operation.
+UNKNOWN_NODE_LABEL                  error     schema  user       A node label referenced by the query or operation is not registered in the schema.
+UNKNOWN_GRAPH                       error     schema  user       A graph or schema namespace referenced by the query does not exist on the database.
+UNKNOWN_RELATIONSHIP_TYPE           error     schema  user       A relationship type referenced by the query or operation is not registered in the schema.
+PROPERTY_TYPE_MISMATCH              error     schema  user       A property value or expression does not match the declared schema type.
+UNDECLARED_PROPERTY                 warning   schema  user       A query or mutation references a property that is not declared in the schema.
+INCOMPATIBLE_ENDPOINTS              error     schema  user       Source or target node labels are incompatible with the relationship's schema definition.
+UNKNOWN_PROPERTY                    error     schema  user       A property or column referenced by the query does not exist on the database.
+UNIQUE_VIOLATION                    error     schema  user       A write violated a unique constraint on the database.
+NOT_NULL_VIOLATION                  error     schema  user       A write omitted a value required by a NOT NULL constraint on the database.
+UNKNOWN_DATABASE                    error     driver  user       The database named in the connection URI or statement does not exist on the server.
+UNKNOWN_FUNCTION                    error     query   user       The query calls a function or procedure that the database does not provide.
+UNSUPPORTED_TOPOLOGY_VERSION        error     schema  user       The graph topology schema document uses an unsupported format version.
+INVALID_CLAUSE                      error     query   user       A query clause has invalid syntax, ordering, or variable scoping.
+INVALID_SPEC                        error     spec    user       The Query Spec v1 JSON document failed structural or semantic validation.
+INVALID_NODE_HANDLE                 error     query   voyager    An internal AST node handle index is out of bounds in the arena.
+MISSING_FIELD                       error     query   user       A required AST field, clause operand, or query parameter is missing.
+AST_INVARIANT_VIOLATION             error     query   voyager    An internal AST structural invariant was violated during query construction or transformation.
+EMISSION_ERROR                      error     query   voyager    Query emission failed while translating the AST into the target dialect.
+CLAIMED_SIZE_EXCEEDS_BUFFER         error     driver  engine     A decoded wire element claimed a length larger than the available frame buffer.
+MISSING_COORDINATES                 error     value   user       A spatial Point is missing required coordinate components.
+CONNECTION_FAILED                   error     driver  transient  Failed to establish a network connection to the database host.
+AUTHENTICATION_FAILED               error     driver  user       The database rejected the supplied authentication credentials.
+POOL_EXHAUSTED                      error     driver  transient  The connection pool had no idle connections available before the acquire timeout elapsed.
+TIMEOUT                             error     driver  transient  A network socket or database operation timed out.
+PROTOCOL_ERROR                      error     driver  engine     A wire protocol framing, handshake, or serialization error occurred.
+TLS_ERROR                           error     driver  user       TLS negotiation or certificate verification failed.
+CLOSED                              error     driver  transient  The database connection, stream, or pool was closed during an operation.
+INVALID_URI                         error     driver  user       The database connection URI is malformed or uses an unrecognised scheme.
+MISSING_CREDENTIALS                 error     driver  user       Required connection credentials or environment variable could not be resolved.
+EXECUTION_ERROR                     error     driver  engine     The database engine reported an error while executing the statement.
+UNTERMINATED_QUERY_TEXT             error     driver  user       PostgreSQL or Apache AGE query text ends inside a string, quoted identifier, comment, or dollar-quoted string.
+ARROW_ERROR                         error     value   voyager    An Apache Arrow conversion, schema reconciliation, or IPC operation failed.
+TRANSACTION_ERROR                   error     tx      user       A transaction lifecycle, savepoint, commit, or rollback operation failed.
+SCHEMA_ERROR                        error     schema  user       A schema validation, DDL execution, or constraint operation failed.
+AMBIGUOUS_MODEL                     error     schema  user       Two or more declared models match an element's labels equally well.
+IO_ERROR                            error     driver  transient  An underlying operating system or network socket I/O error occurred.
+INVALID_PATH                        error     cli     user       A local input file path does not exist or cannot be read.
+INTERNAL_ERROR                      error     driver  voyager    An unexpected internal runtime error occurred in Voyager OGM.
+RECURSION_DEPTH_EXCEEDED            error     value   user       A Python input value or query specification exceeded the maximum recursion depth.
+FORKED_PROCESS_HANDLE               error     driver  user       A native client, transaction, or stream handle was used in a forked child process.
+CANCELLED                           error     driver  user       The running query or result stream was cancelled by the caller.
+UNSUPPORTED_OPTION                  error     driver  user       A per-call or per-session execution option is not supported by the target database engine.
+MIGRATION_ERROR                     error     schema  user       A schema migration definition, ordering chain, or step execution failed.
+MIGRATION_CHECKSUM_MISMATCH         error     schema  user       A migration file's SHA-256 checksum does not match `voyager.sum` or the checksum recorded in the database.
+MIGRATION_LOCKED                    error     schema  transient  Another migration runner currently holds an active lease lock on the target database.
+MIGRATION_GUARDRAIL_BLOCKED         error     schema  user       A migration run was refused by a configured safety guardrail.
+MIGRATION_IN_PROGRESS               error     schema  user       An interrupted or failed migration run is already recorded in progress on the database.
+MIGRATION_CHECK_FAILED              error     schema  user       A migration or drift CI check (`--check`) failed because pending changes or drift were found.
+CONFIG_ERROR                        error     cli     user       Loading, merging, or validating a project configuration file or profile failed.
+UNTRUSTED_SCHEMA_COMMAND            error     cli     user       Executing `[project] schema_command` requires explicit user trust.
+INVALID_SCHEMA                      error     schema  user       The Schema Spec v1 JSON document failed structural or semantic validation.
+READ_ONLY_UNSUPPORTED               error     driver  user       Read-only enforcement was requested for a backend or caller-supplied handle that cannot enforce it.
+READ_ONLY_VIOLATION                 error     driver  user       A write or schema-mutating operation was rejected because the session or connection is in read-only mode.
+DESTRUCTIVE_OPERATION_BLOCKED       error     driver  user       A destructive clause or schema-removal statement was blocked because the session is protected.
+POSTGRES_PGQ_UNAVAILABLE            error     driver  engine     Cannot execute a SQL/PGQ query because the PostgreSQL server has no SQL/PGQ support.
+FMT_CHECK_FAILED                    error     cli     user       The Query Spec JSON document is not canonically formatted (`voyager fmt --check`).
+NON_INTERACTIVE_PROMPT              error     cli     user       An interactive confirmation prompt was required in a non-interactive environment.
+SCHEMA_VALIDATION_ERROR             error     schema  user       A graph entity or query topology failed Python schema validation.
+FIELD_CONSTRAINT_ERROR              error     schema  user       A model field value violated a declared Field(...) constraint.
+NO_ELEMENT_IDENTITY                 error     schema  user       A relationship entity cannot be tracked or mutated without an element identity or declared primary key.
+STALE_MODEL_BINDING                 error     schema  user       A hydrated node no longer carries all labels required by its bound model class.
+BINDING_CONFLICT                    error     schema  user       A graph element's loaded label set resolved to a model incompatible with the requested model.
+DUCKDB_MULTISTATEMENT_PARAMS        error     bridge  engine     DuckDB cannot bind parameters outside the last statement of a multi-statement query.
+INVALID_INPUT                       error     bridge  user       An invalid connection URI, driver argument, or graph name was supplied.
+DUCKDB_UNION_POLARS_FALLBACK        warning   value   engine     An Arrow UNION column was converted to a tagged struct because Polars cannot import Arrow union types.
+DUCKPGQ_DDL_NOT_TRANSACTIONAL       warning   schema  engine     DuckPGQ property-graph DDL is not transactional and is not undone by a rollback.
+UNRESOLVED_TYPE_ANNOTATION          warning   schema  user       A stringified model field type annotation could not be resolved and fell back to `Any`.
+UNIT_OF_WORK_IDENTITY_MAP_DISABLED  warning   tx      user       `session.unit_of_work()` has no effect because the session identity map is disabled.
+UNDIRECTED_TRAVERSAL                warning   schema  user       A directed relationship type was traversed without specifying a direction.
+RUNTIME_PARAM_KEY_COLLISION         warning   query   user       Runtime parameter keys collided with compiled query parameters and overrode them.
+DRIVER_OPTION_IGNORED               warning   driver  engine     A non-semantic per-call or per-session execution option is unsupported on this engine and was ignored.
+MIGRATION_STEP_WARNING              warning   schema  engine     A migration step emitted a non-fatal warning (such as skipping an unsupported construct under `allow_unsupported`).
+BRIDGE_CANCEL_UNSUPPORTED           warning   driver  engine     In-flight query cancellation is not supported by this Python driver bridge.
+POSTGRES_PGQ_UNSUPPORTED            warning   driver  engine     The connected PostgreSQL server has no SQL/PGQ support.
+ROW_LIMIT_REACHED                   warning   cli     user       Query output stopped at the configured row cap and dropped at least one row.
+PROFILE_GUARDRAIL_OVERRIDDEN        warning   cli     user       A migration CLI flag loosened a guardrail that the active profile set.
+MISSING_CHECKSUM_MANIFEST           warning   schema  user       No `voyager.sum` checksum manifest was found in the migrations directory.
+EMPTY_REVISION                      warning   schema  user       A migration revision defines neither upgrade nor downgrade steps.
+MISSING_DOWNGRADE                   warning   schema  user       A migration revision defines upgrade steps without any downgrade steps.
+DESTRUCTIVE_UPGRADE_STEP            warning   schema  user       A migration upgrade step is classified as destructive.
+UNSUPPORTED_BY_ENGINE               warning   schema  engine     A migration step uses a schema construct that the target engine does not support.

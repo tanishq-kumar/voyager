@@ -20,6 +20,7 @@ use clap::{CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use serde_json::{Map, Value, json};
 
+mod column_types;
 mod config_cmd;
 mod connection;
 mod error;
@@ -28,6 +29,8 @@ mod exec_cmd;
 mod logging;
 mod migrate;
 mod output;
+mod schema_format;
+mod table_fit;
 
 use connection::{ConnectionArgs, resolve_optional_connection};
 use error::{EXIT_SUCCESS, Failure};
@@ -217,7 +220,13 @@ enum Commands {
                       --params-file work with every input mode; with --spec and --compiled a caller \
                       value is merged over the compiler's literal parameters, and any key in the \
                       reserved `$__v<n>` namespace (any case) is refused. Text output defaults to a \
-                      table; --format json, jsonl, and csv stream rows as they arrive from Bolt and \
+                      table; --format json streams rows as they arrive and includes `columns` plus a \
+                      parallel `column_types` field emitted as the last key of the document, after \
+                      `rows`, `row_count`, `truncated` and `warnings` (same labels as the shell \
+                      datatype row: metadata for PostgreSQL/AGE columns, otherwise inferred \
+                      incrementally from every emitted non-null value; empty results use metadata \
+                      when available and `unknown` otherwise, or `agtype` for AGE). --format jsonl and \
+                      csv stream rows as they arrive from Bolt and \
                       PostgreSQL, while FalkorDB buffers the whole RESP reply in the driver. \
                       Non-finite floats print as NaN, Infinity and -Infinity in table and CSV, and \
                       as the Query Spec tag {\"$voyager_float\": \"NaN\"} in JSON and JSONL at every \
@@ -231,7 +240,12 @@ enum Commands {
                       table, jsonl and csv print one `ROW_LIMIT_REACHED` warning to stderr. \
                       --limit 0 or --all disables the cap, and a large --limit changes only the \
                       output cap, not the wire fetch size, which stays clamped to a safe engine \
-                      maximum. -o writes a plain ASCII output to a file atomically without a cap \
+                      maximum. On a colour TTY, table output fits the terminal width by \
+                      truncating long headers and cells with an ellipsis, dropping trailing columns \
+                      with a note when even one-cell columns do not fit, and printing a dim hint \
+                      pointing at --format json or --output <file>; piped output, --non-interactive, \
+                      NO_COLOR and color-disabled output, and JSON/JSONL/CSV keep full values byte \
+                      for byte. -o writes a plain ASCII output to a file atomically without a cap \
                       unless --limit is explicit. On error \
                       or Ctrl-C the -o target is not replaced and stdout JSON closes with \
                       `truncated: true` and `aborted: true`, while the single error object is \
@@ -320,13 +334,15 @@ enum Commands {
                       directory (never in the project), with mode 0600, each statement is stored as \
                       one entry, and statements that look like they contain credentials are not \
                       recorded.\n\n\
-                      Meta-commands: :schema :labels :rels :indexes :profile :format :params \
-                      :begin :commit :rollback :compile :explain :timing :limit :auto-refresh \
-                      :export :refresh :help :quit. Run :help inside the shell for grouped, \
+                      Meta-commands: :schema :labels :rels :indexes :describe :profile :format :params \
+                      :begin :commit :rollback :compile :explain :timing :datatypes :expanded :limit \
+                      :auto-refresh :export :refresh :help :history :rerun :quit. Run :help inside the shell \
+                      for grouped, \
                       width-aware usage or :help <command> for one command. Typing `:` or `$` \
                       offers context-aware suggestions (meta-commands with descriptions, labels \
                       after `(n:`, relationship types after `-[r:`, properties after `n.`, valid \
-                      :params names after `$`, keywords elsewhere; :help lists command names) \
+                      :params names after `$`, labels and `:`-prefixed relationship types after \
+                      :describe, keywords elsewhere; :help lists command names) \
                       without auto-inserting a sole match; only Tab accepts one. A query-context \
                       menu closes when you type a character that cannot continue the token (space, \
                       `)`, `}`, `,`, `;` and similar punctuation). On a query line Tab switches an \
@@ -335,16 +351,23 @@ enum Commands {
                       the statement. The meta-command menu shows every matching command including a single match with \
                       its description, stays open and re-filters on Backspace/Delete while the line \
                       remains a meta-command or argument prefix, and closes on Esc until the next \
-                      edit. On a meta line Enter submits a complete meta-command (such as :help, \
-                      :quit, :format json or :auto-refresh on) or a command whose argument is still \
-                      empty when the command is valid without one (such as :help or :timing, showing \
-                      its state) unless the argument-menu selection was moved with Tab or an arrow \
-                      key, in which case Enter accepts the selected argument; a partial argument like \
+                      edit. On a meta line the menu highlight always shows what Enter does. An \
+                      argument menu for a command valid without an argument (such as :help or \
+                      :timing) draws no selected item until Tab or an arrow key moves the highlight, \
+                      so Enter on the empty argument submits the command and shows its state; a \
+                      command that requires an argument (such as :describe) highlights its first \
+                      suggestion and Enter accepts it (press Enter again to run it). An argument that \
+                      exactly matches an available value (such as :describe Person or :format json) \
+                      submits as typed instead of being replaced by a longer prefix, and bare \
+                      :describe submits and prints its usage error; a partial argument like \
                       :format j accepts the highlighted match. Accepting a meta-command that takes \
-                      arguments by Enter or Tab opens its argument suggestions right away (for \
-                      example :ti<Tab> shows on/off once :timing is accepted). Right/End accept the inline hint, Tab opens \
-                      or cycles the menu anywhere, nothing is offered after a completed meta \
-                      argument or on positional placeholders, and suggestions stay out of strings \
+                      arguments by Enter or Tab, including Tab on an exact command name such as \
+                      :describe, opens its argument suggestions right away (for example :ti<Tab> \
+                      shows on/off once :timing is accepted and :expanded shows auto/on/off). \
+                      Right/End accept the inline hint, Tab opens \
+                      or cycles the menu anywhere, exact matches are offered and nothing is offered \
+                      after a completed meta argument followed by a space or another token or on \
+                      positional placeholders, and suggestions stay out of strings \
                       and comments. Ctrl-C clears \
                       an open menu before printing `input cleared`. The prompt shows the detected \
                       engine (including `bolt` for an unrecognised Bolt product) plus `[*]` for an \
@@ -356,13 +379,58 @@ enum Commands {
                       output also prints a compact footer (suppressed by -q). \
                       --auto-refresh (or [shell] auto_refresh, or :auto-refresh on) \
                       refreshes schema autocomplete after schema-changing statements, deferred to \
-                      :commit and dropped on :rollback inside a transaction; :timing and \
-                      :auto-refresh arguments are case-insensitive and unsupported introspection \
-                      keeps auto-refresh off with one warning. :compile applies the \
+                      :commit and dropped on :rollback inside a transaction. Interactive table \
+                      cells show paths as directed chains with folded middle hops, bytes as a short \
+                      hex preview (empty bytes as <0 bytes>), points as point(x: ..., y: ..., srid: ...), spaced lists and maps \
+                      capped at five entries, and compact nodes that prefer identifying properties \
+                      (name, title, id, key, email). Interactive table results show a dimmed \
+                      datatype row and right-align numeric columns by \
+                      default; :datatypes [on|off] or [shell] datatypes controls it, and :export, \
+                      non-interactive output, JSON/JSONL/CSV and NO_COLOR keep the shared renderer. \
+                      :describe <label|:REL_TYPE> prints the facts present in the cached schema: \
+                      properties with their types (or `?` when the cached schema has no type for a \
+                      property), the constraints and indexes that apply, relationship endpoints when \
+                      the cached schema knows them, and entry counts; it reads only the cached schema \
+                      without querying the graph (the cached schema samples at most 100 entities per \
+                      label or relationship type: one sampling query per label and two per \
+                      relationship type, each with LIMIT 100, run sequentially on connect and on \
+                      :refresh, so property types or endpoints without an observation show `?` or \
+                      empty); an unknown name is an error, and it reports that it is \
+                      unavailable on engines without schema introspection. \
+                      :expanded [auto|on|off] renders each row as a vertical record block headed by \
+                      `─[ RECORD N ]─` with one column per line reusing the compact cell formatting \
+                      (nodes, relationships, paths, bytes, points, lists and maps) and the datatype in \
+                      parentheses when :datatypes is on; the default is off, auto uses records only when \
+                      the table does not fit the terminal width, lines are clipped to the terminal width, \
+                      a column label and type that do not fit put the value indented on the next line, \
+                      and zero rows keep the normal header table; :export, non-interactive output, \
+                      NO_COLOR and JSON/JSONL/CSV keep the shared renderer. :history [text|N] lists each distinct \
+                      numbered history entry once at its latest position (containing text case-insensitively \
+                      or the last N distinct entries) without changing the history, and :history itself is not \
+                      recorded; :rerun <N> loads the entry at absolute history position N into the \
+                      prompt for editing without executing it (entries hidden by :history dedupe \
+                      also load), restoring multiline newlines and recording nothing. When :timing is on and the server \
+                      reports an execution time (Neo4j and other Bolt servers: PULL t_last, else \
+                      PULL or RUN SUCCESS t_first; Memgraph PULL plan_execution_time; \
+                      FalkorDB over Redis statistics), the \
+                      table footer shows `time: <client> ms (server: <server> ms)`, or `(server: <1 ms)` when \
+                      the reported value is below 1 ms; a server that reports nothing, including PostgreSQL \
+                      and Apache AGE, shows the client time only. \
+                      :timing, :auto-refresh, :datatypes and :expanded arguments are case-insensitive and \
+                      unsupported introspection keeps auto-refresh off with one warning. :compile \
+                      applies the \
                       connected engine guards (detected Memgraph/FalkorDB product and FalkorDB \
-                      graph module version) like exec --spec. Schema autocomplete uses catalog \
-                      introspection with sample_size = 0 on connect and on :refresh, so it never \
-                      scans graph data.\n\n\
+                      graph module version) like exec --spec. Schema autocomplete reads catalog \
+                      labels, relationship types, constraints and indexes, then samples at most 100 \
+                      entities per label or relationship type for property keys and endpoints: one \
+                      sampling query per label and two per relationship type, each with LIMIT 100, \
+                      run sequentially on connect and on :refresh. When the variable's positive \
+                      labels are known from node patterns or `n:Label` predicates in the current \
+                      statement, `n.` property completion offers the union of those labels' sampled \
+                      properties; negated labels are ignored and `WITH ... AS n` renames or \
+                      unrecognized label expressions fall back to all sampled properties. On a \
+                      Memgraph server without catalog label/edge-type metadata commands it falls \
+                      back to scanning labels and relationship types during schema refresh.\n\n\
                       Shell requires an interactive terminal; with piped stdin or stdout it fails \
                       immediately with a usage error pointing at `voyager exec`. A build without the \
                       shell Cargo feature keeps the subcommand but reports that support is missing.",
@@ -1788,43 +1856,6 @@ async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<()
 /// Renders a schema as an indented text summary.
 pub(crate) fn render_schema_text(schema: &GraphSchema) -> String {
     use std::fmt::Write as _;
-    use voyager_drivers::introspect::{EntityKind, PropertyEntry};
-
-    fn property_line(out: &mut String, property: &PropertyEntry) {
-        let mut facts = vec![
-            property
-                .type_name
-                .clone()
-                .unwrap_or_else(|| "?".to_string()),
-        ];
-        if property.primary_key == Some(true) {
-            facts.push("primary key".to_string());
-        }
-        if property.unique {
-            facts.push("unique".to_string());
-        }
-        if !property.nullable {
-            facts.push("not null".to_string());
-        }
-        if property.indexed {
-            facts.push(format!(
-                "indexed {}",
-                property.index_type.as_deref().unwrap_or("")
-            ));
-        }
-        let _ = writeln!(
-            out,
-            "    {}: {}",
-            property.name,
-            facts.join(", ").trim_end()
-        );
-    }
-    fn entity(kind: EntityKind) -> &'static str {
-        match kind {
-            EntityKind::Node => "node",
-            EntityKind::Relationship => "relationship",
-        }
-    }
 
     let mut out = String::new();
     let source = &schema.source;
@@ -1856,7 +1887,7 @@ pub(crate) fn render_schema_text(schema: &GraphSchema) -> String {
     for node in &schema.nodes {
         let _ = writeln!(out, "  {}", node.name);
         for property in node.properties.values() {
-            property_line(&mut out, property);
+            let _ = writeln!(out, "{}", schema_format::property_line(property, "    "));
         }
     }
     let _ = writeln!(out, "\nrelationships ({}):", schema.relationships.len());
@@ -1877,51 +1908,16 @@ pub(crate) fn render_schema_text(schema: &GraphSchema) -> String {
             side(&rel.target_labels)
         );
         for property in rel.properties.values() {
-            property_line(&mut out, property);
+            let _ = writeln!(out, "{}", schema_format::property_line(property, "    "));
         }
     }
     let _ = writeln!(out, "\nconstraints ({}):", schema.constraints.len());
     for constraint in &schema.constraints {
-        let kind = match constraint.kind {
-            voyager_drivers::introspect::ConstraintKind::Unique => "unique",
-            voyager_drivers::introspect::ConstraintKind::Exists => "exists",
-            voyager_drivers::introspect::ConstraintKind::Key => "key",
-            voyager_drivers::introspect::ConstraintKind::Type => "type",
-        };
-        let mut line = format!(
-            "  {kind} {} {}({})",
-            entity(constraint.entity),
-            constraint.label_or_type,
-            constraint.properties.join(", ")
-        );
-        if let Some(property_type) = &constraint.property_type {
-            let _ = write!(line, " :: {property_type}");
-        }
-        if let Some(name) = &constraint.name {
-            let _ = write!(line, " [{name}]");
-        }
-        let _ = writeln!(out, "{line}");
+        let _ = writeln!(out, "{}", schema_format::constraint_line(constraint));
     }
     let _ = writeln!(out, "\nindexes ({}):", schema.indexes.len());
     for index in &schema.indexes {
-        let mut line = format!(
-            "  {} {} {}({})",
-            index.index_type,
-            entity(index.entity),
-            if index.labels_or_types.is_empty() {
-                "*".to_string()
-            } else {
-                index.labels_or_types.join("|")
-            },
-            index.properties.join(", ")
-        );
-        if let Some(name) = &index.name {
-            let _ = write!(line, " [{name}]");
-        }
-        if let Some(owner) = &index.owning_constraint {
-            let _ = write!(line, " backs {owner}");
-        }
-        let _ = writeln!(out, "{line}");
+        let _ = writeln!(out, "{}", schema_format::index_line(index));
     }
     if let Some(physical) = &schema.physical {
         let _ = writeln!(
@@ -2604,6 +2600,115 @@ mod tests {
             converted,
             json!({"name": "Alice", "age": 30, "tags": ["a", true]})
         );
+    }
+
+    #[test]
+    fn render_schema_text_bytes_are_stable() {
+        use voyager_drivers::introspect::{
+            ConstraintEntry, ConstraintKind, EntityKind, IndexEntry, SchemaBuilder, SourceInfo,
+        };
+        let mut builder = SchemaBuilder::new();
+        builder.add_property_type(EntityKind::Node, "Person", "email", Some("STRING"));
+        builder.add_property_type(EntityKind::Node, "Person", "name", Some("STRING"));
+        builder.add_property_type(EntityKind::Node, "Person", "age", Some("INTEGER"));
+        builder.add_property_type(EntityKind::Node, "Person", "note", None);
+        builder.add_property_type(EntityKind::Relationship, "KNOWS", "since", Some("INTEGER"));
+        builder.add_property_type(EntityKind::Relationship, "KNOWS", "weight", None);
+        builder.add_endpoint("KNOWS", Some("Person"), Some("Person"));
+        builder.add_endpoint("WORKS_AT", None, Some("Company"));
+        builder.add_constraint(ConstraintEntry {
+            entity: EntityKind::Node,
+            label_or_type: "Person".to_string(),
+            properties: vec!["email".to_string()],
+            kind: ConstraintKind::Unique,
+            property_type: None,
+            name: Some("person_email".to_string()),
+            engine_type: "UNIQUENESS".to_string(),
+            confidence: None,
+        });
+        builder.add_constraint(ConstraintEntry {
+            entity: EntityKind::Node,
+            label_or_type: "Person".to_string(),
+            properties: vec!["age".to_string()],
+            kind: ConstraintKind::Exists,
+            property_type: None,
+            name: Some("person_age_exists".to_string()),
+            engine_type: "EXISTENCE".to_string(),
+            confidence: None,
+        });
+        builder.add_constraint(ConstraintEntry {
+            entity: EntityKind::Node,
+            label_or_type: "Person".to_string(),
+            properties: vec!["name".to_string()],
+            kind: ConstraintKind::Key,
+            property_type: None,
+            name: Some("person_name_key".to_string()),
+            engine_type: "KEY".to_string(),
+            confidence: None,
+        });
+        builder.add_constraint(ConstraintEntry {
+            entity: EntityKind::Relationship,
+            label_or_type: "KNOWS".to_string(),
+            properties: vec!["since".to_string()],
+            kind: ConstraintKind::Type,
+            property_type: Some("INTEGER".to_string()),
+            name: None,
+            engine_type: "TYPE".to_string(),
+            confidence: None,
+        });
+        builder.add_index(IndexEntry {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["Person".to_string()],
+            properties: vec!["name".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("person_name".to_string()),
+            owning_constraint: None,
+            engine_type: "BTREE".to_string(),
+            options: None,
+            confidence: None,
+        });
+        builder.add_index(IndexEntry {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["Person".to_string()],
+            properties: vec!["email".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("person_email_idx".to_string()),
+            owning_constraint: Some("person_email".to_string()),
+            engine_type: "BTREE".to_string(),
+            options: None,
+            confidence: None,
+        });
+        builder.add_index(IndexEntry {
+            entity: EntityKind::Relationship,
+            labels_or_types: vec!["KNOWS".to_string()],
+            properties: vec!["since".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("knows_since".to_string()),
+            owning_constraint: None,
+            engine_type: "BTREE".to_string(),
+            options: None,
+            confidence: None,
+        });
+        builder.add_index(IndexEntry {
+            entity: EntityKind::Node,
+            labels_or_types: Vec::new(),
+            properties: vec!["any".to_string()],
+            index_type: "FULLTEXT".to_string(),
+            name: None,
+            owning_constraint: None,
+            engine_type: "FULLTEXT".to_string(),
+            options: None,
+            confidence: None,
+        });
+        let schema = builder.finish(SourceInfo {
+            engine: "neo4j".to_string(),
+            server_version: Some("5.26.0".to_string()),
+            edition: Some("community".to_string()),
+            database: Some("neo4j".to_string()),
+            sample_size: 1000,
+        });
+        let expected = "engine: neo4j 5.26.0 (community)\ndatabase: neo4j\nsample size: 1000\nconfidence: sampled\n\nnodes (1):\n  Person\n    age: INTEGER, not null\n    email: STRING, unique\n    name: STRING, primary key, unique, not null, indexed BTREE\n    note: ?\n\nrelationships (2):\n  KNOWS  (:Person)-[:KNOWS]->(:Person)\n    since: INTEGER, indexed BTREE\n    weight: ?\n  WORKS_AT  ()-[:WORKS_AT]->(:Company)\n\nconstraints (4):\n  exists node Person(age) [person_age_exists]\n  unique node Person(email) [person_email]\n  key node Person(name) [person_name_key]\n  type relationship KNOWS(since) :: INTEGER\n\nindexes (4):\n  FULLTEXT node *(any)\n  BTREE node Person(email) [person_email_idx] backs person_email\n  BTREE node Person(name) [person_name]\n  BTREE relationship KNOWS(since) [knows_since]\n";
+        assert_eq!(render_schema_text(&schema), expected);
     }
 
     #[test]

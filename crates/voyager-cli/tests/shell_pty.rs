@@ -724,6 +724,122 @@ fn pty_bracketed_multiline_paste_runs_only_on_submit_and_keeps_all_lines() {
 }
 
 #[test]
+fn pty_datatype_row_shows_on_result_and_datatypes_off_removes_it() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "datatypes", &[], &[]);
+
+    let shown = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let plain = plain_text(&shown);
+    assert!(plain.contains("│ name "), "{plain}");
+    assert!(plain.contains("│ str "), "{plain}");
+    assert!(plain.contains("│ int "), "{plain}");
+    assert!(plain.contains("│  30 │"), "{plain}");
+    assert!(
+        shown
+            .windows(b"\x1b[2mstr".len())
+            .any(|window| window == b"\x1b[2mstr"),
+        "datatype row was not dimmed: {plain}"
+    );
+
+    let off = shell.submit(b":datatypes off\r", b"datatypes: off");
+    assert!(plain_text(&off).contains("datatypes: off"));
+    let hidden = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let hidden_plain = plain_text(&hidden);
+    assert!(!hidden_plain.contains("│ str"), "{hidden_plain}");
+    assert!(!hidden_plain.contains("│ int"), "{hidden_plain}");
+    assert!(hidden_plain.contains('├'), "{hidden_plain}");
+    shell.quit();
+}
+
+#[test]
+fn pty_expanded_record_view_and_history_search() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "expanded-history", &[], &[]);
+
+    let table = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    assert!(plain_text(&table).contains('┌'));
+    let on = shell.submit(b":expanded on\r", b"expanded: on");
+    assert!(plain_text(&on).contains("expanded: on"));
+    let records = shell.submit(b"RETURN 1 AS n;\r", b"RECORD 1");
+    let records_text = plain_text(&records);
+    assert!(records_text.contains("RECORD 1"), "{records_text}");
+    assert!(!records_text.contains('┌'), "{records_text}");
+    let off = shell.submit(b":expanded off\r", b"expanded: off");
+    assert!(plain_text(&off).contains("expanded: off"));
+
+    let all = shell.submit(b":history\r", b"2: :expanded on");
+    let history_text = plain_text(&all);
+    assert!(history_text.contains("2: :expanded on"), "{history_text}");
+    assert!(history_text.contains("3: RETURN 1 AS n;"), "{history_text}");
+    assert!(history_text.contains("4: :expanded off"), "{history_text}");
+    assert!(
+        !history_text.contains("1: RETURN 1 AS n;"),
+        "duplicate history entry was listed twice: {history_text}"
+    );
+    let filtered = shell.submit(b":history RETURN 1\r", b"3: RETURN 1 AS n;");
+    let filtered_text = plain_text(&filtered);
+    assert!(
+        filtered_text.contains("3: RETURN 1 AS n;"),
+        "{filtered_text}"
+    );
+    assert!(
+        !filtered_text.contains("1: RETURN 1 AS n;"),
+        "{filtered_text}"
+    );
+    assert!(!filtered_text.contains(":expanded on"), "{filtered_text}");
+
+    let (_, history) = shell.quit();
+    assert!(history.contains("RETURN 1 AS n;"), "{history:?}");
+    assert!(!history.contains(":history"), "{history:?}");
+}
+
+#[test]
+fn pty_history_dedupes_and_rerun_loads_statement_for_editing() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "rerun-history", &[], &[]);
+    let runs = stub.run_count();
+
+    let _ = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let _ = shell.submit(b":timing\r", b"timing: off");
+    let _ = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    assert_eq!(stub.run_count(), runs + 2);
+
+    let history = shell.submit(b":history\r", b"3: RETURN 1 AS n;");
+    let history_text = plain_text(&history);
+    assert!(history_text.contains("2: :timing"), "{history_text}");
+    assert!(history_text.contains("3: RETURN 1 AS n;"), "{history_text}");
+    assert!(
+        !history_text.contains("1: RETURN 1 AS n;"),
+        "{history_text}"
+    );
+
+    let loaded = shell.send_expect(b":rerun 3\r", b"RETURN 1 AS n;", EXPECT_TIMEOUT);
+    let loaded_text = plain_text(&loaded);
+    assert!(
+        loaded_text.contains("RETURN 1 AS n;"),
+        "rerun did not load the entry into the prompt: {loaded_text}"
+    );
+    assert_eq!(
+        stub.run_count(),
+        runs + 2,
+        ":rerun executed the statement immediately"
+    );
+
+    let ran = shell.submit(b"\r", b"Alice");
+    assert_eq!(
+        stub.run_count(),
+        runs + 3,
+        "Enter on the rerun buffer did not execute the statement"
+    );
+    assert!(plain_text(&ran).contains("Alice"), "{}", shell.output());
+
+    let (_, history) = shell.quit();
+    assert!(history.contains("RETURN 1 AS n;"), "{history:?}");
+    assert!(!history.contains(":rerun"), "{history:?}");
+    assert!(!history.contains(":history"), "{history:?}");
+}
+
+#[test]
 fn pty_history_hint_is_dim_and_not_bright_white() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "hint", &[], &[]);
@@ -1355,6 +1471,21 @@ fn slow_type_text(shell: &mut PtyShell, text: &str) {
     pump_until_quiet(shell);
 }
 
+fn type_slow_40ms(shell: &mut PtyShell, text: &str) {
+    for ch in text.chars() {
+        thread::sleep(Duration::from_millis(40));
+        let mark = shell.seen.len();
+        let expected = ch.to_string();
+        shell.write_input(expected.as_bytes());
+        assert!(
+            shell.wait_for_text_all_since(mark, &[expected.as_bytes()], EXPECT_TIMEOUT),
+            "typing {ch:?} did not appear; output: {}",
+            shell.output()
+        );
+    }
+    pump_until_quiet(shell);
+}
+
 fn pump_until_quiet(shell: &mut PtyShell) {
     while shell.pump(Duration::from_millis(80)) {}
 }
@@ -1567,6 +1698,7 @@ fn pty_slow_typing_non_match_esc_and_right_keep_menu_consistent() {
         help.as_bytes(),
         "edit after Esc reopens the menu",
     );
+    slow_char(&mut shell, b"e", help.as_bytes(), "typing :he after Esc");
     let accepted = shell.send_expect(
         b"\x1b[C",
         b"Show this help or details for one command",
@@ -1833,7 +1965,7 @@ fn pty_auto_refresh_selected_from_full_menu_inserts_command_once() {
     let mut shell = PtyShell::spawn(&stub, "auto-refresh-menu-select", &[], &[]);
 
     shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
-    for _ in 0..14 {
+    for _ in 0..15 {
         send_expect_settled(&mut shell, b"\t", b":schema");
     }
     let selected = shell.send_expect(b"\r", b":auto-refresh ", EXPECT_TIMEOUT);
@@ -2239,6 +2371,23 @@ fn pty_meta_help_tab_enter_submits_help_overview() {
         "Tab on :he did not open the argument menu: {}",
         shell.output()
     );
+    assert!(
+        !opened
+            .windows(b"\x1b[1;7;32m".len())
+            .any(|window| window == b"\x1b[1;7;32m"),
+        "optional meta-command menu drew a selected item before navigation: {}",
+        shell.output()
+    );
+    assert!(
+        opened
+            .windows(b"\x1b[0m\x1b[90m:schema".len())
+            .any(|window| window == b"\x1b[0m\x1b[90m:schema")
+            && opened
+                .windows(b"\x1b[0m\x1b[90m:labels".len())
+                .any(|window| window == b"\x1b[0m\x1b[90m:labels"),
+        "first optional item did not use the unselected style: {}",
+        shell.output()
+    );
 
     let submitted = slow_expect_all(
         &mut shell,
@@ -2250,6 +2399,55 @@ fn pty_meta_help_tab_enter_submits_help_overview() {
     assert!(
         submitted_text.contains("Meta-commands:"),
         "Enter on :help did not run the help overview: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_describe_tab_enter_accepts_first_label_then_runs() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "describe-tab-enter", &[], &[]);
+
+    slow_type_prefix(
+        &mut shell,
+        ":describe",
+        "Describe one label or relationship type from the cached schema",
+    );
+    let opened = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":describe ", b"Alice"],
+        "Tab on :describe opening labels",
+    );
+    assert!(
+        opened
+            .windows(b"\x1b[1;7;32m".len())
+            .any(|window| window == b"\x1b[1;7;32m"),
+        "required :describe menu did not highlight the first label: {}",
+        shell.output()
+    );
+    let accepted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b":describe Alice"],
+        "Enter accepting the first :describe label",
+    );
+    let accepted_text = plain_text(&accepted);
+    assert!(
+        accepted_text.contains(":describe Alice") && !accepted_text.contains("label Alice ("),
+        "Enter did not accept :describe Alice without submitting: {}",
+        shell.output()
+    );
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"label Alice ("],
+        "second Enter running :describe Alice",
+    );
+    assert!(
+        plain_text(&submitted).contains("label Alice ("),
+        "second Enter did not run :describe Alice: {}",
         shell.output()
     );
     shell.quit();
@@ -2342,13 +2540,26 @@ fn pty_meta_timing_down_enter_applies_selected_argument() {
     let mut shell = PtyShell::spawn(&stub, "meta-timing-down-enter", &[], &[]);
 
     slow_type_prefix(&mut shell, ":ti", "Show or toggle per-query timing");
-    let _ = slow_expect_all(
+    let opened = slow_expect_all(
         &mut shell,
         b"\t",
         &[b":timing ", b"on", b"off"],
         "Tab accepting :ti",
     );
-    let _ = slow_settled(&mut shell, b"\x1b[B");
+    assert!(
+        !opened
+            .windows(b"\x1b[1;7;32m".len())
+            .any(|window| window == b"\x1b[1;7;32m"),
+        "optional :timing menu drew a selected item before navigation: {}",
+        shell.output()
+    );
+    let down = slow_settled(&mut shell, b"\x1b[B");
+    assert!(
+        down.windows(b"\x1b[1;7;32mon".len())
+            .any(|window| window == b"\x1b[1;7;32mon"),
+        "selected :timing item was not highlighted after Down: {}",
+        shell.output()
+    );
 
     let accepted = slow_expect_all(
         &mut shell,
@@ -2684,4 +2895,279 @@ fn pty_ctrl_c_clears_open_menu_before_input_cleared() {
         String::from_utf8_lossy(&delta[..cleared_at])
     );
     shell.quit();
+}
+
+fn live_required() -> bool {
+    matches!(
+        std::env::var("VOYAGER_LIVE_REQUIRED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn require_live_neo4j() -> bool {
+    let address: SocketAddr = "127.0.0.1:7687".parse().expect("neo4j address");
+    if TcpStream::connect_timeout(&address, Duration::from_millis(400)).is_ok() {
+        return true;
+    }
+    let message = format!("Neo4j is not reachable on {address}");
+    assert!(
+        !live_required(),
+        "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+    );
+    eprintln!("[SKIP] {message}");
+    false
+}
+
+fn neo4j_run(uri: &str, statements: &[&str]) -> Result<(), String> {
+    use std::collections::HashMap;
+    use voyager_drivers::{AsyncConnection as _, BoltConnection, ConnectionConfig};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("build runtime: {error}"))?;
+    runtime.block_on(async {
+        let mut connection = BoltConnection::connect(&ConnectionConfig::from_uri(uri))
+            .await
+            .map_err(|error| format!("connect {uri}: {error}"))?;
+        for statement in statements {
+            connection
+                .execute(statement, &HashMap::new())
+                .await
+                .map_err(|error| format!("{statement}: {error}"))?;
+        }
+        Ok(())
+    })
+}
+
+const NEO4J_DESCRIBE_URI: &str = "bolt://neo4j:voyagerpass123@127.0.0.1:7687";
+const NEO4J_DESCRIBE_CLEANUP: &str =
+    "MATCH (n) WHERE n:zz_fix704_P OR n:zz_fix704_PQ DETACH DELETE n";
+
+struct Neo4jDescribeFixture;
+
+impl Neo4jDescribeFixture {
+    fn create() -> Self {
+        neo4j_run(
+            NEO4J_DESCRIBE_URI,
+            &[
+                NEO4J_DESCRIBE_CLEANUP,
+                "CREATE (:zz_fix704_P)-[:ZZ_FIX704_REL]->(:zz_fix704_PQ)",
+                "CREATE (:zz_fix704_P)-[:ZZ_FIX704_REL2]->(:zz_fix704_PQ)",
+            ],
+        )
+        .expect("create Neo4j describe fixture");
+        Self
+    }
+}
+
+impl Drop for Neo4jDescribeFixture {
+    fn drop(&mut self) {
+        if let Err(error) = neo4j_run(NEO4J_DESCRIBE_URI, &[NEO4J_DESCRIBE_CLEANUP]) {
+            eprintln!("failed to clean up Neo4j describe fixture: {error}");
+        }
+    }
+}
+
+const NEO4J_FEAT704_CLEANUP: &str =
+    "MATCH (n) WHERE n:zz_feat704_P OR n:zz_feat704_PQ DETACH DELETE n";
+
+struct Neo4jFeat704Fixture;
+
+impl Neo4jFeat704Fixture {
+    fn create() -> Self {
+        neo4j_run(
+            NEO4J_DESCRIBE_URI,
+            &[
+                NEO4J_FEAT704_CLEANUP,
+                "CREATE (:zz_feat704_P)-[:ZZ_FEAT704_REL]->(:zz_feat704_PQ)",
+            ],
+        )
+        .expect("create Neo4j feat704 describe fixture");
+        Self
+    }
+}
+
+impl Drop for Neo4jFeat704Fixture {
+    fn drop(&mut self) {
+        if let Err(error) = neo4j_run(NEO4J_DESCRIBE_URI, &[NEO4J_FEAT704_CLEANUP]) {
+            eprintln!("failed to clean up Neo4j feat704 describe fixture: {error}");
+        }
+    }
+}
+
+#[test]
+fn pty_describe_exact_prefix_matches_submit_live_neo4j() {
+    if !require_live_neo4j() {
+        return;
+    }
+    let started = Instant::now();
+    let fixture = Neo4jDescribeFixture::create();
+    let mut shell = PtyShell::spawn_uri(NEO4J_DESCRIBE_URI, "describe-exact-prefix", &[], &[]);
+
+    type_slow_40ms(&mut shell, ":describe zz_fix704_P");
+    let typed = plain_text(&shell.seen);
+    assert!(
+        typed.contains("zz_fix704_PQ"),
+        "menu did not offer the longer prefix-sharing label: {}",
+        shell.output()
+    );
+    let submitted = shell.submit(b"\r", b"label zz_fix704_P (");
+    let submitted_text = plain_text(&submitted);
+    assert!(
+        submitted_text.contains("label zz_fix704_P ("),
+        "Enter on an exact label did not submit :describe zz_fix704_P: {}",
+        shell.output()
+    );
+    assert!(
+        !submitted_text.contains("label zz_fix704_PQ ("),
+        "Enter replaced the exact label with the longer prefix match: {}",
+        shell.output()
+    );
+
+    type_slow_40ms(&mut shell, ":describe :ZZ_FIX704_REL");
+    let typed = plain_text(&shell.seen);
+    assert!(
+        typed.contains("ZZ_FIX704_REL2"),
+        "menu did not offer the longer prefix-sharing relationship type: {}",
+        shell.output()
+    );
+    let submitted = shell.submit(b"\r", b"relationship type ZZ_FIX704_REL (");
+    let submitted_text = plain_text(&submitted);
+    assert!(
+        submitted_text.contains("relationship type ZZ_FIX704_REL ("),
+        "Enter on an exact relationship type did not submit :describe :ZZ_FIX704_REL: {}",
+        shell.output()
+    );
+    assert!(
+        !submitted_text.contains("relationship type ZZ_FIX704_REL2 ("),
+        "Enter replaced the exact relationship type with the longer prefix match: {}",
+        shell.output()
+    );
+
+    let history = shell.quit().1;
+    assert!(
+        history.contains(":describe zz_fix704_P\n"),
+        "exact label describe was not submitted as typed: {history:?}"
+    );
+    assert!(
+        history.contains(":describe :ZZ_FIX704_REL\n"),
+        "exact relationship describe was not submitted as typed: {history:?}"
+    );
+    drop(fixture);
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live PTY describe exact-prefix completion in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "live PTY describe test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[test]
+fn pty_describe_exact_prefix_match_submits_live_neo4j_feat704() {
+    if !require_live_neo4j() {
+        return;
+    }
+    let started = Instant::now();
+    let fixture = Neo4jFeat704Fixture::create();
+    let mut shell = PtyShell::spawn_uri(
+        NEO4J_DESCRIBE_URI,
+        "describe-exact-prefix-feat704",
+        &[],
+        &[],
+    );
+
+    type_slow_40ms(&mut shell, ":describe zz_feat704_P");
+    let typed = plain_text(&shell.seen);
+    assert!(
+        typed.contains("zz_feat704_PQ"),
+        "menu did not offer the longer prefix-sharing label: {}",
+        shell.output()
+    );
+    let submitted = shell.submit(b"\r", b"label zz_feat704_P (");
+    let submitted_text = plain_text(&submitted);
+    assert!(
+        submitted_text.contains("label zz_feat704_P ("),
+        "Enter on an exact label did not submit :describe zz_feat704_P: {}",
+        shell.output()
+    );
+    assert!(
+        !submitted_text.contains("label zz_feat704_PQ ("),
+        "Enter replaced the exact label with the longer prefix match: {}",
+        shell.output()
+    );
+    let history = shell.quit().1;
+    assert!(
+        history.contains(":describe zz_feat704_P\n"),
+        "exact label describe was not submitted as typed: {history:?}"
+    );
+    drop(fixture);
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live PTY feat704 describe exact-prefix completion in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "live PTY feat704 describe test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[test]
+fn pty_describe_without_argument_enter_prints_usage_error() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "describe-usage", &[], &[]);
+
+    type_slow_40ms(&mut shell, ":describe");
+    let bare = shell.submit(b"\r", b":describe expects a label or :REL_TYPE");
+    let bare_text = plain_text(&bare);
+    assert!(
+        bare_text.contains(":describe expects a label or :REL_TYPE"),
+        "bare :describe + Enter did not print its usage error: {}",
+        shell.output()
+    );
+    assert!(
+        bare_text.contains("INVALID_INPUT"),
+        "bare :describe + Enter did not use the coded usage error: {}",
+        shell.output()
+    );
+
+    type_slow_40ms(&mut shell, ":describe ");
+    let opened = plain_text(&shell.seen);
+    assert!(
+        opened.contains("Alice"),
+        ":describe argument menu was not open before Enter: {}",
+        shell.output()
+    );
+    shell.write_input(b"\x1b");
+    pump_until_quiet(&mut shell);
+    let trailing = shell.submit(b"\r", b":describe expects a label or :REL_TYPE");
+    let trailing_text = plain_text(&trailing);
+    assert!(
+        trailing_text.contains(":describe expects a label or :REL_TYPE"),
+        ":describe with only a space + Enter did not print its usage error: {}",
+        shell.output()
+    );
+    assert!(
+        trailing_text.contains("INVALID_INPUT"),
+        ":describe with only a space + Enter did not use the coded usage error: {}",
+        shell.output()
+    );
+    let history = shell.quit().1;
+    assert!(
+        history.lines().any(|line| line == ":describe"),
+        "bare :describe was not submitted: {history:?}"
+    );
+    assert!(
+        history.lines().any(|line| line == ":describe "),
+        ":describe with trailing space was not submitted: {history:?}"
+    );
 }
