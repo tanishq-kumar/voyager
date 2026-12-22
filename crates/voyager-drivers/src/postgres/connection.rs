@@ -19,7 +19,8 @@ use crate::engine::{
 use crate::error::{DatabaseErrorDetails, NetError, Result};
 use crate::params::ParamValue;
 use crate::postgres::agtype::{
-    PgRowDecoder, rows_to_record_batch_with_column_metadata_and_bolt_rows,
+    PgRowDecoder, pg_column_needs_type_name,
+    rows_to_record_batch_with_column_metadata_types_and_bolt_rows,
 };
 use crate::postgres::auth::{ScramClient, compute_md5_password};
 use crate::postgres::codec::{
@@ -182,6 +183,91 @@ impl PreparedStatementCache {
     }
 }
 
+/// Batched declared-type-name lookup (`pg_catalog.format_type`) shared by the
+/// simple-query and streaming paths.
+struct PgTypeLookup {
+    oids: Vec<u32>,
+}
+
+impl PgTypeLookup {
+    /// Selects the deduplicated OIDs that are not already cached.
+    fn missing(cache: &HashMap<u32, Arc<str>>, oids: &[u32]) -> Option<Self> {
+        let mut missing: Vec<u32> = oids
+            .iter()
+            .copied()
+            .filter(|oid| !cache.contains_key(oid))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        (!missing.is_empty()).then_some(Self { oids: missing })
+    }
+
+    /// Builds the one-shot catalog query; `format_type` needs no table privilege,
+    /// accepts any OID (including above `i32::MAX`), and returns `???` for an
+    /// unknown OID.
+    fn sql(&self) -> String {
+        let oid_list = self
+            .oids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "SELECT o::bigint, pg_catalog.format_type(o, NULL) FROM unnest('{{{oid_list}}}'::oid[]) AS t(o)"
+        )
+    }
+
+    /// Stores one looked-up name, ignoring `???` and out-of-range OIDs.
+    fn record_row(&self, names: &mut HashMap<u32, Arc<str>>, oid: i64, name: &str) {
+        if name == "???" {
+            return;
+        }
+        if let Ok(oid) = u32::try_from(oid) {
+            names.insert(oid, Arc::from(name));
+        }
+    }
+
+    fn record_batch(&self, names: &mut HashMap<u32, Arc<str>>, batch: &arrow_array::RecordBatch) {
+        let Some(oid_col) = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+        else {
+            return;
+        };
+        let Some(name_col) = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+        else {
+            return;
+        };
+        for row in 0..batch.num_rows() {
+            if oid_col.is_null(row) || name_col.is_null(row) {
+                continue;
+            }
+            self.record_row(names, oid_col.value(row), name_col.value(row));
+        }
+    }
+
+    fn record_text_row(
+        &self,
+        names: &mut HashMap<u32, Arc<str>>,
+        oid_text: Option<&str>,
+        name_text: Option<&str>,
+    ) {
+        if let (Some(oid_text), Some(name)) = (oid_text, name_text)
+            && let Ok(oid) = oid_text.parse::<i64>()
+        {
+            self.record_row(names, oid, name);
+        }
+    }
+
+    fn commit(&self, cache: &mut HashMap<u32, Arc<str>>, names: HashMap<u32, Arc<str>>) {
+        cache.extend(names);
+    }
+}
+
 /// PostgreSQL / Apache AGE wire-protocol cursor state for an active named-portal stream.
 #[derive(Debug)]
 pub struct PostgresStreamCursor {
@@ -197,6 +283,7 @@ pub struct PostgresStreamCursor {
     pub(crate) failed: bool,
     pub(crate) wire_clean: bool,
     pub(crate) cancelled_mid_read: bool,
+    pub(crate) prefetched_chunk: Option<Box<ResultChunk>>,
     pub(crate) start_time: Instant,
     pub(crate) query_timeout: Option<Duration>,
     pub(crate) read_only_tx: bool,
@@ -229,6 +316,60 @@ impl PostgresStreamCursor {
         &self.summary
     }
 
+    fn new(
+        portal_name: String,
+        decoder: PgRowDecoder,
+        summary: QuerySummary,
+        fetch_size: i32,
+        start_time: Instant,
+        query_timeout: Option<Duration>,
+        statement: String,
+    ) -> Self {
+        let columns = decoder.columns_arc();
+        let column_hints = decoder.column_hints_arc();
+        Self {
+            portal_name,
+            columns,
+            column_hints,
+            summary,
+            decoder,
+            fetch_size,
+            execute_in_flight: false,
+            has_more: false,
+            finished: false,
+            failed: false,
+            wire_clean: false,
+            cancelled_mid_read: false,
+            prefetched_chunk: None,
+            start_time,
+            query_timeout,
+            read_only_tx: false,
+            statement,
+        }
+    }
+
+    fn streaming(mut self, execute_in_flight: bool) -> Self {
+        self.execute_in_flight = execute_in_flight;
+        self.has_more = true;
+        self
+    }
+
+    fn completed(mut self, wire_clean: bool) -> Self {
+        self.finished = true;
+        self.wire_clean = wire_clean;
+        self
+    }
+
+    fn prefetch(mut self) -> Self {
+        self.prefetched_chunk = self.decoder.take_chunk().map(Box::new);
+        self
+    }
+
+    fn refresh_metadata(&mut self) {
+        self.columns = self.decoder.columns_arc();
+        self.column_hints = self.decoder.column_hints_arc();
+    }
+
     fn mark_failed_broken(&mut self) {
         self.execute_in_flight = false;
         self.has_more = false;
@@ -255,6 +396,8 @@ pub struct PostgresConnection {
     next_portal_id: u64,
     is_age_initialized: bool,
     agtype_oid: Option<i32>,
+    /// Declared PostgreSQL type names cached per connection for unrecognised OIDs.
+    pg_type_names: HashMap<u32, Arc<str>>,
     query_timeout: Option<std::time::Duration>,
     last_command_tag: Option<String>,
     prepared_statements: PreparedStatementCache,
@@ -704,6 +847,7 @@ impl PostgresConnection {
             next_portal_id: 0,
             is_age_initialized: false,
             agtype_oid: None,
+            pg_type_names: HashMap::new(),
             query_timeout,
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(prepared_statement_cache_size),
@@ -895,25 +1039,29 @@ impl PostgresConnection {
     async fn resolve_agtype_oid(&mut self) -> Result<Option<i32>> {
         let result = self
             .execute_simple_inner(
-                "SELECT oid FROM pg_catalog.pg_type                  WHERE typname = 'agtype' AND typnamespace = 'ag_catalog'::regnamespace;",
+                "SELECT oid::bigint FROM pg_catalog.pg_type WHERE typname = 'agtype' AND typnamespace = 'ag_catalog'::regnamespace;",
                 None,
                 &mut PgWireCancelState::default(),
+                false,
             )
             .await?;
         let Some(batch) = result.batches.first() else {
             return Ok(None);
         };
-        let Some(array) = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow_array::Int64Array>()
-        else {
-            return Ok(None);
-        };
-        if array.is_empty() || array.is_null(0) {
-            return Ok(None);
+        let column = batch.column(0);
+        if let Some(array) = column.as_any().downcast_ref::<arrow_array::Int64Array>() {
+            if array.is_empty() || array.is_null(0) {
+                return Ok(None);
+            }
+            return Ok(Some(array.value(0) as i32));
         }
-        Ok(Some(array.value(0) as i32))
+        if let Some(array) = column.as_any().downcast_ref::<arrow_array::StringArray>() {
+            if array.is_empty() || array.is_null(0) {
+                return Ok(None);
+            }
+            return Ok(array.value(0).parse::<i32>().ok());
+        }
+        Ok(None)
     }
 
     /// Marks result columns whose PostgreSQL type is `agtype`.
@@ -921,6 +1069,150 @@ impl PostgresConnection {
         match self.agtype_oid {
             Some(oid) => field_types.iter().map(|oid_i| *oid_i == oid).collect(),
             None => Vec::new(),
+        }
+    }
+
+    /// Returns the unrecognised column OIDs that still need a declared type-name lookup.
+    fn unknown_column_oids(
+        &self,
+        field_types: &[i32],
+        field_type_modifiers: &[i32],
+        age_columns: &[bool],
+    ) -> Vec<u32> {
+        let mut oids = Vec::new();
+        for (idx, &raw_oid) in field_types.iter().enumerate() {
+            if age_columns.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let typmod = field_type_modifiers.get(idx).copied();
+            let oid = raw_oid as u32;
+            if pg_column_needs_type_name(raw_oid, typmod)
+                && !self.pg_type_names.contains_key(&oid)
+                && !oids.contains(&oid)
+            {
+                oids.push(oid);
+            }
+        }
+        oids
+    }
+
+    /// Builds the per-column declared type-name list for the raw-text fallback.
+    fn column_type_names(
+        &self,
+        field_types: &[i32],
+        age_columns: &[bool],
+    ) -> Vec<Option<Arc<str>>> {
+        field_types
+            .iter()
+            .enumerate()
+            .map(|(idx, oid)| {
+                if age_columns.get(idx).copied().unwrap_or(false) {
+                    None
+                } else {
+                    self.pg_type_names.get(&(*oid as u32)).cloned()
+                }
+            })
+            .collect()
+    }
+
+    /// Runs a simple Query used only by internal type-name resolution; unlike the
+    /// public paths it tolerates an already open or suspended named portal.
+    async fn internal_simple_query(&mut self, query: &str) -> Result<()> {
+        self.is_broken = true;
+        write_frontend_message(&mut self.stream, &FrontendMessage::Query(query.to_string()))
+            .await?;
+        let mut query_error = None;
+        loop {
+            let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
+            match msg {
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    self.is_broken = false;
+                    break;
+                }
+                BackendMessage::ErrorResponse(diag) => {
+                    if query_error.is_none() {
+                        query_error = Some(pg_diag_to_error(&diag, Some(query)));
+                    }
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                _ => {}
+            }
+        }
+        match query_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Wraps a type-name lookup in a savepoint inside explicit transactions so a
+    /// lookup failure never aborts the user's transaction.
+    async fn begin_type_name_savepoint(&mut self, wrap_read_only: bool) -> Result<bool> {
+        if self.transaction_status != TransactionStatus::InTransaction
+            && !(wrap_read_only && self.transaction_status == TransactionStatus::Idle)
+        {
+            return Ok(false);
+        }
+        self.internal_simple_query("SAVEPOINT voyager_ty").await?;
+        Ok(true)
+    }
+
+    async fn finish_type_name_savepoint(&mut self, active: bool, succeeded: bool) -> Result<()> {
+        if !active {
+            return Ok(());
+        }
+        if succeeded {
+            self.internal_simple_query("RELEASE SAVEPOINT voyager_ty")
+                .await
+        } else {
+            self.internal_simple_query(
+                "ROLLBACK TO SAVEPOINT voyager_ty; RELEASE SAVEPOINT voyager_ty",
+            )
+            .await
+        }
+    }
+
+    /// Looks up declared type names for unrecognised OIDs in one catalog query.
+    ///
+    /// Names are cached per connection. A failed lookup keeps the raw text and
+    /// uses a neutral label; inside an explicit transaction the lookup runs in a
+    /// savepoint so the user's transaction stays usable. Wire-level lookup
+    /// failures are returned so callers do not report success on a broken
+    /// connection.
+    async fn lookup_pg_type_names(&mut self, oids: &[u32]) -> Result<()> {
+        let Some(lookup) = PgTypeLookup::missing(&self.pg_type_names, oids) else {
+            return Ok(());
+        };
+        let sql = lookup.sql();
+        let saved_tag = self.last_command_tag.clone();
+        let savepoint = self.begin_type_name_savepoint(false).await?;
+        let mut wire_state = PgWireCancelState::default();
+        let result = Box::pin(self.execute_simple_inner(&sql, None, &mut wire_state, false)).await;
+        self.last_command_tag = saved_tag;
+        match result {
+            Ok(result) => {
+                let mut names = HashMap::new();
+                if let Some(batch) = result.batches.first() {
+                    lookup.record_batch(&mut names, batch);
+                }
+                self.finish_type_name_savepoint(savepoint, true).await?;
+                lookup.commit(&mut self.pg_type_names, names);
+                Ok(())
+            }
+            Err(error @ NetError::DatabaseError(_)) => {
+                debug!("PostgreSQL declared type-name lookup failed: {error}");
+                self.finish_type_name_savepoint(savepoint, false).await?;
+                Ok(())
+            }
+            Err(error) => {
+                debug!("PostgreSQL declared type-name lookup failed: {error}");
+                if savepoint {
+                    let _ = self.finish_type_name_savepoint(savepoint, false).await;
+                }
+                Err(error)
+            }
         }
     }
 
@@ -1078,7 +1370,7 @@ impl PostgresConnection {
             cancel,
             effective_timeout,
             "Query execution",
-            self.execute_simple_inner(query, mode, &mut wire_state)
+            self.execute_simple_inner(query, mode, &mut wire_state, true)
         );
         match outcome {
             Ok(res) => res,
@@ -1167,6 +1459,7 @@ impl PostgresConnection {
         query: &str,
         mode: Option<ResultMode>,
         wire_state: &mut PgWireCancelState,
+        resolve_type_names: bool,
     ) -> Result<QueryResult> {
         if self.is_broken || self.has_active_portal {
             return Err(NetError::Closed(
@@ -1294,14 +1587,28 @@ impl PostgresConnection {
                 rows,
             } => {
                 let age_cols = self.age_columns(&field_types);
-                let (batch, bolt_rows) = rows_to_record_batch_with_column_metadata_and_bolt_rows(
-                    &columns,
-                    &rows,
-                    &age_cols,
-                    &field_types,
-                    &field_type_modifiers,
-                    true,
-                )?;
+                if resolve_type_names {
+                    let unknown =
+                        self.unknown_column_oids(&field_types, &field_type_modifiers, &age_cols);
+                    if !unknown.is_empty() {
+                        self.lookup_pg_type_names(&unknown).await?;
+                    }
+                }
+                let type_names = if resolve_type_names {
+                    self.column_type_names(&field_types, &age_cols)
+                } else {
+                    Vec::new()
+                };
+                let (batch, bolt_rows) =
+                    rows_to_record_batch_with_column_metadata_types_and_bolt_rows(
+                        &columns,
+                        &rows,
+                        &age_cols,
+                        &field_types,
+                        &field_type_modifiers,
+                        &type_names,
+                        true,
+                    )?;
                 let batches = if batch.num_rows() > 0 || !columns.is_empty() {
                     vec![batch]
                 } else {
@@ -1314,7 +1621,16 @@ impl PostgresConnection {
                 }
                 Ok(result)
             }
-            SimpleCollector::Direct(decoder) => decoder.finish(summary),
+            SimpleCollector::Direct(mut decoder) => {
+                if resolve_type_names {
+                    let unknown = decoder.unknown_type_oids();
+                    if !unknown.is_empty() {
+                        self.lookup_pg_type_names(&unknown).await?;
+                    }
+                    decoder.apply_type_names(&self.pg_type_names);
+                }
+                decoder.finish(summary)
+            }
         }
     }
 
@@ -1446,13 +1762,15 @@ impl PostgresConnection {
                 return Err(err);
             }
 
-            return self.finish_extended_result(response.payload, response.summary, start_time);
+            return self
+                .finish_extended_result(response.payload, response.summary, start_time)
+                .await;
         }
     }
 
     /// Converts a fully drained extended-query payload into a [`QueryResult`].
-    fn finish_extended_result(
-        &self,
+    async fn finish_extended_result(
+        &mut self,
         payload: ExtendedPayload,
         mut summary: QuerySummary,
         start_time: Instant,
@@ -1466,14 +1784,22 @@ impl PostgresConnection {
                 rows,
             } => {
                 let age_cols = self.age_columns(&field_types);
-                let (batch, bolt_rows) = rows_to_record_batch_with_column_metadata_and_bolt_rows(
-                    &columns,
-                    &rows,
-                    &age_cols,
-                    &field_types,
-                    &field_type_modifiers,
-                    true,
-                )?;
+                let unknown =
+                    self.unknown_column_oids(&field_types, &field_type_modifiers, &age_cols);
+                if !unknown.is_empty() {
+                    self.lookup_pg_type_names(&unknown).await?;
+                }
+                let type_names = self.column_type_names(&field_types, &age_cols);
+                let (batch, bolt_rows) =
+                    rows_to_record_batch_with_column_metadata_types_and_bolt_rows(
+                        &columns,
+                        &rows,
+                        &age_cols,
+                        &field_types,
+                        &field_type_modifiers,
+                        &type_names,
+                        true,
+                    )?;
                 let batches = if batch.num_rows() > 0 || !columns.is_empty() {
                     vec![batch]
                 } else {
@@ -1486,7 +1812,14 @@ impl PostgresConnection {
                 }
                 Ok(result)
             }
-            ExtendedPayload::Direct(decoder) => decoder.finish(summary),
+            ExtendedPayload::Direct(mut decoder) => {
+                let unknown = decoder.unknown_type_oids();
+                if !unknown.is_empty() {
+                    self.lookup_pg_type_names(&unknown).await?;
+                }
+                decoder.apply_type_names(&self.pg_type_names);
+                decoder.finish(summary)
+            }
         }
     }
 
@@ -1635,7 +1968,9 @@ impl PostgresConnection {
                 return Err(err);
             }
 
-            return self.finish_extended_result(response.payload, response.summary, start_time);
+            return self
+                .finish_extended_result(response.payload, response.summary, start_time)
+                .await;
         }
     }
 
@@ -1770,6 +2105,48 @@ impl PostgresConnection {
         }
     }
 
+    /// Closes a named prepared statement after an error cycle has been drained
+    /// to `ReadyForQuery`; the server discards queued `Close` messages that were
+    /// sent before the error, so the cleanup has to happen in a fresh cycle.
+    async fn close_named_statement(&mut self, statement_name: &str) -> Result<()> {
+        write_frontend_messages(
+            &mut self.stream,
+            &[
+                FrontendMessage::Close {
+                    target_type: b'S',
+                    name: statement_name.to_string(),
+                },
+                FrontendMessage::Sync,
+            ],
+        )
+        .await?;
+        let mut close_error = None;
+        loop {
+            let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
+            match msg {
+                BackendMessage::CloseComplete | BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::ErrorResponse(diag) => {
+                    if close_error.is_none() {
+                        close_error = Some(pg_diag_to_error(&diag, None));
+                    }
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    self.has_active_portal = false;
+                    self.is_broken = false;
+                    return match close_error {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn close_portal_and_sync(
         &mut self,
         portal_name: &str,
@@ -1808,6 +2185,248 @@ impl PostgresConnection {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Consumes the pending first portal response for a result with unrecognised
+    /// type OIDs, resolves declared type names with one catalog round trip on the
+    /// same connection, and keeps streaming via a buffered first chunk so later
+    /// chunks continue from the still-open portal.
+    async fn resolve_open_stream_type_names(
+        &mut self,
+        mut cursor: PostgresStreamCursor,
+        unknown_oids: &[u32],
+        wrap_read_only: bool,
+    ) -> Result<StreamCursor> {
+        let mut decode_error: Option<NetError> = None;
+        let mut command_complete = false;
+        loop {
+            let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
+            match msg {
+                BackendMessage::DataRow(vals) => {
+                    if decode_error.is_none()
+                        && let Err(err) = cursor.decoder.push_row(vals)
+                    {
+                        decode_error = Some(err);
+                    }
+                }
+                BackendMessage::PortalSuspended => break,
+                BackendMessage::CommandComplete(tag) => {
+                    self.last_command_tag = Some(tag.clone());
+                    parse_command_tag(&tag, &mut cursor.summary);
+                    command_complete = true;
+                    break;
+                }
+                BackendMessage::EmptyQueryResponse => {
+                    command_complete = true;
+                    break;
+                }
+                BackendMessage::NoticeResponse(diag) => {
+                    cursor
+                        .summary
+                        .notifications
+                        .push(diag.to_query_notification());
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(diag) => {
+                    cursor.decoder.discard_partial_chunk();
+                    self.drain_sync_after_error().await?;
+                    return Err(pg_diag_to_error(&diag, Some(&cursor.statement)));
+                }
+                other => {
+                    return Err(NetError::ProtocolError(format!(
+                        "Unexpected PostgreSQL message while reading stream first response: {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        if let Some(err) = decode_error {
+            self.has_active_portal = true;
+            self.is_broken = false;
+            if self
+                .close_portal_and_sync(&cursor.portal_name, Some(&cursor.statement))
+                .await
+                .is_err()
+            {
+                self.is_broken = true;
+            }
+            return Err(err);
+        }
+
+        let Some(lookup) = PgTypeLookup::missing(&self.pg_type_names, unknown_oids) else {
+            cursor.decoder.apply_type_names(&self.pg_type_names);
+            cursor.refresh_metadata();
+            return self
+                .finish_resolved_stream(cursor, command_complete, wrap_read_only)
+                .await;
+        };
+        let savepoint = self.begin_type_name_savepoint(wrap_read_only).await?;
+
+        let temp_id = self.next_portal_id;
+        self.next_portal_id += 1;
+        let statement_name = format!("voyager_ty_s_{temp_id}");
+        let lookup_portal = format!("voyager_ty_p_{temp_id}");
+        let messages = vec![
+            FrontendMessage::Parse {
+                name: statement_name.clone(),
+                query: lookup.sql(),
+                param_types: Vec::new(),
+            },
+            FrontendMessage::Bind {
+                portal: lookup_portal.clone(),
+                statement: statement_name.clone(),
+                param_formats: Vec::new(),
+                params: Vec::new(),
+                result_formats: vec![0],
+            },
+            FrontendMessage::Describe {
+                target_type: b'P',
+                name: lookup_portal.clone(),
+            },
+            FrontendMessage::Execute {
+                portal: lookup_portal.clone(),
+                max_rows: 0,
+            },
+            FrontendMessage::Close {
+                target_type: b'P',
+                name: lookup_portal,
+            },
+            FrontendMessage::Close {
+                target_type: b'S',
+                name: statement_name.clone(),
+            },
+            FrontendMessage::Flush,
+        ];
+        self.is_broken = true;
+        write_frontend_messages(&mut self.stream, &messages).await?;
+        let mut lookup_names: HashMap<u32, Arc<str>> = HashMap::new();
+        let mut lookup_error: Option<NetError> = None;
+        let mut close_completes = 0usize;
+        loop {
+            let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
+            match msg {
+                BackendMessage::ParseComplete
+                | BackendMessage::BindComplete
+                | BackendMessage::RowDescription(_)
+                | BackendMessage::CommandComplete(_)
+                | BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::DataRow(vals) => {
+                    let text = |idx: usize| {
+                        vals.get(idx)
+                            .and_then(|value| value.as_deref())
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    };
+                    lookup.record_text_row(&mut lookup_names, text(0), text(1));
+                }
+                BackendMessage::CloseComplete => {
+                    close_completes += 1;
+                    if close_completes >= 2 {
+                        break;
+                    }
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(diag) => {
+                    lookup_error = Some(pg_diag_to_error(&diag, Some(&cursor.statement)));
+                    break;
+                }
+                other => {
+                    lookup_error = Some(NetError::ProtocolError(format!(
+                        "Unexpected PostgreSQL message during stream type lookup: {:?}",
+                        other
+                    )));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = lookup_error {
+            if let Err(drain_error) = self.drain_sync_after_error().await {
+                debug!("PostgreSQL declared type-name lookup drain failed: {drain_error}");
+                return Err(drain_error);
+            }
+            if let Err(close_error) = self.close_named_statement(&statement_name).await {
+                debug!("PostgreSQL declared type-name statement close failed: {close_error}");
+                return Err(close_error);
+            }
+            if savepoint {
+                if let Err(cleanup_error) = self
+                    .internal_simple_query(
+                        "ROLLBACK TO SAVEPOINT voyager_ty; RELEASE SAVEPOINT voyager_ty",
+                    )
+                    .await
+                {
+                    debug!("PostgreSQL type-name savepoint rollback failed: {cleanup_error}");
+                    return Err(cleanup_error);
+                }
+                cursor.decoder.apply_type_names(&self.pg_type_names);
+                cursor.refresh_metadata();
+                return self
+                    .finish_resolved_stream(cursor, command_complete, wrap_read_only)
+                    .await;
+            }
+            if command_complete {
+                self.has_active_portal = false;
+                let wire_clean = !self.is_broken && !self.has_active_portal;
+                cursor.summary.execution_time_ms = cursor.start_time.elapsed().as_millis() as u64;
+                return Ok(StreamCursor::Postgres(
+                    cursor.completed(wire_clean).prefetch(),
+                ));
+            }
+            return Err(err);
+        }
+
+        lookup.commit(&mut self.pg_type_names, lookup_names);
+        cursor.decoder.apply_type_names(&self.pg_type_names);
+        cursor.refresh_metadata();
+        if savepoint {
+            if let Err(error) = self
+                .internal_simple_query("RELEASE SAVEPOINT voyager_ty")
+                .await
+            {
+                debug!("PostgreSQL type-name savepoint release failed: {error}");
+                return Err(error);
+            }
+        }
+        self.finish_resolved_stream(cursor, command_complete, wrap_read_only)
+            .await
+    }
+
+    /// Finishes a stream whose first portal response already arrived after the
+    /// optional type-name lookup.
+    async fn finish_resolved_stream(
+        &mut self,
+        mut cursor: PostgresStreamCursor,
+        command_complete: bool,
+        wrap_read_only: bool,
+    ) -> Result<StreamCursor> {
+        if command_complete {
+            self.has_active_portal = true;
+            self.is_broken = false;
+            match self
+                .close_portal_and_sync(&cursor.portal_name, Some(&cursor.statement))
+                .await
+            {
+                Ok(Some(err)) => return Err(err),
+                Ok(None) => {}
+                Err(err) => {
+                    self.is_broken = true;
+                    return Err(err);
+                }
+            }
+            if wrap_read_only {
+                self.finish_autocommit_read_only(true).await?;
+            }
+            cursor.summary.execution_time_ms = cursor.start_time.elapsed().as_millis() as u64;
+            Ok(StreamCursor::Postgres(cursor.completed(true).prefetch()))
+        } else {
+            self.has_active_portal = true;
+            self.is_broken = false;
+            Ok(StreamCursor::Postgres(cursor.streaming(false).prefetch()))
         }
     }
 
@@ -1928,59 +2547,73 @@ impl PostgresConnection {
 
                         let mut decoder = PgRowDecoder::new_stream();
                         decoder.set_schema(columns, &field_types, &field_type_modifiers, &age_cols);
-                        let columns_arc = decoder.columns_arc();
-                        let column_hints = decoder.column_hints_arc();
+                        let unknown_oids = self.unknown_column_oids(
+                            &field_types,
+                            &field_type_modifiers,
+                            &age_cols,
+                        );
+                        if !unknown_oids.is_empty() {
+                            let mut summary = QuerySummary::empty();
+                            summary.notifications = notices;
+                            let cursor = PostgresStreamCursor::new(
+                                portal_name,
+                                decoder,
+                                summary,
+                                fetch_size,
+                                start_time,
+                                stream_timeout,
+                                query.to_string(),
+                            );
+                            let cursor = self
+                                .resolve_open_stream_type_names(
+                                    cursor,
+                                    &unknown_oids,
+                                    wrap_read_only,
+                                )
+                                .await?;
+                            if cursor.is_wire_clean() {
+                                wire_state.needs_sync = false;
+                                wire_state.active_portal = None;
+                                wire_state.pending_statement_key = None;
+                            }
+                            return Ok(cursor);
+                        }
+                        decoder.apply_type_names(&self.pg_type_names);
 
                         self.has_active_portal = true;
                         self.is_broken = false;
                         let mut summary = QuerySummary::empty();
                         summary.notifications = notices;
-                        return Ok(StreamCursor::Postgres(PostgresStreamCursor {
+                        let cursor = PostgresStreamCursor::new(
                             portal_name,
-                            columns: columns_arc,
-                            column_hints,
-                            summary,
                             decoder,
+                            summary,
                             fetch_size,
-                            execute_in_flight: true,
-                            has_more: true,
-                            finished: false,
-                            failed: false,
-                            wire_clean: false,
-                            cancelled_mid_read: false,
                             start_time,
-                            query_timeout: stream_timeout,
-                            read_only_tx: false,
-                            statement: query.to_string(),
-                        }));
+                            stream_timeout,
+                            query.to_string(),
+                        )
+                        .streaming(true);
+                        return Ok(StreamCursor::Postgres(cursor));
                     }
                     BackendMessage::NoData => {
                         let decoder = PgRowDecoder::new_stream();
-                        let columns_arc = decoder.columns_arc();
-                        let column_hints = decoder.column_hints_arc();
 
                         self.has_active_portal = true;
                         self.is_broken = false;
                         let mut summary = QuerySummary::empty();
                         summary.notifications = notices;
-                        return Ok(StreamCursor::Postgres(PostgresStreamCursor {
+                        let cursor = PostgresStreamCursor::new(
                             portal_name,
-                            columns: columns_arc,
-                            column_hints,
-                            summary,
                             decoder,
+                            summary,
                             fetch_size,
-                            execute_in_flight: true,
-                            has_more: true,
-                            finished: false,
-                            failed: false,
-                            wire_clean: false,
-                            cancelled_mid_read: false,
                             start_time,
-                            query_timeout: stream_timeout,
-                            read_only_tx: false,
-                            statement: query.to_string(),
-                        }));
+                            stream_timeout,
+                            query.to_string(),
+                        )
+                        .streaming(true);
+                        return Ok(StreamCursor::Postgres(cursor));
                     }
                     BackendMessage::ErrorResponse(diag) => {
                         self.drain_sync_after_error().await?;
@@ -2214,6 +2847,10 @@ impl PostgresConnection {
             return Err(NetError::Cancelled(
                 "Stream cancelled before next chunk".to_string(),
             ));
+        }
+
+        if let Some(chunk) = cursor.prefetched_chunk.take() {
+            return Ok(Some(*chunk));
         }
 
         if cursor.finished || cursor.failed || !cursor.has_more {
@@ -2781,7 +3418,10 @@ impl AsyncConnection for PostgresConnection {
         );
         match outcome {
             Ok(Ok(mut cursor)) => {
-                if wrapped_read_only && let StreamCursor::Postgres(pg_cursor) = &mut cursor {
+                if wrapped_read_only
+                    && let StreamCursor::Postgres(pg_cursor) = &mut cursor
+                    && !pg_cursor.finished
+                {
                     pg_cursor.read_only_tx = true;
                 }
                 Ok((cursor, warnings))
@@ -3249,7 +3889,9 @@ mod tests {
     struct FrontendBatch {
         parses: Vec<String>,
         queries: Vec<String>,
+        closes: Vec<(u8, String)>,
         syncs: usize,
+        flushes: usize,
     }
 
     async fn read_frontend_batch(stream: &mut TcpStream) -> std::io::Result<FrontendBatch> {
@@ -3284,8 +3926,25 @@ mod tests {
                     batch.queries.push(query);
                     return Ok(batch);
                 }
+                b'C' => {
+                    let target_type = payload.first().copied().unwrap_or(b'P');
+                    let name_start = 1.min(payload.len());
+                    let name_end = payload[name_start..]
+                        .iter()
+                        .position(|b| *b == 0)
+                        .map(|offset| name_start + offset)
+                        .unwrap_or(payload.len());
+                    batch.closes.push((
+                        target_type,
+                        String::from_utf8_lossy(&payload[name_start..name_end]).into_owned(),
+                    ));
+                }
                 b'S' => {
                     batch.syncs += 1;
+                    return Ok(batch);
+                }
+                b'H' => {
+                    batch.flushes += 1;
                     return Ok(batch);
                 }
                 _ => {}
@@ -3312,6 +3971,7 @@ mod tests {
             next_portal_id: 0,
             is_age_initialized: false,
             agtype_oid: None,
+            pg_type_names: HashMap::new(),
             query_timeout: None,
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(0),
@@ -3322,6 +3982,817 @@ mod tests {
 
     fn ready_frame(status: u8) -> Vec<u8> {
         frame(b'Z', &[status])
+    }
+
+    fn test_row_description(fields: &[(&str, i32)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(fields.len() as i16).to_be_bytes());
+        for (name, oid) in fields {
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&0i32.to_be_bytes());
+            payload.extend_from_slice(&0i16.to_be_bytes());
+            payload.extend_from_slice(&oid.to_be_bytes());
+            payload.extend_from_slice(&(-1i16).to_be_bytes());
+            payload.extend_from_slice(&(-1i32).to_be_bytes());
+            payload.extend_from_slice(&0i16.to_be_bytes());
+        }
+        frame(b'T', &payload)
+    }
+
+    fn test_data_row(values: &[Option<&str>]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(values.len() as i16).to_be_bytes());
+        for value in values {
+            match value {
+                Some(text) => {
+                    payload.extend_from_slice(&(text.len() as i32).to_be_bytes());
+                    payload.extend_from_slice(text.as_bytes());
+                }
+                None => payload.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        frame(b'D', &payload)
+    }
+
+    #[tokio::test]
+    async fn recognized_types_send_no_type_name_lookup() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let batch = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(batch.queries, vec!["SELECT 1".to_string()]);
+            let mut response = test_row_description(&[("n", 23)]);
+            response.extend_from_slice(&test_data_row(&[Some("1")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+            let mut extra = [0u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), socket.read(&mut extra))
+                    .await
+                    .is_err(),
+                "a recognised column type must not trigger a declared type-name lookup round trip"
+            );
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let result = conn
+            .execute_with_mode("SELECT 1", &HashMap::new(), ResultMode::Rows)
+            .await
+            .expect("recognised type execute");
+        assert_eq!(result.row_count(), 1);
+        assert_eq!(conn.last_command_tag(), Some("SELECT 1"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_type_lookup_is_batched_and_cached_per_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for step in 0..3 {
+                let batch = read_frontend_batch(&mut socket).await.unwrap();
+                assert_eq!(batch.queries.len(), 1, "step {step}: {:?}", batch.queries);
+                let sql = &batch.queries[0];
+                let mut response = Vec::new();
+                if step == 1 {
+                    assert!(sql.contains("format_type"), "step {step}: {sql}");
+                    assert!(sql.contains("unnest"), "step {step}: {sql}");
+                    assert!(sql.contains("1560"), "step {step}: {sql}");
+                    response.extend_from_slice(&test_row_description(&[
+                        ("o", 20),
+                        ("format_type", 25),
+                    ]));
+                    response.extend_from_slice(&test_data_row(&[Some("1560"), Some("bit")]));
+                    response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                } else {
+                    assert!(!sql.contains("format_type"), "step {step}: {sql}");
+                    response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+                    response.extend_from_slice(&test_data_row(&[Some("0101")]));
+                    response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                }
+                response.extend_from_slice(&ready_frame(b'I'));
+                socket.write_all(&response).await.unwrap();
+            }
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        for sql in ["SELECT '0101'::bit AS b", "SELECT '0000'::bit AS b"] {
+            let result = conn
+                .execute_with_mode(sql, &HashMap::new(), ResultMode::Rows)
+                .await
+                .expect("unrecognised type execute");
+            assert_eq!(
+                result.result_rows.as_deref().unwrap()[0][0],
+                crate::value::ResultValue::Str("0101".into())
+            );
+            assert_eq!(result.column_hints.len(), 1);
+            match &result.column_hints[0] {
+                ColumnHint::PgUnknownText { type_name } => {
+                    assert_eq!(type_name.as_deref(), Some("bit"));
+                }
+                other => panic!("expected PgUnknownText, got {other:?}"),
+            }
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_type_lookup_keeps_text_and_neutral_label() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let first = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(first.queries, vec!["SELECT '0101'::bit AS b".to_string()]);
+            let mut response = test_row_description(&[("b", 1560)]);
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert!(lookup.queries[0].contains("format_type"));
+            let mut failure =
+                error_frame_with_code("42501", "permission denied for function format_type");
+            failure.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&failure).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let result = conn
+            .execute_with_mode("SELECT '0101'::bit AS b", &HashMap::new(), ResultMode::Rows)
+            .await
+            .expect("lookup failure must not fail the query");
+        assert_eq!(
+            result.result_rows.as_deref().unwrap()[0][0],
+            crate::value::ResultValue::Str("0101".into())
+        );
+        assert_eq!(
+            result.column_hints[0],
+            ColumnHint::PgUnknownText { type_name: None }
+        );
+        assert_eq!(conn.last_command_tag(), Some("SELECT 1"));
+        assert!(conn.is_valid());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn high_oid_lookup_uses_unnest_format_type_and_ignores_unknown_names() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let first = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(
+                first.queries,
+                vec!["SELECT 'x'::zz_high AS v, 1::zz_unknown AS u".to_string()]
+            );
+            let mut response = test_row_description(&[("v", -2147483647), ("u", 999999)]);
+            response.extend_from_slice(&test_data_row(&[Some("x"), Some("1")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            let sql = &lookup.queries[0];
+            assert!(
+                sql.contains("unnest('{999999,2147483649}'::oid[])"),
+                "{sql}"
+            );
+            assert!(sql.contains("format_type(o, NULL)"), "{sql}");
+            assert!(!sql.contains("pg_type"), "{sql}");
+            let mut response = test_row_description(&[("o", 20), ("format_type", 25)]);
+            response.extend_from_slice(&test_data_row(&[Some("2147483649"), Some("zz_high")]));
+            response.extend_from_slice(&test_data_row(&[Some("999999"), Some("???")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 2\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let result = conn
+            .execute_with_mode(
+                "SELECT 'x'::zz_high AS v, 1::zz_unknown AS u",
+                &HashMap::new(),
+                ResultMode::Rows,
+            )
+            .await
+            .expect("high OID execute");
+        assert_eq!(
+            result.column_hints,
+            vec![
+                ColumnHint::PgUnknownText {
+                    type_name: Some("zz_high".into()),
+                },
+                ColumnHint::PgUnknownText { type_name: None },
+            ]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_type_lookup_in_transaction_keeps_transaction_usable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let first = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(first.queries, vec!["SELECT '0101'::bit AS b".to_string()]);
+            let mut response = test_row_description(&[("b", 1560)]);
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+
+            let savepoint = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(savepoint.queries, vec!["SAVEPOINT voyager_ty".to_string()]);
+            let mut response = frame(b'C', b"SAVEPOINT\0");
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert!(lookup.queries[0].contains("format_type"));
+            let mut failure =
+                error_frame_with_code("42501", "permission denied for function format_type");
+            failure.extend_from_slice(&ready_frame(b'E'));
+            socket.write_all(&failure).await.unwrap();
+
+            let rollback = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(
+                rollback.queries,
+                vec!["ROLLBACK TO SAVEPOINT voyager_ty; RELEASE SAVEPOINT voyager_ty".to_string()]
+            );
+            let mut response = frame(b'C', b"ROLLBACK\0");
+            response.extend_from_slice(&frame(b'C', b"RELEASE\0"));
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+
+            let next = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(next.queries, vec!["SELECT 1 AS ok".to_string()]);
+            let mut response = test_row_description(&[("ok", 23)]);
+            response.extend_from_slice(&test_data_row(&[Some("1")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        conn.transaction_status = TransactionStatus::InTransaction;
+        let result = conn
+            .execute_with_mode("SELECT '0101'::bit AS b", &HashMap::new(), ResultMode::Rows)
+            .await
+            .expect("lookup failure in transaction must keep rows");
+        assert_eq!(
+            result.result_rows.as_deref().unwrap()[0][0],
+            crate::value::ResultValue::Str("0101".into())
+        );
+        assert_eq!(
+            result.column_hints[0],
+            ColumnHint::PgUnknownText { type_name: None }
+        );
+        assert_eq!(conn.last_command_tag(), Some("SELECT 1"));
+        assert_eq!(conn.transaction_status(), TransactionStatus::InTransaction);
+        assert!(conn.is_valid());
+
+        let next = conn
+            .execute_with_mode("SELECT 1 AS ok", &HashMap::new(), ResultMode::Rows)
+            .await
+            .expect("transaction must stay usable");
+        assert_eq!(
+            next.result_rows.as_deref().unwrap()[0][0],
+            crate::value::ResultValue::Int(1)
+        );
+        assert_eq!(conn.transaction_status(), TransactionStatus::InTransaction);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_type_lookup_resolves_names_and_caches_for_next_query() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            assert_eq!(open.parses, vec!["SELECT b FROM t".to_string()]);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&test_data_row(&[Some("0000")]));
+            response.extend_from_slice(&frame(b's', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            let lookup_sql = lookup
+                .parses
+                .iter()
+                .find(|sql| sql.contains("format_type"))
+                .expect("lookup parse");
+            assert!(
+                lookup_sql.contains("unnest('{1560}'::oid[])"),
+                "{lookup_sql}"
+            );
+            assert!(lookup_sql.contains("format_type(o, NULL)"), "{lookup_sql}");
+            assert!(!lookup_sql.contains("pg_type"), "{lookup_sql}");
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("o", 20), ("format_type", 25)]));
+            response.extend_from_slice(&test_data_row(&[Some("1560"), Some("bit")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&frame(b'3', &[]));
+            response.extend_from_slice(&frame(b'3', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let exec = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(exec.flushes, 1);
+            assert!(exec.parses.is_empty());
+            let mut response = test_data_row(&[Some("1010")]);
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            socket.write_all(&response).await.unwrap();
+
+            let close = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close.syncs, 1);
+            assert!(close.queries.is_empty());
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+
+            let second = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(second.queries, vec!["SELECT '1010'::bit AS b".to_string()]);
+            let mut response = test_row_description(&[("b", 1560)]);
+            response.extend_from_slice(&test_data_row(&[Some("1010")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+            let mut extra = [0u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), socket.read(&mut extra))
+                    .await
+                    .is_err(),
+                "cached OID must not trigger another lookup"
+            );
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let mut cursor = conn
+            .open_stream("SELECT b FROM t", &HashMap::new(), &StreamOptions::new(2))
+            .await
+            .expect("stream open");
+        assert_eq!(
+            cursor.column_hints()[0],
+            ColumnHint::PgUnknownText {
+                type_name: Some("bit".into()),
+            }
+        );
+        let chunk1 = conn.next_stream_chunk(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(chunk1.num_rows(), 2);
+        assert_eq!(
+            chunk1.rows[0][0],
+            crate::value::ResultValue::Str("0101".into())
+        );
+        let chunk2 = conn.next_stream_chunk(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(chunk2.num_rows(), 1);
+        assert_eq!(
+            chunk2.rows[0][0],
+            crate::value::ResultValue::Str("1010".into())
+        );
+        assert!(conn.next_stream_chunk(&mut cursor).await.unwrap().is_none());
+
+        let result = conn
+            .execute_with_mode("SELECT '1010'::bit AS b", &HashMap::new(), ResultMode::Rows)
+            .await
+            .expect("second query");
+        assert_eq!(
+            result.column_hints[0],
+            ColumnHint::PgUnknownText {
+                type_name: Some("bit".into()),
+            }
+        );
+        assert!(conn.is_valid());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_type_lookup_early_close_reuses_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&test_data_row(&[Some("0000")]));
+            response.extend_from_slice(&frame(b's', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("o", 20), ("format_type", 25)]));
+            response.extend_from_slice(&test_data_row(&[Some("1560"), Some("bit")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&frame(b'3', &[]));
+            response.extend_from_slice(&frame(b'3', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let close = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close.syncs, 1);
+            assert_eq!(close.flushes, 0);
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+
+            let second = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(second.queries, vec!["SELECT '1010'::bit AS b".to_string()]);
+            let mut response = test_row_description(&[("b", 1560)]);
+            response.extend_from_slice(&test_data_row(&[Some("1010")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let mut cursor = conn
+            .open_stream("SELECT b FROM t", &HashMap::new(), &StreamOptions::new(2))
+            .await
+            .expect("stream open");
+        let chunk = conn.next_stream_chunk(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(chunk.num_rows(), 2);
+        conn.close_stream(&mut cursor).await.expect("early close");
+        assert!(!conn.has_active_portal());
+        assert!(conn.is_valid());
+
+        let result = conn
+            .execute_with_mode("SELECT '1010'::bit AS b", &HashMap::new(), ResultMode::Rows)
+            .await
+            .expect("query after early close");
+        assert_eq!(
+            result.column_hints[0],
+            ColumnHint::PgUnknownText {
+                type_name: Some("bit".into()),
+            }
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_type_lookup_error_in_transaction_rolls_back_savepoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b's', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let savepoint = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(savepoint.queries, vec!["SAVEPOINT voyager_ty".to_string()]);
+            let mut response = frame(b'C', b"SAVEPOINT\0");
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            socket
+                .write_all(&error_frame_with_code("42501", "permission denied"))
+                .await
+                .unwrap();
+
+            let sync = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(sync.syncs, 1);
+            socket.write_all(&ready_frame(b'E')).await.unwrap();
+
+            let close_statement = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close_statement.syncs, 1);
+            assert_eq!(
+                close_statement.closes,
+                vec![(b'S', "voyager_ty_s_1".to_string())]
+            );
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'E'));
+            socket.write_all(&response).await.unwrap();
+
+            let rollback = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(
+                rollback.queries,
+                vec!["ROLLBACK TO SAVEPOINT voyager_ty; RELEASE SAVEPOINT voyager_ty".to_string()]
+            );
+            let mut response = frame(b'C', b"ROLLBACK\0");
+            response.extend_from_slice(&frame(b'C', b"RELEASE\0"));
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+
+            let close = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close.syncs, 1);
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+
+            let next = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(next.queries, vec!["SELECT 1 AS ok".to_string()]);
+            let mut response = test_row_description(&[("ok", 23)]);
+            response.extend_from_slice(&test_data_row(&[Some("1")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        conn.transaction_status = TransactionStatus::InTransaction;
+        let mut cursor = conn
+            .open_stream("SELECT b FROM t", &HashMap::new(), &StreamOptions::new(2))
+            .await
+            .expect("stream open");
+        assert_eq!(
+            cursor.column_hints()[0],
+            ColumnHint::PgUnknownText { type_name: None }
+        );
+        let chunk = conn.next_stream_chunk(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(chunk.num_rows(), 1);
+        assert_eq!(
+            chunk.rows[0][0],
+            crate::value::ResultValue::Str("0101".into())
+        );
+        conn.close_stream(&mut cursor).await.expect("close stream");
+        assert_eq!(conn.transaction_status(), TransactionStatus::InTransaction);
+        let next = conn
+            .execute_with_mode("SELECT 1 AS ok", &HashMap::new(), ResultMode::Rows)
+            .await
+            .expect("transaction must stay usable");
+        assert_eq!(
+            next.result_rows.as_deref().unwrap()[0][0],
+            crate::value::ResultValue::Int(1)
+        );
+        assert_eq!(conn.transaction_status(), TransactionStatus::InTransaction);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_type_lookup_error_closes_named_statement() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b's', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            socket
+                .write_all(&error_frame_with_code(
+                    "42501",
+                    "permission denied for function format_type",
+                ))
+                .await
+                .unwrap();
+
+            let sync = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(sync.syncs, 1);
+            socket.write_all(&ready_frame(b'I')).await.unwrap();
+
+            let close = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close.syncs, 1);
+            assert_eq!(close.closes, vec![(b'S', "voyager_ty_s_1".to_string())]);
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let error = conn
+            .open_stream("SELECT b FROM t", &HashMap::new(), &StreamOptions::new(2))
+            .await
+            .expect_err("lookup failure on a suspended stream must fail");
+        assert!(error.to_string().contains("42501"), "{error}");
+        assert!(conn.is_valid());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_stream_lookup_error_closes_statement_and_sets_execution_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            socket
+                .write_all(&error_frame_with_code(
+                    "42501",
+                    "permission denied for function format_type",
+                ))
+                .await
+                .unwrap();
+
+            let sync = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(sync.syncs, 1);
+            socket.write_all(&ready_frame(b'I')).await.unwrap();
+
+            let close = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close.syncs, 1);
+            assert_eq!(close.closes, vec![(b'S', "voyager_ty_s_1".to_string())]);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let mut cursor = conn
+            .open_stream("SELECT b FROM t", &HashMap::new(), &StreamOptions::new(2))
+            .await
+            .expect("completed stream lookup failure must keep rows");
+        assert_eq!(
+            cursor.column_hints()[0],
+            ColumnHint::PgUnknownText { type_name: None }
+        );
+        assert!(
+            cursor.summary().execution_time_ms >= 5,
+            "completed lookup-error stream summary must record execution time: {}",
+            cursor.summary().execution_time_ms
+        );
+        let chunk = conn.next_stream_chunk(&mut cursor).await.unwrap().unwrap();
+        assert_eq!(chunk.num_rows(), 1);
+        assert_eq!(
+            chunk.rows[0][0],
+            crate::value::ResultValue::Str("0101".into())
+        );
+        assert!(conn.is_valid());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_type_lookup_connection_loss_fails_and_marks_broken() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b's', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            drop(socket);
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let error = conn
+            .open_stream("SELECT b FROM t", &HashMap::new(), &StreamOptions::new(2))
+            .await
+            .expect_err("connection loss during lookup must fail");
+        assert!(
+            matches!(
+                error,
+                NetError::IoError(_) | NetError::ProtocolError(_) | NetError::Closed(_)
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(!conn.is_valid());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_type_lookup_timeout_fails_and_recovers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b's', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            let sync = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(sync.syncs, 1);
+            socket.write_all(&ready_frame(b'I')).await.unwrap();
+
+            let close = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close.syncs, 1);
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let options = ExecuteOptions::default().with_timeout(Duration::from_millis(100));
+        let error = conn
+            .open_stream_with_options(
+                "SELECT b FROM t",
+                &HashMap::new(),
+                &StreamOptions::new(2),
+                &options,
+            )
+            .await
+            .expect_err("timeout during lookup must fail");
+        assert!(matches!(error, NetError::Timeout(_)), "got: {error:?}");
+        assert!(conn.is_valid());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_type_lookup_cancel_fails_and_recovers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let open = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(open.flushes, 1);
+            let mut response = frame(b'1', &[]);
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&test_row_description(&[("b", 1560)]));
+            response.extend_from_slice(&test_data_row(&[Some("0101")]));
+            response.extend_from_slice(&frame(b's', &[]));
+            socket.write_all(&response).await.unwrap();
+
+            let lookup = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(lookup.flushes, 1);
+            let sync = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(sync.syncs, 1);
+            socket.write_all(&ready_frame(b'I')).await.unwrap();
+
+            let close = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(close.syncs, 1);
+            let mut response = frame(b'3', &[]);
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        let cancel = CancelHandle::new();
+        let canceller = cancel.clone();
+        let cancelling = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let options = ExecuteOptions::default().with_cancel(cancel);
+        let error = conn
+            .open_stream_with_options(
+                "SELECT b FROM t",
+                &HashMap::new(),
+                &StreamOptions::new(2),
+                &options,
+            )
+            .await
+            .expect_err("cancellation during lookup must fail");
+        cancelling.await.unwrap();
+        assert!(matches!(error, NetError::Cancelled(_)), "got: {error:?}");
+        assert!(conn.is_valid());
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -3420,6 +4891,7 @@ mod tests {
             next_portal_id: 0,
             is_age_initialized: false,
             agtype_oid: None,
+            pg_type_names: HashMap::new(),
             query_timeout: None,
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(0),

@@ -1800,6 +1800,13 @@ fn pg_oid_column_hint(oid: i32, typmod: Option<i32>) -> Option<ColumnHint> {
     pg_oid_column_hint_with_mode(oid, typmod, false)
 }
 
+/// Returns `true` when `oid` is neither a supported scalar type nor a supported
+/// array type, so its column must keep raw server text and look up its declared
+/// type name via `pg_catalog.format_type`.
+pub(crate) fn pg_column_needs_type_name(oid: i32, typmod: Option<i32>) -> bool {
+    pg_oid_column_hint(oid, typmod).is_none() && pg_array_element_oid(oid).is_none()
+}
+
 fn decode_pg_scalar_cell(raw: &str, oid: i32, field_name: &str) -> Result<Option<ResultValue>> {
     match oid {
         16 => Ok(Some(ResultValue::Bool(parse_bool_element(
@@ -1897,6 +1904,39 @@ fn pg_array_value_to_result(
             Ok(ResultValue::List(out.into_boxed_slice()))
         }
     }
+}
+
+/// Keeps each element of an array with an unrecognised element type as exact text.
+fn pg_array_value_to_text_result(value: &PgArrayValue) -> ResultValue {
+    match value {
+        PgArrayValue::Element(None) => ResultValue::Null,
+        PgArrayValue::Element(Some(raw)) => ResultValue::Str(raw.as_str().into()),
+        PgArrayValue::Array(items) => ResultValue::List(
+            items
+                .iter()
+                .map(pg_array_value_to_text_result)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    }
+}
+
+/// Decodes an array column whose declared type name ends with `[]` but whose
+/// element type is not otherwise supported, preserving every element as text.
+fn decode_unknown_array_cells(
+    cells: &[Option<std::borrow::Cow<'_, str>>],
+) -> Option<Vec<ResultValue>> {
+    let mut values = Vec::with_capacity(cells.len());
+    for cell in cells {
+        match cell {
+            Some(raw) => {
+                let parsed = parse_pg_array_literal(raw.as_ref()).ok()?;
+                values.push(pg_array_value_to_text_result(&parsed));
+            }
+            None => values.push(ResultValue::Null),
+        }
+    }
+    Some(values)
 }
 
 fn json_number_from_f64(value: f64) -> serde_json::Value {
@@ -2031,15 +2071,6 @@ fn bytes_to_str(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[inline]
-fn clean_agtype_cow(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.as_bytes().windows(2).any(|w| w == b"::") {
-        std::borrow::Cow::Borrowed(s.trim())
-    } else {
-        std::borrow::Cow::Owned(clean_agtype_string(s))
-    }
-}
-
 #[derive(Debug)]
 enum PgColumnDecoder {
     Age,
@@ -2055,10 +2086,8 @@ enum PgColumnDecoder {
     },
     Untyped {
         raw_cells: Vec<Option<bytes::Bytes>>,
-        has_non_null: bool,
-        can_be_int: bool,
-        can_be_float: bool,
-        can_be_bool: bool,
+        oid: Option<i32>,
+        type_name: Option<Arc<str>>,
     },
 }
 
@@ -2121,6 +2150,42 @@ impl PgRowDecoder {
         self.cached_hints.clone()
     }
 
+    /// Returns the type OIDs of columns decoded as raw server text.
+    pub(crate) fn unknown_type_oids(&self) -> Vec<u32> {
+        self.col_decoders
+            .iter()
+            .filter_map(|decoder| match decoder {
+                PgColumnDecoder::Untyped { oid: Some(oid), .. } => Some(*oid as u32),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Applies looked-up declared type names to unrecognised columns.
+    pub(crate) fn apply_type_names(&mut self, names: &HashMap<u32, Arc<str>>) {
+        if names.is_empty() {
+            return;
+        }
+        let mut hints = self.cached_hints.to_vec();
+        for (col_idx, decoder) in self.col_decoders.iter_mut().enumerate() {
+            if let PgColumnDecoder::Untyped {
+                oid: Some(oid),
+                type_name,
+                ..
+            } = decoder
+                && let Some(name) = names.get(&(*oid as u32))
+            {
+                *type_name = Some(name.clone());
+                if let Some(hint) = hints.get_mut(col_idx) {
+                    *hint = ColumnHint::PgUnknownText {
+                        type_name: Some(name.clone()),
+                    };
+                }
+            }
+        }
+        self.cached_hints = Arc::from(hints);
+    }
+
     pub(crate) fn set_schema(
         &mut self,
         columns: Vec<String>,
@@ -2166,13 +2231,11 @@ impl PgRowDecoder {
                 }
             }
             has_dynamic = true;
-            base_hints.push(ColumnHint::Auto);
+            base_hints.push(ColumnHint::PgUnknownText { type_name: None });
             self.col_decoders.push(PgColumnDecoder::Untyped {
                 raw_cells: Vec::new(),
-                has_non_null: false,
-                can_be_int: true,
-                can_be_float: true,
-                can_be_bool: true,
+                oid: field_types.get(col_idx).copied(),
+                type_name: None,
             });
         }
 
@@ -2241,32 +2304,7 @@ impl PgRowDecoder {
                     }
                     None => ResultValue::Null,
                 },
-                PgColumnDecoder::Untyped {
-                    raw_cells,
-                    has_non_null,
-                    can_be_int,
-                    can_be_float,
-                    can_be_bool,
-                } => {
-                    if let Some(ref bytes) = cell_opt {
-                        *has_non_null = true;
-                        let s = bytes_to_str(bytes);
-                        let trimmed = clean_agtype_cow(&s);
-                        if *can_be_bool
-                            && trimmed != "t"
-                            && trimmed != "f"
-                            && trimmed != "true"
-                            && trimmed != "false"
-                        {
-                            *can_be_bool = false;
-                        }
-                        if *can_be_int && trimmed.parse::<i64>().is_err() {
-                            *can_be_int = false;
-                        }
-                        if *can_be_float && trimmed.parse::<f64>().is_err() {
-                            *can_be_float = false;
-                        }
-                    }
+                PgColumnDecoder::Untyped { raw_cells, .. } => {
                     raw_cells.push(cell_opt);
                     ResultValue::Null
                 }
@@ -2336,18 +2374,8 @@ impl PgRowDecoder {
                     *depth = None;
                     *mixed_depth = false;
                 }
-                PgColumnDecoder::Untyped {
-                    raw_cells,
-                    has_non_null,
-                    can_be_int,
-                    can_be_float,
-                    can_be_bool,
-                } => {
+                PgColumnDecoder::Untyped { raw_cells, .. } => {
                     raw_cells.clear();
-                    *has_non_null = false;
-                    *can_be_int = true;
-                    *can_be_float = true;
-                    *can_be_bool = true;
                 }
                 PgColumnDecoder::Age | PgColumnDecoder::TypedScalar { .. } => {}
             }
@@ -2461,78 +2489,55 @@ fn resolve_decoder_hint_and_untyped(
         PgColumnDecoder::TypedScalar { hint, .. } => hint.clone(),
         PgColumnDecoder::Untyped {
             raw_cells,
-            has_non_null,
-            can_be_int,
-            can_be_float,
-            can_be_bool,
+            type_name,
+            ..
         } => {
             let cells = std::mem::take(raw_cells);
-            let non_null = std::mem::take(has_non_null);
-            let is_int = std::mem::replace(can_be_int, true);
-            let is_float = std::mem::replace(can_be_float, true);
-            let is_bool = std::mem::replace(can_be_bool, true);
-
-            if let Some(col_vec) = arrow_col {
+            let decoded_array = type_name
+                .as_deref()
+                .filter(|name| name.ends_with("[]"))
+                .and_then(|_| {
+                    let text_cells: Vec<Option<std::borrow::Cow<'_, str>>> = cells
+                        .iter()
+                        .map(|cell| cell.as_ref().map(|b| bytes_to_str(b.as_ref())))
+                        .collect();
+                    decode_unknown_array_cells(&text_cells)
+                });
+            if let Some(values) = decoded_array {
+                if let Some(col_vec) = arrow_col {
+                    *col_vec = values;
+                } else {
+                    for (row_idx, value) in values.into_iter().enumerate() {
+                        rows[row_idx][col_idx] = value;
+                    }
+                }
+            } else if let Some(col_vec) = arrow_col {
                 let mut resolved = Vec::with_capacity(cells.len());
                 for bytes_opt in cells {
-                    resolved.push(resolve_untyped_cell(
-                        bytes_opt.as_deref(),
-                        non_null,
-                        is_int,
-                        is_float,
-                        is_bool,
-                    ));
+                    resolved.push(resolve_untyped_cell(bytes_opt.as_deref()));
                 }
                 *col_vec = resolved;
             } else {
                 for (row_idx, bytes_opt) in cells.into_iter().enumerate() {
-                    rows[row_idx][col_idx] = resolve_untyped_cell(
-                        bytes_opt.as_deref(),
-                        non_null,
-                        is_int,
-                        is_float,
-                        is_bool,
-                    );
+                    rows[row_idx][col_idx] = resolve_untyped_cell(bytes_opt.as_deref());
                 }
             }
-            ColumnHint::Auto
+            ColumnHint::PgUnknownText {
+                type_name: type_name.clone(),
+            }
         }
     }
 }
 
-fn resolve_untyped_cell(
-    bytes_opt: Option<&[u8]>,
-    has_non_null: bool,
-    can_be_int: bool,
-    can_be_float: bool,
-    can_be_bool: bool,
-) -> ResultValue {
+fn resolve_untyped_cell(bytes_opt: Option<&[u8]>) -> ResultValue {
     let Some(bytes) = bytes_opt else {
         return ResultValue::Null;
     };
-    if !has_non_null {
-        return ResultValue::Null;
-    }
-    let val = bytes_to_str(bytes);
-    if can_be_int {
-        clean_agtype_cow(&val)
-            .parse::<i64>()
-            .map(ResultValue::Int)
-            .unwrap_or(ResultValue::Null)
-    } else if can_be_float {
-        clean_agtype_cow(&val)
-            .parse::<f64>()
-            .map(ResultValue::Float)
-            .unwrap_or(ResultValue::Null)
-    } else if can_be_bool {
-        let cleaned = clean_agtype_cow(&val);
-        ResultValue::Bool(cleaned == "t" || cleaned == "true")
-    } else {
-        ResultValue::Str(val.into_owned().into_boxed_str())
-    }
+    ResultValue::Str(bytes_to_str(bytes).into_owned().into_boxed_str())
 }
 
-/// Dynamically transforms tabular row values into an Apache Arrow [`RecordBatch`].
+/// Transforms tabular PostgreSQL / Apache AGE row values into an Apache Arrow
+/// [`RecordBatch`]. Without type OIDs every column keeps its server text unchanged.
 pub fn rows_to_record_batch(
     column_names: &[String],
     rows: &[Vec<Option<String>>],
@@ -2559,8 +2564,8 @@ pub fn rows_to_record_batch_with_age_columns(
 /// array columns using the type OIDs reported in `RowDescription`.
 ///
 /// `column_types` holds one PostgreSQL type OID per column. Array columns whose
-/// element type is supported become Arrow `List` columns; other columns keep
-/// the dynamic inference used by [`rows_to_record_batch_with_age_columns`].
+/// element type is supported become Arrow `List` columns; columns whose OID is
+/// unrecognised (or absent) keep their exact server text as `Utf8`.
 pub fn rows_to_record_batch_with_column_types(
     column_names: &[String],
     rows: &[Vec<Option<String>>],
@@ -2603,6 +2608,28 @@ pub fn rows_to_record_batch_with_column_metadata_and_bolt_rows(
     age_columns: &[bool],
     column_types: &[i32],
     column_type_modifiers: &[i32],
+    collect_bolt_rows: bool,
+) -> Result<(RecordBatch, Option<Vec<Vec<BoltValue>>>)> {
+    rows_to_record_batch_with_column_metadata_types_and_bolt_rows(
+        column_names,
+        rows,
+        age_columns,
+        column_types,
+        column_type_modifiers,
+        &[],
+        collect_bolt_rows,
+    )
+}
+
+/// Internal variant of [`rows_to_record_batch_with_column_metadata_and_bolt_rows`]
+/// carrying looked-up declared type names for unrecognised columns.
+pub(crate) fn rows_to_record_batch_with_column_metadata_types_and_bolt_rows(
+    column_names: &[String],
+    rows: &[Vec<Option<String>>],
+    age_columns: &[bool],
+    column_types: &[i32],
+    column_type_modifiers: &[i32],
+    column_type_names: &[Option<Arc<str>>],
     collect_bolt_rows: bool,
 ) -> Result<(RecordBatch, Option<Vec<Vec<BoltValue>>>)> {
     if column_names.is_empty() {
@@ -2742,65 +2769,42 @@ pub fn rows_to_record_batch_with_column_metadata_and_bolt_rows(
             }
         }
 
-        // Untyped fallback: infer Int64 / Float64 / Boolean / Utf8 dynamically.
-        let mut has_non_null = false;
-        let mut can_be_int = true;
-        let mut can_be_float = true;
-        let mut can_be_bool = true;
-
-        for row in rows {
-            if let Some(Some(val)) = row.get(col_idx) {
-                has_non_null = true;
-                let trimmed = clean_agtype_string(val);
-
-                if can_be_bool
-                    && trimmed != "t"
-                    && trimmed != "f"
-                    && trimmed != "true"
-                    && trimmed != "false"
-                {
-                    can_be_bool = false;
-                }
-                if can_be_int && trimmed.parse::<i64>().is_err() {
-                    can_be_int = false;
-                }
-                if can_be_float && trimmed.parse::<f64>().is_err() {
-                    can_be_float = false;
-                }
+        // Unrecognised type OID (or no OID): keep server text byte for byte.
+        let declared_type = column_type_names.get(col_idx).cloned().flatten();
+        if let Some(declared) = declared_type.as_ref()
+            && declared.ends_with("[]")
+        {
+            let text_cells: Vec<Option<std::borrow::Cow<'_, str>>> = rows
+                .iter()
+                .map(|row| {
+                    row.get(col_idx)
+                        .and_then(|value| value.as_deref())
+                        .map(std::borrow::Cow::Borrowed)
+                })
+                .collect();
+            if let Some(values) = decode_unknown_array_cells(&text_cells) {
+                let hint = ColumnHint::PgUnknownText {
+                    type_name: declared_type.clone(),
+                };
+                let (field, array) =
+                    crate::value::arrow::build_result_column(name, &values, &hint, &mut tz_cache)?;
+                fields.push(field);
+                arrays.push(array);
+                continue;
             }
         }
-
         for row in rows {
             if let Some(val) = row.get(col_idx).and_then(|v| v.as_deref()) {
-                let rv = if !has_non_null {
-                    ResultValue::Null
-                } else if can_be_int {
-                    clean_agtype_string(val)
-                        .parse::<i64>()
-                        .map(ResultValue::Int)
-                        .unwrap_or(ResultValue::Null)
-                } else if can_be_float {
-                    clean_agtype_string(val)
-                        .parse::<f64>()
-                        .map(ResultValue::Float)
-                        .unwrap_or(ResultValue::Null)
-                } else if can_be_bool {
-                    let cleaned = clean_agtype_string(val);
-                    ResultValue::Bool(cleaned == "t" || cleaned == "true")
-                } else {
-                    ResultValue::Str(val.into())
-                };
-                col_values.push(rv);
+                col_values.push(ResultValue::Str(val.into()));
             } else {
                 col_values.push(ResultValue::Null);
             }
         }
-        let (field, array) = crate::value::arrow::build_result_column(
-            name,
-            &col_values,
-            &ColumnHint::Auto,
-            &mut tz_cache,
-        )?;
+        let hint = ColumnHint::PgUnknownText {
+            type_name: declared_type,
+        };
+        let (field, array) =
+            crate::value::arrow::build_result_column(name, &col_values, &hint, &mut tz_cache)?;
         fields.push(field);
         arrays.push(array);
     }
@@ -3527,6 +3531,163 @@ mod pg_array_tests {
                     .get(VOYAGER_META_TYPE)
                     .map(String::as_str),
                 Some(META_TYPE_DURATION)
+            );
+        }
+    }
+
+    #[test]
+    fn unrecognized_oids_preserve_exact_server_text_without_guessing() {
+        use arrow_array::cast::AsArray;
+
+        let long_varbit = "1".repeat(80);
+        let cols = vec![
+            "bit".to_string(),
+            "bit_zero".to_string(),
+            "varbit".to_string(),
+            "enum_true".to_string(),
+            "enum_ten".to_string(),
+            "composite".to_string(),
+            "spaced".to_string(),
+            "agtype_like".to_string(),
+            "all_null".to_string(),
+        ];
+        let rows = vec![
+            vec![
+                Some("0101".to_string()),
+                Some("0000".to_string()),
+                Some(long_varbit.clone()),
+                Some("true".to_string()),
+                Some("10".to_string()),
+                Some("(1,x)".to_string()),
+                Some("  padded\t".to_string()),
+                Some("\"x\"::vertex".to_string()),
+                None,
+            ],
+            vec![
+                Some("0000".to_string()),
+                Some("1111".to_string()),
+                Some("10".to_string()),
+                Some("10".to_string()),
+                Some("true".to_string()),
+                Some("(2,y)".to_string()),
+                Some("plain".to_string()),
+                Some("7".to_string()),
+                None,
+            ],
+        ];
+        let oids = [
+            1560, 1560, 1562, 999001, 999001, 999002, 999002, 999003, 999004,
+        ];
+        let batch = rows_to_record_batch_with_column_types(&cols, &rows, &[false; 9], &oids)
+            .expect("unrecognised OIDs keep server text");
+        let schema = batch.schema();
+        for idx in 0..cols.len() {
+            assert_eq!(schema.field(idx).data_type(), &DataType::Utf8, "col {idx}");
+        }
+        let values = |idx: usize| batch.column(idx).as_string::<i32>();
+        assert_eq!(values(0).value(0), "0101");
+        assert_eq!(values(0).value(1), "0000");
+        assert_eq!(values(1).value(0), "0000");
+        assert_eq!(values(2).value(0), long_varbit);
+        assert_eq!(values(2).value(1), "10");
+        assert_eq!(values(3).value(0), "true");
+        assert_eq!(values(3).value(1), "10");
+        assert_eq!(values(4).value(0), "10");
+        assert_eq!(values(4).value(1), "true");
+        assert_eq!(values(5).value(0), "(1,x)");
+        assert_eq!(values(6).value(0), "  padded\t");
+        assert_eq!(values(7).value(0), "\"x\"::vertex");
+        assert!(values(8).is_null(0));
+        assert!(values(8).is_null(1));
+    }
+
+    #[test]
+    fn unrecognized_array_oids_keep_exact_element_text_as_lists() {
+        use arrow_array::cast::AsArray;
+        use bytes::Bytes;
+
+        let cols = vec!["arr".to_string(), "rng".to_string()];
+        let rows = vec![
+            vec![Some("{0101,0000}".to_string()), Some("[1,5)".to_string())],
+            vec![Some("{}".to_string()), None],
+            vec![None, None],
+        ];
+        let names = vec![Some(Arc::from("bit[]")), Some(Arc::from("int4range"))];
+        let (batch, _) = rows_to_record_batch_with_column_metadata_types_and_bolt_rows(
+            &cols,
+            &rows,
+            &[false, false],
+            &[1561, 3904],
+            &[-1, -1],
+            &names,
+            false,
+        )
+        .expect("unknown array and range should decode");
+        let schema = batch.schema();
+        let DataType::List(item) = schema.field(0).data_type() else {
+            panic!("unknown array must build a List column");
+        };
+        assert_eq!(item.data_type(), &DataType::Utf8);
+        let list = batch.column(0).as_list::<i32>();
+        let first_row = list.value(0);
+        let values = first_row.as_string::<i32>();
+        assert_eq!(values.value(0), "0101");
+        assert_eq!(values.value(1), "0000");
+        assert_eq!(list.value(1).len(), 0);
+        assert!(list.is_null(2));
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(batch.column(1).as_string::<i32>().value(0), "[1,5)");
+
+        let mut decoder = PgRowDecoder::new_stream();
+        decoder.set_schema(vec!["arr".to_string()], &[1561], &[-1], &[false]);
+        let mut cache = HashMap::new();
+        cache.insert(1561u32, Arc::from("bit[]"));
+        decoder.apply_type_names(&cache);
+        decoder
+            .push_row(vec![Some(Bytes::from_static(b"{0101,0000}"))])
+            .unwrap();
+        let chunk = decoder.take_chunk().unwrap();
+        assert_eq!(
+            chunk.column_hints[0],
+            ColumnHint::PgUnknownText {
+                type_name: Some(Arc::from("bit[]")),
+            }
+        );
+        let ResultValue::List(items) = &chunk.rows[0][0] else {
+            panic!("streaming unknown array must decode as a list");
+        };
+        assert_eq!(items[0], ResultValue::Str("0101".into()));
+        assert_eq!(items[1], ResultValue::Str("0000".into()));
+        let chunk_batch = chunk.to_record_batch().unwrap();
+        let DataType::List(leaf) = chunk_batch.schema().field(0).data_type().clone() else {
+            panic!("streaming unknown array chunk must build a List column");
+        };
+        assert_eq!(leaf.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn columns_without_oids_keep_exact_server_text() {
+        use arrow_array::cast::AsArray;
+
+        let cols = vec![
+            "n".to_string(),
+            "f".to_string(),
+            "b".to_string(),
+            "e".to_string(),
+        ];
+        let rows = vec![vec![
+            Some("42".to_string()),
+            Some("1.5".to_string()),
+            Some("t".to_string()),
+            Some("true".to_string()),
+        ]];
+        let batch = rows_to_record_batch(&cols, &rows).expect("untyped columns");
+        let schema = batch.schema();
+        for idx in 0..4 {
+            assert_eq!(schema.field(idx).data_type(), &DataType::Utf8, "col {idx}");
+            assert_eq!(
+                batch.column(idx).as_string::<i32>().value(0),
+                ["42", "1.5", "t", "true"][idx]
             );
         }
     }

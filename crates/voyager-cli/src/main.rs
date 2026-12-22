@@ -223,7 +223,9 @@ enum Commands {
                       table; --format json streams rows as they arrive and includes `columns` plus a \
                       parallel `column_types` field emitted as the last key of the document, after \
                       `rows`, `row_count`, `truncated` and `warnings` (same labels as the shell \
-                      datatype row: metadata for PostgreSQL/AGE columns, otherwise inferred \
+                      datatype row: metadata for PostgreSQL/AGE columns (an unrecognised \
+                      PostgreSQL type OID keeps the server text and shows its declared \
+                      type name such as `bit` or an enum name), otherwise inferred \
                       incrementally from every emitted non-null value; empty results use metadata \
                       when available and `unknown` otherwise, or `agtype` for AGE). --format jsonl and \
                       csv stream rows as they arrive from Bolt and \

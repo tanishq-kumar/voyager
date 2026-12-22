@@ -453,16 +453,32 @@ fn test_rows_to_arrow_record_batch() {
     assert_eq!(batch.num_columns(), 4);
 
     let schema = batch.schema();
-    assert_eq!(schema.field(0).data_type(), &arrow_schema::DataType::Int64);
-    assert_eq!(schema.field(1).data_type(), &arrow_schema::DataType::Utf8);
-    assert_eq!(
-        schema.field(2).data_type(),
-        &arrow_schema::DataType::Float64
-    );
-    assert_eq!(
-        schema.field(3).data_type(),
-        &arrow_schema::DataType::Boolean
-    );
+    for idx in 0..4 {
+        assert_eq!(schema.field(idx).data_type(), &arrow_schema::DataType::Utf8);
+    }
+    use arrow_array::Array as _;
+    let rows_text = [
+        ("101", "Alice", "98.5", "t"),
+        ("102", "Bob", "85.0", "f"),
+        ("103", "", "91.2", "true"),
+    ];
+    for (row, expected) in rows_text.iter().enumerate() {
+        for (col, value) in [expected.0, expected.1, expected.2, expected.3]
+            .iter()
+            .enumerate()
+        {
+            let arr = batch
+                .column(col)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            if row == 2 && col == 1 {
+                assert!(arr.is_null(row));
+            } else {
+                assert_eq!(arr.value(row), *value, "row {row} col {col}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -479,11 +495,11 @@ fn test_clean_agtype_string_unicode_regression() {
     assert_eq!(clean_agtype_string("é::vertex"), "é");
     assert_eq!(clean_agtype_string("123::numeric"), "123");
 
-    // Verify rows_to_record_batch type inference on multi-byte strings like Renée does not panic
+    // Verify rows_to_record_batch keeps multi-byte strings like Renée without panicking
     let cols = vec!["name".to_string()];
     let rows = vec![vec![Some("Renée".to_string())]];
     let batch =
-        rows_to_record_batch(&cols, &rows).expect("Failed to infer record batch with Renée");
+        rows_to_record_batch(&cols, &rows).expect("Failed to build record batch with Renée");
     assert_eq!(batch.num_rows(), 1);
 }
 
@@ -993,6 +1009,18 @@ async fn test_pg_execute_rows_and_arrow_equivalence_mixed_arrays_zero_rows_and_a
     simple_reply.extend_from_slice(&pg_frame(b'C', b"SELECT 2\0"));
     simple_reply.extend_from_slice(&pg_frame(b'Z', b"I"));
 
+    let mut lookup_reply = Vec::new();
+    lookup_reply.extend_from_slice(&pg_frame(
+        b'T',
+        &rd_payload(&[("oid", 20, -1), ("typname", 25, -1)]),
+    ));
+    lookup_reply.extend_from_slice(&pg_frame(
+        b'D',
+        &dr_bytes(&[Some(b"999999"), Some(b"zz_untyped")]),
+    ));
+    lookup_reply.extend_from_slice(&pg_frame(b'C', b"SELECT 1\0"));
+    lookup_reply.extend_from_slice(&pg_frame(b'Z', b"I"));
+
     // 2. 0-row typed PG table
     let schema_zero = rd_payload(&[
         ("uid", 2950, -1),
@@ -1020,6 +1048,7 @@ async fn test_pg_execute_rows_and_arrow_equivalence_mixed_arrays_zero_rows_and_a
 
     let script = vec![
         simple_reply.clone(),
+        lookup_reply,
         simple_reply.clone(),
         simple_reply,
         zero_reply.clone(),
@@ -1070,7 +1099,7 @@ async fn test_pg_execute_rows_and_arrow_equivalence_mixed_arrays_zero_rows_and_a
     assert!(
         matches!(rrows[0][16], ResultValue::List(ref items) if matches!(items[0], ResultValue::Uuid(_)))
     );
-    assert_eq!(rrows[0][18], ResultValue::Int(77));
+    assert_eq!(rrows[0][18], ResultValue::Str("77".into()));
 
     // 2. 0-row typed PG table
     let leg0 = conn.execute("SELECT 0", &HashMap::new()).await.unwrap();
