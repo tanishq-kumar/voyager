@@ -50,7 +50,7 @@ fn require_engine(port: u16, label: &str) -> bool {
             host()
         );
     }
-    eprintln!("[SKIP] {label} is not reachable on {}:{port}", host());
+    eprintln!("[live] SKIP {label} is not reachable on {}:{port}", host());
     false
 }
 
@@ -313,6 +313,161 @@ fn live_exec_json_column_types_postgres19_uses_column_metadata() {
     assert!(
         elapsed >= Duration::from_millis(2),
         "PostgreSQL 19 live column_types test returned in {elapsed:?}, too fast to have reached the database"
+    );
+}
+
+#[test]
+fn live_exec_json_unrecognized_postgres_types_keep_text_and_declared_names() {
+    if !require_engine(5456, "PostgreSQL 19") {
+        return;
+    }
+    let started = Instant::now();
+    let uri = format!(
+        "postgresql://postgres:voyagerpass123@{}:5456/voyager_graph",
+        host()
+    );
+    let suffix = unique_fixture("pgtypes");
+    let enum_ty = format!("zz_fix710_enum_{suffix}");
+    let pair_ty = format!("zz_fix710_pair_{suffix}");
+    let fn_bit = format!("zz_fix710_bit_{suffix}");
+    let fn_zero = format!("zz_fix710_bit_zero_{suffix}");
+    let fn_varbit = format!("zz_fix710_varbit_{suffix}");
+    let fn_enum_true = format!("zz_fix710_enum_true_{suffix}");
+    let fn_enum_ten = format!("zz_fix710_enum_ten_{suffix}");
+    let fn_pair = format!("zz_fix710_pair_fn_{suffix}");
+    let fn_arr = format!("zz_fix710_bit_arr_{suffix}");
+    let fn_range = format!("zz_fix710_range_{suffix}");
+
+    let setup = [
+        format!("CREATE TYPE {enum_ty} AS ENUM ('true', '10')"),
+        format!("CREATE TYPE {pair_ty} AS (a int, b text)"),
+        format!(
+            "CREATE FUNCTION {fn_bit}() RETURNS bit(4) LANGUAGE sql IMMUTABLE AS 'SELECT B''0101''::bit(4)'"
+        ),
+        format!(
+            "CREATE FUNCTION {fn_zero}() RETURNS bit(4) LANGUAGE sql IMMUTABLE AS 'SELECT B''0000''::bit(4)'"
+        ),
+        format!(
+            "CREATE FUNCTION {fn_varbit}() RETURNS varbit LANGUAGE sql IMMUTABLE AS 'SELECT repeat(''1'', 80)::varbit'"
+        ),
+        format!(
+            "CREATE FUNCTION {fn_enum_true}() RETURNS {enum_ty} LANGUAGE sql IMMUTABLE AS 'SELECT ''true''::{enum_ty}'"
+        ),
+        format!(
+            "CREATE FUNCTION {fn_enum_ten}() RETURNS {enum_ty} LANGUAGE sql IMMUTABLE AS 'SELECT ''10''::{enum_ty}'"
+        ),
+        format!(
+            "CREATE FUNCTION {fn_pair}() RETURNS {pair_ty} LANGUAGE sql IMMUTABLE AS 'SELECT ROW(1, ''x'')::{pair_ty}'"
+        ),
+        format!(
+            "CREATE FUNCTION {fn_arr}() RETURNS bit(4)[] LANGUAGE sql IMMUTABLE AS 'SELECT ARRAY[B''0101''::bit(4), B''0000''::bit(4)]'"
+        ),
+        format!(
+            "CREATE FUNCTION {fn_range}() RETURNS int4range LANGUAGE sql IMMUTABLE AS 'SELECT int4range(1, 5)'"
+        ),
+    ];
+    for statement in &setup {
+        let output = run_exec_statement(&uri, statement);
+        if !output.status.success() {
+            eprintln!("setup failed for {statement}: {}", stderr(&output));
+            let _ = run_exec_statement(
+                &uri,
+                &format!("DROP TYPE IF EXISTS {enum_ty}, {pair_ty} CASCADE"),
+            );
+            panic!("PostgreSQL 19 fixture setup failed: {statement}");
+        }
+    }
+
+    let statement = compile_query(Dialect::SqlPgq, |b| {
+        b.r#return();
+        let functions = [
+            (fn_bit.clone(), "bit"),
+            (fn_zero.clone(), "bit_zero"),
+            (fn_varbit.clone(), "varbit"),
+            (fn_enum_true.clone(), "enum_true"),
+            (fn_enum_ten.clone(), "enum_ten"),
+            (fn_pair.clone(), "composite"),
+            (fn_arr.clone(), "bit_array"),
+            (fn_range.clone(), "range_value"),
+        ];
+        for (function, alias) in functions {
+            let expr = b.function(function, Vec::new());
+            b.select_expr(expr, Some(alias.to_string()));
+        }
+    });
+    let output = run_exec_json(&uri, &statement);
+
+    for function in [
+        &fn_bit,
+        &fn_zero,
+        &fn_varbit,
+        &fn_enum_true,
+        &fn_enum_ten,
+        &fn_pair,
+        &fn_arr,
+        &fn_range,
+    ] {
+        let drop = run_exec_statement(
+            &uri,
+            &format!("DROP FUNCTION IF EXISTS {function}() CASCADE"),
+        );
+        assert!(
+            drop.status.success(),
+            "DROP FUNCTION {function} failed: {}",
+            stderr(&drop)
+        );
+    }
+    let drop_types = run_exec_statement(
+        &uri,
+        &format!("DROP TYPE IF EXISTS {enum_ty}, {pair_ty} CASCADE"),
+    );
+    assert!(
+        drop_types.status.success(),
+        "DROP TYPE failed: {}",
+        stderr(&drop_types)
+    );
+
+    assert!(
+        output.status.success(),
+        "PostgreSQL 19 exec JSON failed: {}",
+        stderr(&output)
+    );
+    let raw = stdout(&output);
+    assert_column_types_are_last_key(&raw);
+    let payload: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("PostgreSQL 19 exec JSON ({error}): {raw}"));
+    assert_eq!(payload["row_count"], 1, "{payload}");
+    let row = &payload["rows"][0];
+    assert_eq!(row["bit"], "0101", "{payload}");
+    assert_eq!(row["bit_zero"], "0000", "{payload}");
+    assert_eq!(row["varbit"], "1".repeat(80), "{payload}");
+    assert_eq!(row["enum_true"], "true", "{payload}");
+    assert_eq!(row["enum_ten"], "10", "{payload}");
+    assert_eq!(row["composite"], "(1,x)", "{payload}");
+    assert_eq!(row["bit_array"], json!(["0101", "0000"]), "{payload}");
+    assert_eq!(row["range_value"], "[1,5)", "{payload}");
+    assert_eq!(
+        payload["column_types"],
+        json!([
+            "bit",
+            "bit",
+            "bit varying",
+            enum_ty,
+            enum_ty,
+            pair_ty,
+            "bit[]",
+            "int4range"
+        ]),
+        "{payload}"
+    );
+    let elapsed = started.elapsed();
+    eprintln!(
+        "[live] PostgreSQL 19 unrecognised type decoding took {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2),
+        "PostgreSQL 19 live unrecognised type test returned in {elapsed:?}, too fast to have reached the database"
     );
 }
 

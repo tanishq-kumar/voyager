@@ -3323,6 +3323,10 @@ fn datatype_row_uses_postgresql_declared_types_on_zero_row_results() {
         ColumnHint::PgMixedArray {
             meta_type: Some("decimal"),
         },
+        ColumnHint::PgUnknownText {
+            type_name: Some("bit".into()),
+        },
+        ColumnHint::PgUnknownText { type_name: None },
         ColumnHint::Auto,
         ColumnHint::Age,
     ];
@@ -3351,6 +3355,8 @@ fn datatype_row_uses_postgresql_declared_types_on_zero_row_results() {
             "list<int>",
             "json",
             "list<decimal>",
+            "bit",
+            "str",
             "unknown",
             "agtype",
         ]

@@ -120,6 +120,10 @@ impl ColumnType {
             ColumnHint::Auto | ColumnHint::Age => None,
             ColumnHint::PgDecimal { .. } | ColumnHint::PgDecimalText => Some(Self::Decimal),
             ColumnHint::PgLocalTimeUs => Some(Self::LocalTime),
+            ColumnHint::PgUnknownText { type_name } => Some(match type_name {
+                Some(name) => Self::Other(name.to_string()),
+                None => Self::Str,
+            }),
             ColumnHint::PgEmptyTyped(kind) => Some(Self::from_empty_kind(*kind)),
             ColumnHint::PgArray { depth, elem_hint } => {
                 let mut kind = match Self::declared(elem_hint) {

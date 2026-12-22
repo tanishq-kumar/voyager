@@ -82,6 +82,13 @@ pub enum ColumnHint {
     PgDecimalText,
     /// PostgreSQL `TIME` column (microsecond `Time64(Microsecond)` resolution).
     PgLocalTimeUs,
+    /// PostgreSQL column whose type OID is unrecognised (or absent): raw server
+    /// text is preserved as `Utf8` without value-based type guessing. `type_name`
+    /// is the server's declared type name from `pg_catalog.format_type` when available.
+    PgUnknownText {
+        /// Declared PostgreSQL type name from `pg_catalog.format_type`, when the lookup succeeded.
+        type_name: Option<Arc<str>>,
+    },
     /// PostgreSQL typed scalar column whose empty/all-NULL Arrow type is known.
     PgEmptyTyped(EmptyColumnKind),
     /// PostgreSQL fixed-depth array column (`depth >= 1`) with an element hint.
@@ -1691,6 +1698,53 @@ fn build_pg_decimal_text_column(name: &str, values: &[Option<&ResultValue>]) -> 
     finish_decimal_text_column(name, builder)
 }
 
+fn result_list_depth(value: &ResultValue) -> Option<usize> {
+    let ResultValue::List(items) = value else {
+        return None;
+    };
+    let mut child_depth: Option<usize> = None;
+    let mut saw_scalar = false;
+    let mut saw_list = false;
+    for item in items.iter() {
+        match item {
+            ResultValue::Null => {}
+            ResultValue::List(_) => {
+                saw_list = true;
+                let depth = result_list_depth(item)?;
+                match child_depth {
+                    Some(existing) if existing != depth => return None,
+                    None => child_depth = Some(depth),
+                    _ => {}
+                }
+            }
+            _ => saw_scalar = true,
+        }
+    }
+    if saw_scalar && saw_list {
+        return None;
+    }
+    if saw_scalar {
+        Some(1)
+    } else if saw_list {
+        Some(child_depth? + 1)
+    } else {
+        Some(1)
+    }
+}
+
+fn unknown_array_depth(values: &[Option<&ResultValue>]) -> Option<usize> {
+    let mut depth: Option<usize> = None;
+    for value in values.iter().flatten() {
+        let cell_depth = result_list_depth(value)?;
+        match depth {
+            Some(existing) if existing != cell_depth => return None,
+            None => depth = Some(cell_depth),
+            _ => {}
+        }
+    }
+    Some(depth.unwrap_or(1))
+}
+
 fn build_column_values(
     name: &str,
     values: &[Option<&ResultValue>],
@@ -1698,6 +1752,44 @@ fn build_column_values(
     tz_cache: &mut HashMap<String, bool>,
 ) -> Result<(Field, ArrayRef)> {
     let count = values.len();
+
+    // 0. PostgreSQL unrecognised/absent type OID: keep raw server text as Utf8,
+    // except arrays of an unrecognised element type, whose elements stay exact
+    // text inside List columns.
+    if let ColumnHint::PgUnknownText { type_name } = hint {
+        if type_name
+            .as_deref()
+            .is_some_and(|name| name.ends_with("[]"))
+        {
+            let has_scalar = values
+                .iter()
+                .flatten()
+                .any(|value| !matches!(value, ResultValue::List(_)));
+            if !has_scalar {
+                if let Some(depth) = unknown_array_depth(values) {
+                    return build_nested_list_column(
+                        name,
+                        values,
+                        depth,
+                        &ColumnHint::PgUnknownText { type_name: None },
+                        tz_cache,
+                    );
+                }
+                return build_pg_mixed_array_column(name, values, None);
+            }
+        }
+        let mut builder = StringBuilder::with_capacity(count, count * 16);
+        for v in values {
+            match v {
+                Some(ResultValue::Str(s)) => builder.append_value(&**s),
+                _ => builder.append_null(),
+            }
+        }
+        return Ok((
+            Field::new(name, DataType::Utf8, true),
+            Arc::new(builder.finish()),
+        ));
+    }
 
     // 1. Explicit fixed-depth PG array column (preserves schema even on all-empty / all-NULL).
     if let ColumnHint::PgArray { depth, elem_hint } = hint {
