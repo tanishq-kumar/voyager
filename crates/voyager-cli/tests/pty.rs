@@ -240,6 +240,39 @@ fn run_in_pty_sigint_on_spinner(args: &[&str]) -> (i32, Vec<u8>) {
 }
 
 #[test]
+fn shell_bad_timeout_fails_before_connecting() {
+    let (code, bytes) = run_in_pty(
+        &[
+            "shell",
+            "--uri",
+            "bolt://127.0.0.1:1",
+            "--timeout",
+            "nope",
+            "-f",
+            "json",
+        ],
+        &[],
+        &[],
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(code, 2, "bad timeout must be a usage error: {text}");
+    let payload: serde_json::Value = text
+        .lines()
+        .find(|line| line.trim_start().starts_with('{'))
+        .and_then(|line| serde_json::from_str(line.trim()).ok())
+        .unwrap_or_else(|| panic!("expected a JSON error object, got: {text}"));
+    assert_eq!(payload["code"], "INVALID_INPUT", "{text}");
+    assert_eq!(payload["context"]["command"], "shell", "{text}");
+    assert!(
+        payload["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--timeout")),
+        "{text}"
+    );
+    assert!(!text.contains("Failed to connect"), "{text}");
+}
+
+#[test]
 fn json_mode_on_a_tty_emits_no_esc_cr_or_spinner_bytes() {
     // Port 1 refuses quickly, so this reaches the spinner path without a live server.
     let (code, bytes) = run_in_pty(

@@ -124,6 +124,14 @@ pub(crate) struct OutputSettings {
     pub(crate) yes: bool,
     pub(crate) quiet: bool,
     pub(crate) show_spinners: bool,
+    #[cfg(feature = "shell")]
+    stdout_color_capable: bool,
+    #[cfg(feature = "shell")]
+    stderr_color_capable: bool,
+    #[cfg(feature = "shell")]
+    interactive_capable: bool,
+    #[cfg(feature = "shell")]
+    spinners_capable: bool,
 }
 
 impl OutputSettings {
@@ -141,36 +149,50 @@ impl OutputSettings {
         let no_color_env = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
         let ci_env = env_truthy("CI");
 
-        let (stdout_color, stderr_color) = match color {
+        let (stdout_color_capable, stderr_color_capable) = match color {
             ColorChoice::Never => (false, false),
-            ColorChoice::Always => (format != OutputFormat::Json, true),
+            ColorChoice::Always => (true, true),
             ColorChoice::Auto => {
                 let allowed =
                     !no_color_env && !ci_env && !non_interactive && config_color.unwrap_or(true);
-                (
-                    allowed && stdout_tty && format != OutputFormat::Json,
-                    allowed && stderr_tty,
-                )
+                (allowed && stdout_tty, allowed && stderr_tty)
             }
         };
-
-        let interactive =
-            stdin_tty && stderr_tty && !non_interactive && !ci_env && format != OutputFormat::Json;
-        let show_spinners =
-            stderr_tty && !quiet && !ci_env && !non_interactive && format != OutputFormat::Json;
+        let interactive_capable = stdin_tty && stderr_tty && !non_interactive && !ci_env;
+        let spinners_capable = stderr_tty && !quiet && !ci_env && !non_interactive;
+        let json = format == OutputFormat::Json;
 
         Self {
             format,
             stdout_tty,
             stdin_tty,
-            stdout_color,
-            stderr_color,
-            interactive,
+            stdout_color: stdout_color_capable && !json,
+            stderr_color: stderr_color_capable,
+            interactive: interactive_capable && !json,
             non_interactive,
             yes,
             quiet,
-            show_spinners,
+            show_spinners: spinners_capable && !json,
+            #[cfg(feature = "shell")]
+            stdout_color_capable,
+            #[cfg(feature = "shell")]
+            stderr_color_capable,
+            #[cfg(feature = "shell")]
+            interactive_capable,
+            #[cfg(feature = "shell")]
+            spinners_capable,
         }
+    }
+
+    /// Re-derives the format-dependent capabilities when the shell changes result format.
+    #[cfg(feature = "shell")]
+    fn set_format(&mut self, format: OutputFormat) {
+        self.format = format;
+        let json = format == OutputFormat::Json;
+        self.stdout_color = self.stdout_color_capable && !json;
+        self.stderr_color = self.stderr_color_capable;
+        self.interactive = self.interactive_capable && !json;
+        self.show_spinners = self.spinners_capable && !json;
     }
 }
 
@@ -276,6 +298,12 @@ impl OutputWriter {
 
     pub(crate) fn settings(&self) -> &OutputSettings {
         &self.settings
+    }
+
+    /// Updates the writer's effective format and derived TTY/color capabilities.
+    #[cfg(feature = "shell")]
+    pub(crate) fn set_format(&mut self, format: OutputFormat) {
+        self.settings.set_format(format);
     }
 
     /// Records a warning for the JSON payload without printing it.

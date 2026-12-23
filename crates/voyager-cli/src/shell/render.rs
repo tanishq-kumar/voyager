@@ -515,7 +515,7 @@ fn render_interactive_table_impl(
     let mut column_count = total_columns;
     while column_count > 1 {
         let minimum_cells = match &type_labels {
-            Some((full, _)) => full[..column_count]
+            Some((_, short)) => short[..column_count]
                 .iter()
                 .map(|label| label.width().max(1))
                 .sum(),
@@ -720,7 +720,7 @@ pub(super) fn render_expanded_records(
                 let type_padded = pad_right(&type_token, type_width);
                 let prefix_width = name_width + 1 + type_width + 3;
                 if prefix_width + MIN_INLINE_VALUE_WIDTH > width {
-                    let plain_prefix = format!("{name_padded} {type_padded}");
+                    let plain_prefix = format!("{header} {type_token}");
                     out_text.push_str(&truncate_with_ellipsis(plain_prefix.trim_end(), width));
                     out_text.push('\n');
                     push_stacked_expanded_value(out, &mut out_text, cell, width);

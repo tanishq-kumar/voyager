@@ -74,11 +74,11 @@ pub(crate) struct ShellArgs {
     #[command(flatten)]
     pub(crate) guardrails: GuardrailArgs,
 
-    /// Initial result format (`table` by default)
+    /// Initial result format (`table` by default; independent of `[ui] format`)
     #[arg(short, long, value_enum)]
     pub(crate) format: Option<QueryFormat>,
 
-    /// Initial row cap (0 disables it; default is `[defaults] limit`)
+    /// Initial row cap (0 disables it, as does `[defaults] limit = 0`; default is `[defaults] limit`)
     #[arg(long, value_name = "N")]
     pub(crate) limit: Option<u64>,
 
@@ -112,7 +112,9 @@ impl ShellArgs {
         }
     }
 
-    /// Startup failures honour `-f json`; other shell result formats stay textual.
+    /// Startup failures honour `-f json`; without `-f` the project's `[ui] format`
+    /// applies as for other commands. The session writer follows `:format` from
+    /// `initial_format()` onward.
     pub(crate) fn output_format(&self) -> Option<OutputFormat> {
         self.format.map(query_format_output)
     }
@@ -201,7 +203,7 @@ struct ExecOutputArgs {
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// Maximum rows to write (0 disables the cap; default is `[defaults] limit`)
+    /// Maximum rows to write (0 disables the cap; default is `[defaults] limit`, where 0 also means no cap)
     #[arg(long, value_name = "N", conflicts_with = "all")]
     limit: Option<u64>,
 
@@ -226,7 +228,7 @@ impl ExplainArgs {
     }
 }
 
-const fn query_format_output(format: QueryFormat) -> OutputFormat {
+pub(crate) const fn query_format_output(format: QueryFormat) -> OutputFormat {
     match format {
         QueryFormat::Json => OutputFormat::Json,
         QueryFormat::Table | QueryFormat::Jsonl | QueryFormat::Csv => OutputFormat::Text,
@@ -2218,6 +2220,7 @@ pub(crate) fn row_cap(
         (Some(limit), _) => Some(limit),
         (None, true) => None,
         (None, false) if to_file => None,
+        (None, false) if default_limit == 0 => None,
         (None, false) => Some(default_limit),
     }
 }
@@ -2922,6 +2925,7 @@ mod tests {
     #[test]
     fn row_cap_respects_file_and_explicit_limit() {
         assert_eq!(row_cap(None, false, false, 100), Some(100));
+        assert_eq!(row_cap(None, false, false, 0), None);
         assert_eq!(row_cap(None, false, true, 100), None);
         assert_eq!(row_cap(None, true, false, 100), None);
         assert_eq!(row_cap(Some(0), false, false, 100), None);

@@ -66,7 +66,7 @@ pub(crate) enum ConfigCommands {
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
 
-        /// Output format (overrides `[ui] format`)
+        /// Output format (overrides the target project's `[ui] format`)
         #[arg(short, long, value_enum)]
         format: Option<OutputFormat>,
     },
@@ -100,7 +100,7 @@ pub(crate) struct TrustArgs {
     #[arg(long)]
     pub(crate) list: bool,
 
-    /// Output format (overrides `[ui] format`)
+    /// Output format (overrides the target project's `[ui] format`; for `--list`, the current directory's)
     #[arg(short, long, value_enum)]
     pub(crate) format: Option<OutputFormat>,
 }
