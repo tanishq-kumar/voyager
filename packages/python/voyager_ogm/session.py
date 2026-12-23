@@ -605,27 +605,17 @@ class ExecutionResult(list[dict[str, Any]]):
         """Lazily materializes Python dictionaries from stream or cached DataFrame if not yet loaded."""
         ensure_unique_columns(self._columns)
         if self._records is None:
-            if self._cached_df is not None:
+            if self._stream is not None and hasattr(self._stream, "to_dicts"):
+                raw_dicts = self._stream.to_dicts()
+                self._records = (
+                    _strip_hidden_records(raw_dicts, self._hidden_columns)
+                    if self._hidden_columns
+                    else raw_dicts
+                )
+            elif self._cached_df is not None:
                 self._records = self._cached_df.to_dicts()
             elif self._cached_table is not None:
                 self._records = self._cached_table.to_pylist()
-            elif self._stream is not None:
-                if hasattr(self._stream, "is_consumed") and self._stream.is_consumed:
-                    if self._cached_df is not None:
-                        self._records = self._cached_df.to_dicts()
-                    elif self._cached_table is not None:
-                        self._records = self._cached_table.to_pylist()
-                    else:
-                        self._records = []
-                elif hasattr(self._stream, "to_dicts"):
-                    raw_dicts = self._stream.to_dicts()
-                    self._records = (
-                        _strip_hidden_records(raw_dicts, self._hidden_columns)
-                        if self._hidden_columns
-                        else raw_dicts
-                    )
-                else:
-                    self._records = []
             else:
                 self._records = []
 
@@ -801,7 +791,9 @@ class ExecutionResult(list[dict[str, Any]]):
 
         if self._stream is not None and not getattr(self._stream, "is_consumed", False):
             try:
-                df = _drop_hidden_polars(_stream_to_polars(self._stream), self._hidden_columns)
+                tbl = _drop_hidden_arrow(_stream_to_arrow(self._stream), self._hidden_columns)
+                self._cached_table = tbl
+                df = arrow_table_to_polars(tbl)
                 self._cached_df = df
                 return df
             except Exception:
@@ -877,6 +869,10 @@ class ExecutionResult(list[dict[str, Any]]):
         chunk_size = max(1, batch_size)
         if as_format == "dicts":
             ensure_unique_columns(self._columns)
+            records = self._ensure_records()
+            for offset in range(0, len(records), chunk_size):
+                yield records[offset : offset + chunk_size]
+            return
 
         # 1. Native Rust ArrowStream backend
         if (
@@ -886,9 +882,7 @@ class ExecutionResult(list[dict[str, Any]]):
         ):
             stream_chunks = self._stream.iter_batches(chunk_size)
             for chunk in stream_chunks:
-                if as_format == "dicts":
-                    yield _strip_hidden_records(chunk.to_dicts(), self._hidden_columns)
-                elif as_format == "polars":
+                if as_format == "polars":
                     import polars as pl
 
                     yield _drop_hidden_polars(pl.DataFrame(chunk), self._hidden_columns)
@@ -912,27 +906,8 @@ class ExecutionResult(list[dict[str, Any]]):
                     )
             return
 
-        # 2. Cached Polars DataFrame backend
-        if self._cached_df is not None:
-            total_rows = self._cached_df.height
-            offset = 0
-            while offset < total_rows:
-                length = min(chunk_size, total_rows - offset)
-                sliced_df = self._cached_df.slice(offset, length)
-                offset += length
-                if as_format == "polars":
-                    yield sliced_df
-                elif as_format == "dicts":
-                    yield sliced_df.to_dicts()
-                elif as_format == "arrow":
-                    yield sliced_df.to_arrow()
-                elif as_format == "stream":
-                    yield sliced_df.to_arrow()
-                else:
-                    raise ValueError(f"Unsupported batch format: '{as_format}'")
-            return
-
-        # 3. Cached PyArrow Table backend
+        # 2. Cached PyArrow Table backend (preferred over Polars so Arrow
+        # field types and Voyager metadata survive an earlier to_polars()).
         if self._cached_table is not None:
             total_rows = self._cached_table.num_rows
             offset = 0
@@ -942,14 +917,30 @@ class ExecutionResult(list[dict[str, Any]]):
                 offset += length
                 if as_format == "arrow":
                     yield sliced_table
-                elif as_format == "dicts":
-                    yield sliced_table.to_pylist()
                 elif as_format == "polars":
                     import polars as pl
 
                     yield pl.DataFrame(sliced_table)
                 elif as_format == "stream":
                     yield sliced_table
+                else:
+                    raise ValueError(f"Unsupported batch format: '{as_format}'")
+            return
+
+        # 3. Cached Polars DataFrame backend
+        if self._cached_df is not None:
+            total_rows = self._cached_df.height
+            offset = 0
+            while offset < total_rows:
+                length = min(chunk_size, total_rows - offset)
+                sliced_df = self._cached_df.slice(offset, length)
+                offset += length
+                if as_format == "polars":
+                    yield sliced_df
+                elif as_format == "arrow":
+                    yield sliced_df.to_arrow()
+                elif as_format == "stream":
+                    yield sliced_df.to_arrow()
                 else:
                     raise ValueError(f"Unsupported batch format: '{as_format}'")
             return
@@ -1926,6 +1917,25 @@ class _SessionBase:
             return None
         if isinstance(exc, (TypeError, ValueError)):
             return None
+        if self._requested_backend == "bridge":
+            classified = _classify_fallback_bridge_error(exc)
+            if classified == "READ_ONLY_VIOLATION":
+                return wrap_driver_error(
+                    exc,
+                    code="READ_ONLY_VIOLATION",
+                    engine=self._fallback_engine_name(bridge),
+                    backend="bridge",
+                    redact_dsn=True,
+                    statement=statement,
+                )
+            return wrap_driver_error(
+                exc,
+                code=_classify_fallback_bridge_error(exc),
+                engine=self._fallback_engine_name(bridge),
+                backend="bridge",
+                redact_dsn=True,
+                statement=statement,
+            )
         if isinstance(
             bridge,
             (
@@ -3422,7 +3432,11 @@ class _SessionBase:
         return self.get_node(model, key=key, **kwargs)
 
     def clear(self) -> None:
-        """Clears all tracked entities from the Identity Maps and flush registry."""
+        """Clears the Identity Maps, flush registry, loaded-relationship caches and staged relationship writes.
+
+        Staged ``connect()``/``disconnect()`` operations that have not been flushed
+        are dropped along with tracked entities.
+        """
         self._clear_loaded_relationships()
         self._node_identity_map.clear()
         self._node_pk_index.clear()
@@ -3430,6 +3444,7 @@ class _SessionBase:
         self._dirty_nodes.clear()
         self._dirty_rels.clear()
         self._flush_registrations.clear()
+        self._pending_relationships.clear()
 
     def unit_of_work(self) -> UnitOfWork:
         """Creates an in-memory Unit of Work bound to this session.
@@ -6439,6 +6454,7 @@ class Session(_SessionBase):
             on_release=self._end_stream,
             on_finish=_on_stream_finish,
             hidden_columns=hidden_cols,
+            wrap_error=lambda exc: self._prepare_fallback_bridge_error(bridge, exc, stmt),
         )
         self._begin_stream()
         return self._track_stream(stream)
@@ -6603,7 +6619,11 @@ class Session(_SessionBase):
         for batch_item in plan:
             self._run_before_hooks_sync(batch_item.statement, dict(batch_item.parameters))
         start_time = time.perf_counter()
-        result = self._call_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
+        result = self._call_wrapped_fallback(
+            bridge,
+            lambda: bridge.execute_bulk(plan),
+            statement=getattr(plan, "statement", None),
+        )
         for batch_item in plan:
             rows = self._bulk_batch_rows(batch_item)
             self._run_after_hooks_sync(
@@ -7684,7 +7704,8 @@ class AsyncSession(_SessionBase):
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
                 in_transaction=True,
-            )
+            ),
+            statement=statement,
         )
 
     async def _execute_for_hydration_async(self, query: Query) -> list[dict[str, Any]]:
@@ -7999,6 +8020,7 @@ class AsyncSession(_SessionBase):
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
             ),
+            statement=stmt,
         )
         return self._build_bridge_execution_result(
             raw_records,
@@ -8225,6 +8247,7 @@ class AsyncSession(_SessionBase):
                             tx_metadata=meta,
                             bookmarks=bms,
                         ),
+                        statement=stmt,
                     )
                 arrow_execute = resolve_own_bridge_method(bridge, "execute_to_arrow")
                 if arrow_execute is not None:
@@ -8240,6 +8263,7 @@ class AsyncSession(_SessionBase):
                             tx_metadata=meta,
                             bookmarks=bms,
                         ),
+                        statement=stmt,
                     )
                     return _arrow_table_to_polars(table, hidden_cols)
                 res = await self._execute_bridge_unhooked_async(
@@ -8461,6 +8485,7 @@ class AsyncSession(_SessionBase):
                     tx_metadata=meta,
                     bookmarks=bms,
                 ),
+                statement=stmt,
             )
         res = await self._execute_bridge_unhooked_async(
             bridge,
@@ -8640,6 +8665,13 @@ class AsyncSession(_SessionBase):
                 ),
                 on_finish=_on_stream_finish,
                 hidden_columns=hidden_cols,
+                wrap_error=(
+                    lambda exc: (
+                        self._prepare_fallback_bridge_error(active._driver_tx, exc, stmt)
+                        if active.backend == "bridge"
+                        else None
+                    )
+                ),
             )
             active_stream_holder.append(stream)
             return self._track_stream(stream)
@@ -8737,6 +8769,7 @@ class AsyncSession(_SessionBase):
                     tx_metadata=meta,
                     bookmarks=bms,
                 ),
+                statement=stmt,
             )
 
         has_explicit_timeout = to is not None
@@ -8759,6 +8792,14 @@ class AsyncSession(_SessionBase):
             self._release_native_cancel(open_cancel)
             self._end_stream()
 
+        def _wrap_bridge_stream_error(exc: Exception) -> BaseException | None:
+            if opened_native:
+                return None
+            bridge = self._bridge
+            if bridge is None:
+                return None
+            return self._prepare_fallback_bridge_error(bridge, exc, stmt)
+
         stream = AsyncResultStream(
             opener,
             statement=stmt,
@@ -8770,6 +8811,7 @@ class AsyncSession(_SessionBase):
             on_cancel=_on_stream_cancel,
             on_finish=_on_stream_finish,
             hidden_columns=hidden_cols,
+            wrap_error=_wrap_bridge_stream_error,
         )
         stream_holder.append(stream)
         return self._track_stream(stream)
@@ -8950,7 +8992,11 @@ class AsyncSession(_SessionBase):
         for batch_item in plan:
             await self._run_before_hooks_async(batch_item.statement, dict(batch_item.parameters))
         start_time = time.perf_counter()
-        result = await self._acall_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
+        result = await self._acall_wrapped_fallback(
+            bridge,
+            lambda: bridge.execute_bulk(plan),
+            statement=getattr(plan, "statement", None),
+        )
         for batch_item in plan:
             rows = self._bulk_batch_rows(batch_item)
             await self._run_after_hooks_async(

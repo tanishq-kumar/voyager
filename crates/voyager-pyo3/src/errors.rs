@@ -20,20 +20,14 @@ pyo3::create_exception!(
 );
 
 /// Python exception class selected for a Rust diagnostic failure.
+///
+/// All ordinary diagnostic codes resolve their Python exception subclass through
+/// ``voyager_ogm.errors._error_class_for_code`` in `build_py_err`, so the native
+/// and bridge paths share one code-to-subclass mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PyErrorKind {
-    /// `VoyagerError` (subclass of `ValueError`).
+    /// Diagnostic exception from the shared Python code-to-subclass mapping.
     Voyager,
-    /// `VoyagerTransactionError` (subclass of `VoyagerError` and `RuntimeError`).
-    Transaction,
-    /// `SchemaValidationError` (subclass of `VoyagerError`) for `INVALID_SCHEMA`.
-    SchemaValidation,
-    /// `AmbiguousModelError` (subclass of `SchemaValidationError`) for ambiguous signatures.
-    AmbiguousModel,
-    /// `ReadOnlyViolation` (subclass of `VoyagerRuntimeError`) for `READ_ONLY_VIOLATION`.
-    ReadOnlyViolation,
-    /// `VoyagerInputValueError` (subclass of `VoyagerError` and `ValueError`) for `INVALID_INPUT`.
-    InputValue,
     /// `NotImplementedError` used by schema DDL helpers for unsupported dialects/features.
     NotImplemented,
 }
@@ -213,12 +207,6 @@ pub(crate) fn prepare_err(
             ErrorCode::UnsupportedDialect | ErrorCode::UnsupportedFeature
         ) {
         PyErrorKind::NotImplemented
-    } else if code == ErrorCode::TransactionError {
-        PyErrorKind::Transaction
-    } else if code == ErrorCode::InvalidSchema {
-        PyErrorKind::SchemaValidation
-    } else if code == ErrorCode::ReadOnlyViolation {
-        PyErrorKind::ReadOnlyViolation
     } else {
         PyErrorKind::Voyager
     };
@@ -248,7 +236,7 @@ pub(crate) fn prepare_err(
 }
 
 pub(crate) fn prepare_core_err(err: &voyager_ogm::Error) -> ConvertedError {
-    let mut converted = prepare_err(
+    prepare_err(
         err.code(),
         err.to_string(),
         None,
@@ -256,15 +244,11 @@ pub(crate) fn prepare_core_err(err: &voyager_ogm::Error) -> ConvertedError {
         None,
         Vec::new(),
         false,
-    );
-    if matches!(err, voyager_ogm::Error::AmbiguousModel { .. }) {
-        converted.kind = PyErrorKind::AmbiguousModel;
-    }
-    converted
+    )
 }
 
 pub(crate) fn prepare_ddl_err(err: &voyager_ogm::Error) -> ConvertedError {
-    let mut converted = prepare_err(
+    prepare_err(
         err.code(),
         err.to_string(),
         None,
@@ -272,11 +256,7 @@ pub(crate) fn prepare_ddl_err(err: &voyager_ogm::Error) -> ConvertedError {
         None,
         Vec::new(),
         true,
-    );
-    if err.code() == ErrorCode::InvalidInput {
-        converted.kind = PyErrorKind::InputValue;
-    }
-    converted
+    )
 }
 
 pub(crate) fn prepare_net_err_with_message(
@@ -364,37 +344,17 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
             PyErrorKind::NotImplemented => {
                 PyNotImplementedError::new_err(converted.message.clone())
             }
-            PyErrorKind::Transaction => py
-                .import("voyager_ogm._voyager_rs")
-                .and_then(|m| m.getattr("VoyagerTransactionError"))
-                .and_then(|cls| cls.call1((converted.message.as_str(),)))
-                .map(PyErr::from_value)
-                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
-            PyErrorKind::SchemaValidation => py
-                .import("voyager_ogm.errors")
-                .and_then(|m| m.getattr("SchemaValidationError"))
-                .and_then(|cls| cls.call1((converted.message.as_str(),)))
-                .map(PyErr::from_value)
-                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
-            PyErrorKind::AmbiguousModel => py
-                .import("voyager_ogm.errors")
-                .and_then(|m| m.getattr("AmbiguousModelError"))
-                .and_then(|cls| cls.call1((converted.message.as_str(),)))
-                .map(PyErr::from_value)
-                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
-            PyErrorKind::ReadOnlyViolation => py
-                .import("voyager_ogm.errors")
-                .and_then(|m| m.getattr("ReadOnlyViolation"))
-                .and_then(|cls| cls.call1((converted.message.as_str(),)))
-                .map(PyErr::from_value)
-                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
-            PyErrorKind::InputValue => py
-                .import("voyager_ogm.errors")
-                .and_then(|m| m.getattr("VoyagerInputValueError"))
-                .and_then(|cls| cls.call1((converted.message.as_str(),)))
-                .map(PyErr::from_value)
-                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
-            PyErrorKind::Voyager => VoyagerError::new_err(converted.message.clone()),
+            PyErrorKind::Voyager => {
+                let resolved = py
+                    .import("voyager_ogm.errors")
+                    .and_then(|module| module.getattr("_error_class_for_code"))
+                    .and_then(|resolver| resolver.call1((converted.code.as_str(),)))
+                    .and_then(|class| class.call1((converted.message.as_str(),)));
+                match resolved {
+                    Ok(instance) => PyErr::from_value(instance),
+                    Err(_) => VoyagerError::new_err(converted.message.clone()),
+                }
+            }
         };
 
         let val = py_err.value(py);
@@ -641,7 +601,7 @@ mod tests {
 
         let tx = voyager_drivers::NetError::TransactionError("Transaction is not active".into());
         let tx_converted = prepare_net_err_with_message(&tx, tx.to_string());
-        assert_eq!(tx_converted.kind, PyErrorKind::Transaction);
+        assert_eq!(tx_converted.kind, PyErrorKind::Voyager);
         assert_eq!(tx_converted.code, ErrorCode::TransactionError);
         assert_eq!(tx_converted.backend, Some("native"));
     }

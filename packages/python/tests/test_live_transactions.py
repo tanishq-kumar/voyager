@@ -443,11 +443,6 @@ def test_live_pg19_savepoint_rollback_from_failed_state_sync(backend: str) -> No
     uri = _require_live_async_engine("pg19")
     if backend == "bridge" and not PSYCOPG_AVAILABLE:
         pytest.skip("psycopg not installed")
-    if backend == "bridge":
-        assert psycopg is not None
-        expected_div_err: type[BaseException] = psycopg.errors.DivisionByZero
-    else:
-        expected_div_err = VoyagerError
     session = Session(uri, dialect="sql_pgq", backend=backend)
     table = "zz_fix507_sp_sync"
     try:
@@ -457,7 +452,7 @@ def test_live_pg19_savepoint_rollback_from_failed_state_sync(backend: str) -> No
             tx.execute(f"INSERT INTO {table} VALUES (1)")
             tx.create_savepoint("sp1")
             tx.execute(f"INSERT INTO {table} VALUES (2)")
-            with pytest.raises(expected_div_err):
+            with pytest.raises(VoyagerError):
                 tx.execute("SELECT 1 / 0")
             assert tx.state == "FAILED"
             tx.rollback_to_savepoint("sp1")
@@ -470,7 +465,7 @@ def test_live_pg19_savepoint_rollback_from_failed_state_sync(backend: str) -> No
 
         # Also verify `with tx.savepoint(...)` context manager recovery.
         with session.transaction() as tx:
-            with pytest.raises(expected_div_err):
+            with pytest.raises(VoyagerError):
                 with tx.savepoint("sp2"):
                     tx.execute(f"INSERT INTO {table} VALUES (4)")
                     tx.execute("SELECT 1 / 0")
@@ -495,11 +490,6 @@ async def test_live_pg19_savepoint_rollback_from_failed_state_async(backend: str
     uri = _require_live_async_engine("pg19")
     if backend == "bridge" and not PSYCOPG_AVAILABLE:
         pytest.skip("psycopg not installed")
-    if backend == "bridge":
-        assert psycopg is not None
-        expected_div_err: type[BaseException] = psycopg.errors.DivisionByZero
-    else:
-        expected_div_err = VoyagerError
     session = AsyncSession(uri, dialect="sql_pgq", backend=backend)
     table = "zz_fix507_sp_async"
     try:
@@ -509,7 +499,7 @@ async def test_live_pg19_savepoint_rollback_from_failed_state_async(backend: str
             await tx.execute(f"INSERT INTO {table} VALUES (1)")
             await tx.create_savepoint("sp1")
             await tx.execute(f"INSERT INTO {table} VALUES (2)")
-            with pytest.raises(expected_div_err):
+            with pytest.raises(VoyagerError):
                 await tx.execute("SELECT 1 / 0")
             assert tx.state == "FAILED"
             await tx.rollback_to_savepoint("sp1")
@@ -528,7 +518,7 @@ async def test_live_pg19_savepoint_rollback_from_failed_state_async(backend: str
 
 def test_live_pg19_bridge_tx_stream_open_failure_marks_failed() -> None:
     """Case 5 (#507): PostgresBridgeTransaction.stream() open failure marks tx FAILED."""
-    from voyager_ogm import VoyagerTransactionError
+    from voyager_ogm import VoyagerError, VoyagerTransactionError
 
     uri = _require_live_async_engine("pg19")
     if not PSYCOPG_AVAILABLE:
@@ -538,14 +528,16 @@ def test_live_pg19_bridge_tx_stream_open_failure_marks_failed() -> None:
     try:
         with pytest.raises(VoyagerTransactionError):
             with session.transaction() as tx:
-                with pytest.raises(psycopg.errors.UndefinedTable):
+                with pytest.raises(VoyagerError) as open_exc:
                     tx.stream("SELECT * FROM zz_fix507_nonexistent_table")
+                assert isinstance(open_exc.value.__cause__, psycopg.errors.UndefinedTable)
                 assert tx.state == "FAILED"
                 assert tx.is_active is False
 
         with session.transaction() as tx:
-            with pytest.raises(psycopg.errors.UndefinedTable):
+            with pytest.raises(VoyagerError) as open_exc:
                 tx.stream("SELECT * FROM zz_fix507_nonexistent_table")
+            assert isinstance(open_exc.value.__cause__, psycopg.errors.UndefinedTable)
             assert tx.state == "FAILED"
             tx.rollback()
             assert tx.state == "ROLLED_BACK"

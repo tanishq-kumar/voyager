@@ -298,8 +298,18 @@ class MigrationRunner:
         self._default_target = (
             None if default_target is None or default_target.lower() == "head" else default_target
         )
-        self._database = database
-        self._dialect = dialect
+        resolved_database = database
+        if resolved_database is None:
+            source_database = getattr(source, "database", None)
+            if isinstance(source_database, str) and source_database:
+                resolved_database = source_database
+        resolved_dialect = dialect
+        if resolved_dialect is None:
+            source_dialect = getattr(source, "dialect", None)
+            if isinstance(source_dialect, str) and source_dialect:
+                resolved_dialect = source_dialect
+        self._database = resolved_database
+        self._dialect = resolved_dialect
 
     @classmethod
     def from_profile(

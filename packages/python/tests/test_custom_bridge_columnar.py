@@ -1847,18 +1847,19 @@ def test_custom_transaction_columnar_override_modes_sync_and_async() -> None:
     asyncio.run(run_async())
 
 
-def test_async_builtin_execute_error_keeps_statement_unset() -> None:
-    """Built-in async bridge errors keep ``VoyagerError.statement`` unset, as before #688."""
+def test_async_builtin_execute_error_includes_statement() -> None:
+    """Built-in async bridge errors include the failing statement like the sync path."""
 
     async def run() -> VoyagerError:
         session = AsyncSession("duckdb://:memory:")
+        statement = "CREATE TABLE t AS SELECT $v AS x; SELECT * FROM t"
         try:
             with pytest.raises(VoyagerError) as exc_info:
-                await session.execute("CREATE TABLE t AS SELECT $v AS x; SELECT * FROM t", {"v": 1})
+                await session.execute(statement, {"v": 1})
             return exc_info.value
         finally:
             await session.close()
 
     err = asyncio.run(run())
     assert err.code == "DUCKDB_MULTISTATEMENT_PARAMS"
-    assert getattr(err, "statement", None) is None
+    assert err.statement == "CREATE TABLE t AS SELECT $v AS x; SELECT * FROM t"
