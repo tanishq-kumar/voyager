@@ -46,11 +46,12 @@ pub enum Dialect {
     SqlPgq,
     /// DuckPGQ (DuckDB SQL/PGQ).
     ///
-    /// A bounded variable-length path whose upper bound is above one hop adds a
-    /// [`CompiledQuery::warnings`] entry when compilation succeeds because
-    /// DuckPGQ can crash the host DuckDB process after its vertex or edge tables
-    /// change; unbounded quantifiers are refused with `UNSUPPORTED_FEATURE`.
-    /// Recreate the property graph after writes or use a fresh connection.
+    /// Every variable-length quantifier other than `hops(1, 1)` is refused with
+    /// `UNSUPPORTED_FEATURE`, including fixed-length `hops(n, n)` with `n > 1`
+    /// that previously compiled: DuckPGQ's element pattern quantifiers omit the
+    /// 0-hop self match and deduplicate reachable endpoints instead of
+    /// returning one row per path; use explicit single-hop relationships or
+    /// `hops(1, 1)`.
     DuckPgq,
 }
 
@@ -85,8 +86,7 @@ impl Dialect {
     ///
     /// Query-level warnings that also inspect the AST (a Cypher 25 unbounded
     /// `WALK`) are added by [`warnings_for_query_path_modes`], which every
-    /// compilation path uses; the DuckPGQ multi-hop warning is added only after
-    /// emission succeeds.
+    /// compilation path uses.
     pub fn warnings_for_path_mode(&self, path_mode: Option<&str>) -> Vec<String> {
         let mut warnings = Vec::new();
         let Some(mode) = path_mode.filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("none"))
@@ -381,75 +381,6 @@ fn paths_have_unbounded_quantifier(arena: &QueryAstArena, paths: &[NodeHandle]) 
     false
 }
 
-/// Returns the first DuckPGQ quantifier that allows more than one hop, formatted as
-/// `{min,max}` (or `{min,}` when unbounded).
-///
-/// The walker only inspects top-level query matches and UNION branches because
-/// the DuckPGQ emitter refuses every construct it does not descend into
-/// (OPTIONAL MATCH, WITH/UNWIND, CALL subqueries, EXISTS/COUNT/COLLECT
-/// subqueries, pattern comprehensions, and path variables or modes) with
-/// `UNSUPPORTED_FEATURE` before producing statement text, so no reachable
-/// multi-hop path can hide inside one of them. Revisit this walker if the
-/// emitter starts accepting any of those constructs.
-fn duckpgq_multi_hop_quantifier(arena: &QueryAstArena, root: NodeHandle) -> Option<String> {
-    fn quantifier(min_hops: Option<u32>, max_hops: Option<u32>) -> Option<String> {
-        let allows_multiple_hops = match max_hops {
-            Some(max) => max > 1,
-            None => min_hops.is_some(),
-        };
-        allows_multiple_hops.then(|| {
-            format!(
-                "{{{},{}}}",
-                min_hops
-                    .map(|min| min.to_string())
-                    .unwrap_or_else(|| "1".to_string()),
-                max_hops.map(|max| max.to_string()).unwrap_or_default()
-            )
-        })
-    }
-
-    fn walk(arena: &QueryAstArena, root: NodeHandle, depth: usize) -> Option<String> {
-        if depth > 256 {
-            return None;
-        }
-        let root_node = arena.get(root).ok()?;
-        if let AstNode::UnionStatement { queries, .. } = root_node {
-            for &query in queries {
-                if let Some(quantifier) = walk(arena, query, depth + 1) {
-                    return Some(quantifier);
-                }
-            }
-            return None;
-        }
-        for match_h in root_node.query_matches() {
-            if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
-                for &path_h in paths {
-                    if let Ok(AstNode::PathChain { edges, .. }) = arena.get(path_h) {
-                        for &edge_h in edges {
-                            if let Ok(AstNode::EdgePattern {
-                                min_hops, max_hops, ..
-                            }) = arena.get(edge_h)
-                                && let Some(quantifier) = quantifier(*min_hops, *max_hops)
-                            {
-                                return Some(quantifier);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    walk(arena, root, 0)
-}
-
-fn duckpgq_multi_hop_warning(quantifier: &str) -> String {
-    format!(
-        "Dialect 'duck_pgq' compiles a variable-length path with more than one hop ('{quantifier}'). DuckPGQ runs inside the host DuckDB process, and running such a path can crash that process with a memory-corruption abort after rows were inserted, updated, or deleted in the property graph's vertex or edge tables since the graph was created. Recreate the property graph after writes and run the query on a fresh connection, or restrict the quantifier to a single hop ('{{1,1}}')."
-    )
-}
-
 fn warnings_for_query_path_modes(
     dialect: &Dialect,
     arena: &QueryAstArena,
@@ -568,7 +499,7 @@ pub(crate) fn compile_with_warnings_and_report(
         let pre_warnings = dialect.warnings_for_path_mode(peeked_path_mode.as_deref());
         CompileFailure::new(error, &pre_warnings)
     })?;
-    let mut warnings = warnings_for_query_path_modes(dialect, &arena, root);
+    let warnings = warnings_for_query_path_modes(dialect, &arena, root);
 
     let (root, report) = prepare_optimized_ast(&mut arena, root, dialect, options)
         .map_err(|error| CompileFailure::new(error, &warnings))?;
@@ -619,14 +550,6 @@ pub(crate) fn compile_with_warnings_and_report(
     }
     .map_err(|error| CompileFailure::new(error, &warnings))?;
 
-    // The multi-hop warning only describes a statement that was actually
-    // emitted; a failed compile (unbounded quantifier, unsupported clause)
-    // collects no multi-hop warning.
-    if matches!(dialect, Dialect::DuckPgq)
-        && let Some(quantifier) = duckpgq_multi_hop_quantifier(&arena, root)
-    {
-        warnings.push(duckpgq_multi_hop_warning(&quantifier));
-    }
     compiled.warnings = warnings;
     compiled.mutation_clause = arena.first_mutation_clause().map(str::to_string);
     compiled.destructive_clause = arena.first_destructive_clause().map(str::to_string);
@@ -714,123 +637,4 @@ pub fn compile_with_report(
     options: &CompileOptions,
 ) -> Result<(CompiledQuery, OptimizationReport)> {
     compile_with_warnings_and_report(query, &dialect, options).map_err(|failure| failure.error)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn multi_hop_quantifier(build: impl FnOnce(&mut QueryBuilder)) -> Option<String> {
-        let mut builder = QueryBuilder::new();
-        build(&mut builder);
-        let (arena, root) = builder.build();
-        duckpgq_multi_hop_quantifier(&arena, root)
-    }
-
-    fn path_with_hops(builder: &mut QueryBuilder, min: Option<u32>, max: Option<u32>) {
-        builder
-            .match_node(Some("a"), vec!["Person"])
-            .to(vec!["KNOWS"], Some("k"))
-            .hops_opt(min, max)
-            .node(Some("b"), vec!["Person"])
-            .field("a", "name", Some("a_name"));
-    }
-
-    #[test]
-    fn duckpgq_multi_hop_detection_covers_bounded_and_unbounded_quantifiers() {
-        assert_eq!(
-            multi_hop_quantifier(|builder| path_with_hops(builder, Some(1), Some(3))).as_deref(),
-            Some("{1,3}")
-        );
-        assert_eq!(
-            multi_hop_quantifier(|builder| path_with_hops(builder, Some(2), Some(2))).as_deref(),
-            Some("{2,2}")
-        );
-        assert_eq!(
-            multi_hop_quantifier(|builder| path_with_hops(builder, Some(1), None)).as_deref(),
-            Some("{1,}")
-        );
-        assert_eq!(
-            multi_hop_quantifier(|builder| path_with_hops(builder, Some(0), Some(3))).as_deref(),
-            Some("{0,3}")
-        );
-    }
-
-    #[test]
-    fn duckpgq_multi_hop_detection_ignores_single_hop_and_unquantified_paths() {
-        assert_eq!(
-            multi_hop_quantifier(|builder| path_with_hops(builder, Some(1), Some(1))),
-            None
-        );
-        assert_eq!(
-            multi_hop_quantifier(|builder| path_with_hops(builder, Some(0), Some(1))),
-            None
-        );
-        assert_eq!(
-            multi_hop_quantifier(|builder| path_with_hops(builder, None, None)),
-            None
-        );
-    }
-
-    #[test]
-    fn duckpgq_multi_hop_warning_is_emitted_only_for_successful_compiles() {
-        let mut bounded = QueryBuilder::new();
-        path_with_hops(&mut bounded, Some(1), Some(3));
-        let compiled =
-            compile_with_warnings(bounded, &Dialect::DuckPgq, &CompileOptions::default()).unwrap();
-        assert_eq!(compiled.warnings.len(), 1);
-        assert!(compiled.warnings[0].contains("{1,3}"));
-
-        let mut unbounded = QueryBuilder::new();
-        path_with_hops(&mut unbounded, Some(1), None);
-        let failure =
-            compile_with_warnings(unbounded, &Dialect::DuckPgq, &CompileOptions::default())
-                .unwrap_err();
-        assert_eq!(
-            failure.error.code(),
-            crate::error::ErrorCode::UnsupportedFeature
-        );
-        #[cfg(feature = "serde")]
-        assert!(
-            failure.warnings.is_empty(),
-            "a failed unbounded compile must not carry the multi-hop warning: {:?}",
-            failure.warnings
-        );
-
-        let mut optional = QueryBuilder::new();
-        optional.optional_match();
-        optional
-            .node(Some("a"), vec!["Person"])
-            .to(vec!["KNOWS"], Some("k"))
-            .hops(1, 3)
-            .node(Some("b"), vec!["Person"])
-            .field("a", "name", Some("a_name"));
-        let failure =
-            compile_with_warnings(optional, &Dialect::DuckPgq, &CompileOptions::default())
-                .unwrap_err();
-        assert_eq!(
-            failure.error.code(),
-            crate::error::ErrorCode::UnsupportedFeature
-        );
-        #[cfg(feature = "serde")]
-        assert!(
-            failure.warnings.is_empty(),
-            "a failed OPTIONAL MATCH compile must not carry the multi-hop warning: {:?}",
-            failure.warnings
-        );
-    }
-
-    #[test]
-    fn duckpgq_multi_hop_detection_walks_union_branches() {
-        let mut left = QueryBuilder::new();
-        path_with_hops(&mut left, Some(1), Some(1));
-        let mut right = QueryBuilder::new();
-        path_with_hops(&mut right, Some(2), Some(4));
-        left.union(right);
-        let (arena, root) = left.build();
-        assert_eq!(
-            duckpgq_multi_hop_quantifier(&arena, root).as_deref(),
-            Some("{2,4}")
-        );
-    }
 }

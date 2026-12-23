@@ -156,14 +156,5 @@ def test_sql_pgq_multi_hop_compilation_accuracy():
 
     with pytest.raises(ValueError, match="quantifier"):
         query.compile("sql_pgq", graph_name="hollywood")
-
-    compiled = query.compile("duckpgq", graph_name="hollywood")
-    expected = (
-        'SELECT * FROM GRAPH_TABLE (hollywood MATCH ("p" IS "Person") '
-        '-["r" IS "PRODUCED"]->{1,4} ("m" IS "Movie") '
-        'WHERE ("p"."age" > $__v0) AND ("m"."budget" >= $__v1) '
-        'COLUMNS ("p"."name", "m"."title", "m"."budget" AS "total_budget")) '
-        'ORDER BY "name" ASC NULLS LAST LIMIT 25'
-    )
-    assert compiled.statement == expected
-    assert compiled.parameters == {"__v0": 40, "__v1": 1000000.0}
+    with pytest.raises(ValueError, match="Multi-hop variable-length path quantifier"):
+        query.compile("duckpgq", graph_name="hollywood")

@@ -71,12 +71,20 @@ def substring(expr: Any, start: Any, length: Any | None = None) -> FunctionExpr:
 
 
 def left(expr: Any, count_expr: Any) -> FunctionExpr:
-    """Emits `left(expr, count)`."""
+    """Emits `left(expr, count)`.
+
+    On SQL/PGQ and DuckPGQ a negative literal count fails compilation with
+    `EMISSION_ERROR`, and a negative runtime count raises a database error.
+    """
     return FunctionExpr("left", [to_expression(expr), to_expression(count_expr)])
 
 
 def right(expr: Any, count_expr: Any) -> FunctionExpr:
-    """Emits `right(expr, count)`."""
+    """Emits `right(expr, count)`.
+
+    On SQL/PGQ and DuckPGQ a negative literal count fails compilation with
+    `EMISSION_ERROR`, and a negative runtime count raises a database error.
+    """
     return FunctionExpr("right", [to_expression(expr), to_expression(count_expr)])
 
 
@@ -206,7 +214,11 @@ def floor(expr: Any) -> FunctionExpr:
 
 
 def round_(expr: Any, precision: Any | None = None) -> FunctionExpr:
-    """Emits `round(expr[, precision])`."""
+    """Emits `round(expr[, precision])`.
+
+    On SQL/PGQ and DuckPGQ a negative literal precision fails compilation with
+    `EMISSION_ERROR`, and a negative runtime precision raises a database error.
+    """
     args = [to_expression(expr)]
     if precision is not None:
         args.append(to_expression(precision))

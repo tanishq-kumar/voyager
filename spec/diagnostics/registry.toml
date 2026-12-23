@@ -47,8 +47,8 @@ why = "The AST contains a feature (such as an EXISTS subquery on FalkorDB or a C
 fix = "Rewrite the query using portable constructs supported by the target dialect or engine, upgrade to a fixed release (FalkorDB 4.22.6 or later on the 4.x line, or a 6.x release in 6.0.0 <= v < 7.0.0), supply a known fixed server version for a version-gated guard only if you have verified your server, compile for a dialect or engine target that implements the feature, or use a supported connection-level operation such as auto-commit statements on FalkorDB over Bolt."
 engines = ["all"]
 example = """
-# Replace unbounded hops on SQL/PGQ with an explicit upper bound:
-q.to(Knows).hops(1, 3)
+# Replace a variable-length hop with explicit single-hop relationships:
+Query.match(p).to(Knows, "r").node(f).return_(p.name)
 """
 
 [[diagnostic]]
@@ -138,7 +138,7 @@ fix = "Verify the traversal direction and node labels against the relationship's
 engines = ["all"]
 example = """
 # Direction must match Knows(source_node=Person, target_node=Person):
-Query.match(p).to(Knows).node(f)
+Query.match(p).to(Knows).node(f).return_(p.name)
 """
 
 [[diagnostic]]

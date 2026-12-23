@@ -26,6 +26,25 @@ fn benchmark_emitters(c: &mut Criterion) {
 
     let (arena, root) = builder.clone().build();
 
+    let mut duck_builder = QueryBuilder::new();
+    duck_builder
+        .r#match()
+        .node(Some("p"), vec!["Person"])
+        .to(vec!["ACTED_IN"], Some("r"))
+        .hops(1, 1)
+        .node(Some("m"), vec!["Movie"])
+        .from(vec!["DIRECTED"], Some("d_rel"))
+        .node(Some("d"), vec!["Director"])
+        .where_gt("p", "age", 21)
+        .where_eq("m", "released", 1999)
+        .r#return()
+        .field("p", "name", Some("actor"))
+        .field("m", "title", Some("movie"))
+        .field("d", "name", Some("director"))
+        .order_by_asc("p", "name")
+        .limit(10);
+    let (duck_arena, duck_root) = duck_builder.build();
+
     c.bench_function("emit_cypher_traversal", |b| {
         let mut emitter = CypherEmitter::new();
         b.iter(|| {
@@ -40,7 +59,7 @@ fn benchmark_emitters(c: &mut Criterion) {
         let mut emitter = SqlPgqEmitter::new("movies_graph").for_duckpgq();
         b.iter(|| {
             let res = emitter
-                .visit_query(black_box(&arena), black_box(root))
+                .visit_query(black_box(&duck_arena), black_box(duck_root))
                 .unwrap();
             black_box(res);
         });

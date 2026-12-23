@@ -251,16 +251,12 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "__v0": [
-          "London",
-          "Paris",
-          "Berlin"
-        ],
-        "__v1": [
-          "Mallory"
-        ]
+        "__v0": "London",
+        "__v1": "Paris",
+        "__v2": "Berlin",
+        "__v3": "Mallory"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE (\"p\".\"city\" = ANY($__v0)) AND (\"p\".\"name\" <> ALL($__v1)) COLUMNS (\"p\".\"name\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE (\"p\".\"city\" IN ($__v0, $__v1, $__v2)) AND (\"p\".\"name\" NOT IN ($__v3)) COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },

@@ -1581,22 +1581,24 @@ fn live_anonymous_single_hop_matches_the_unoptimized_rows() {
 }
 
 #[test]
-fn live_duckpgq_rejects_quantified_edge_maps_above_one_hop() {
+fn live_duckpgq_rejects_multi_hop_quantified_edges() {
     for build in [
         build_quantified_edge_map_anonymous,
         build_quantified_edge_map_named,
+        build_one_to_two,
+        build_two_to_two,
     ] {
         let error = compile_query(build, Dialect::DuckPgq, true).unwrap_err();
         assert!(
-            error.contains("inline property map"),
-            "the compile error must name the shape: {error}"
+            error.contains("Multi-hop variable-length path quantifier"),
+            "the compile error must name the multi-hop restriction: {error}"
         );
         assert!(
             error.contains("DuckPGQ"),
             "the compile error must name the engine: {error}"
         );
         assert!(
-            error.contains("single hop") && error.contains("MATCH ... WHERE"),
+            error.contains("hops(1, 1)"),
             "the compile error must name a workaround: {error}"
         );
         assert!(
@@ -1615,12 +1617,8 @@ fn live_duckpgq_rejects_quantified_edge_maps_above_one_hop() {
         "SELECT * FROM GRAPH_TABLE ({PG_GRAPH} MATCH (\"a\" IS \"{LABEL}\") -[\"e0\" IS \"{REL}\" WHERE \"e0\".\"since\" = $__v0]->{{1,2}} (\"b\" IS \"{LABEL}\") COLUMNS (\"a\".\"name\" AS \"an\"))"
     );
 
-    let (plain, plain_parameters) =
-        compile_query(build_one_to_two, Dialect::DuckPgq, true).unwrap();
     let (single_hop_map, single_hop_parameters) =
         compile_query(build_inline_map, Dialect::DuckPgq, false).unwrap();
-    assert!(plain.contains("]->{1,2} "), "{plain}");
-    assert!(!plain.contains(" WHERE "), "{plain}");
     assert!(single_hop_map.contains("]->{1,1} "), "{single_hop_map}");
     assert!(
         single_hop_map.contains("\"__pgq_e0\".\"since\""),
@@ -1638,7 +1636,6 @@ fn live_duckpgq_rejects_quantified_edge_maps_above_one_hop() {
             old_named.as_str(),
             serde_json::json!({"__v0": 2020}),
         ),
-        ("map_less_quantified", plain.as_str(), plain_parameters),
         (
             "single_hop_map",
             single_hop_map.as_str(),
@@ -1695,16 +1692,6 @@ fn live_duckpgq_rejects_quantified_edge_maps_above_one_hop() {
         old_named.error
     );
 
-    let plain = results
-        .get("map_less_quantified")
-        .expect("missing map_less_quantified result");
-    assert!(
-        plain.error.is_none(),
-        "map-less text failed: {:?}",
-        plain.error
-    );
-    assert_eq!(plain.rows.len(), 6, "map-less quantified edge row count");
-
     let single_hop = results
         .get("single_hop_map")
         .expect("missing single_hop_map result");
@@ -1717,43 +1704,45 @@ fn live_duckpgq_rejects_quantified_edge_maps_above_one_hop() {
 }
 
 #[test]
-fn live_duckpgq_multi_hop_path_warns_without_running_the_crashing_form() {
+fn live_duckpgq_rejects_zero_and_multi_hop_quantifiers_without_warnings() {
     type BuildPath = fn(&mut QueryBuilder);
     let cases: [(&str, BuildPath, &str); 2] = [
-        ("one_to_two", build_one_to_two, "{1,2}"),
-        ("two_to_two", build_two_to_two, "{2,2}"),
+        (
+            "one_to_two",
+            build_one_to_two,
+            "Multi-hop variable-length path quantifier",
+        ),
+        (
+            "two_to_two",
+            build_two_to_two,
+            "Multi-hop variable-length path quantifier",
+        ),
     ];
-    for (name, build, quantifier) in cases {
+    for (name, build, expected) in cases {
         let mut builder = QueryBuilder::new();
         build(&mut builder);
         let options = CompileOptions::default().with_graph_name(PG_GRAPH);
-        let compiled = compile(builder, Dialect::DuckPgq, &options).unwrap();
+        let error = compile(builder, Dialect::DuckPgq, &options).unwrap_err();
         assert!(
-            compiled.statement.contains(&format!("]->{quantifier} ")),
-            "{name}: the emitted quantifier must stay unchanged: {}",
-            compiled.statement
+            error.to_string().contains(expected),
+            "{name}: unexpected error: {error}"
         );
-        assert_eq!(
-            compiled.warnings.len(),
-            1,
-            "{name}: expected exactly one DuckPGQ warning: {:?}",
-            compiled.warnings
-        );
-        let warning = &compiled.warnings[0];
-        for expected in [
-            "duck_pgq",
-            quantifier,
-            "crash",
-            "Recreate the property graph",
-            "fresh connection",
-            "{1,1}",
-        ] {
-            assert!(
-                warning.contains(expected),
-                "{name}: warning must mention {expected:?}: {warning}"
-            );
-        }
     }
+
+    let mut zero_builder = QueryBuilder::new();
+    build_zero_to_one(&mut zero_builder);
+    let zero_error = compile(
+        zero_builder,
+        Dialect::DuckPgq,
+        &CompileOptions::default().with_graph_name(PG_GRAPH),
+    )
+    .unwrap_err();
+    assert!(
+        zero_error
+            .to_string()
+            .contains("Zero-hop variable-length path quantifier"),
+        "{zero_error}"
+    );
 
     let mut builder = QueryBuilder::new();
     build_named_edge(&mut builder);
@@ -1774,8 +1763,6 @@ fn live_duckpgq_multi_hop_path_warns_without_running_the_crashing_form() {
         single_hop_compiled.statement
     );
 
-    // Only the single-hop form is executed. The multi-hop form is deliberately
-    // never sent to DuckPGQ: it can abort the host process after table writes.
     let (statement, parameters) = compile_query(build_named_edge, Dialect::DuckPgq, true).unwrap();
     let started = Instant::now();
     let results = match run_duckpgq_probe(
@@ -1788,16 +1775,16 @@ fn live_duckpgq_multi_hop_path_warns_without_running_the_crashing_form() {
                 if live_required() {
                     panic!("DuckPGQ is required but skipped: {reason}");
                 }
-                println!("[SKIP] DuckPGQ variable-length warning: {reason}");
+                println!("[SKIP] DuckPGQ single-hop probe: {reason}");
                 return;
             }
-            panic!("DuckPGQ variable-length warning probe failed: {error}");
+            panic!("DuckPGQ single-hop probe failed: {error}");
         }
     };
     let wall = started.elapsed();
     let server_elapsed: f64 = results.values().map(|result| result.elapsed).sum();
     println!(
-        "[PASS] DuckPGQ variable-length warning: {} query, {wall:?} wall, {server_elapsed:.3}s server",
+        "[PASS] DuckPGQ single-hop probe: {} query, {wall:?} wall, {server_elapsed:.3}s server",
         results.len()
     );
     assert!(

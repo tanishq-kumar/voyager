@@ -1721,8 +1721,13 @@ pub(crate) fn resolve_projection_base_name(
 /// `{base_name}_{counter}` (e.g. `name_1`, `name_2`).
 ///
 /// If an expression had no explicit alias and did not collide, `emitted_alias` is `None`
-/// so emitters avoid unnecessary `AS` clauses. If it collided, `emitted_alias` is `Some(col_name)`.
-/// If it had an explicit alias originally, `emitted_alias` is `Some(col_name)`.
+/// so emitters avoid unnecessary `AS` clauses for a plain property or identifier whose
+/// SQL output name already equals the resolved name. Complex expressions (operators,
+/// functions, literals, aggregates, maps, ...) always receive an explicit `AS` alias so
+/// PostgreSQL accepts the `COLUMNS` entry and every dialect returns the metadata name.
+/// If it collided, `emitted_alias` is `Some(col_name)`. If it had an explicit alias
+/// originally, `emitted_alias` is `Some(col_name)` (a colliding explicit alias is itself
+/// disambiguated, for example `name_1` -> `name_1_1`).
 pub(crate) fn disambiguate_projections(
     arena: &QueryAstArena,
     projections: &[crate::ast::ProjectionItem],
@@ -1743,6 +1748,19 @@ pub(crate) fn disambiguate_projections(
             (name, false)
         };
 
+        let is_simple_column = proj.aggregation.is_none()
+            && match arena.get(proj.expression)? {
+                AstNode::PropertyAccess { property, .. } => !property.is_empty(),
+                AstNode::Identifier(_) => true,
+                AstNode::NodePattern {
+                    variable: Some(_), ..
+                }
+                | AstNode::EdgePattern {
+                    variable: Some(_), ..
+                } => true,
+                _ => false,
+            };
+
         let mut col_name = base_name.clone();
         let mut counter = 1usize;
         while !used_names.insert(col_name.clone()) {
@@ -1750,7 +1768,7 @@ pub(crate) fn disambiguate_projections(
             counter += 1;
         }
 
-        let emitted_alias = if had_explicit_alias || col_name != base_name {
+        let emitted_alias = if had_explicit_alias || col_name != base_name || !is_simple_column {
             Some(col_name.clone())
         } else {
             None

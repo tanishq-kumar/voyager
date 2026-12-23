@@ -61,7 +61,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         why: "The AST contains a feature (such as an EXISTS subquery on FalkorDB or a Cypher graph-introspection function on SQL/PGQ) that cannot be represented in the target dialect, an engine-target guard found a literal or construct the target engine rejects (such as a zoned time or a duration outside Memgraph's day/time grammar on Memgraph, or a UNION inside a CALL { ... } subquery on FalkorDB C engine releases before 4.22.6, FalkorDB 5.x, 7.x or later, or with an unknown server version), or a connection-level operation is unsupported on the connected server, such as explicit transactions or plan-only EXPLAIN on FalkorDB over Bolt or COPY streaming on PostgreSQL.",
         fix: "Rewrite the query using portable constructs supported by the target dialect or engine, upgrade to a fixed release (FalkorDB 4.22.6 or later on the 4.x line, or a 6.x release in 6.0.0 <= v < 7.0.0), supply a known fixed server version for a version-gated guard only if you have verified your server, compile for a dialect or engine target that implements the feature, or use a supported connection-level operation such as auto-commit statements on FalkorDB over Bolt.",
         engines: &["all"],
-        example: "# Replace unbounded hops on SQL/PGQ with an explicit upper bound:\nq.to(Knows).hops(1, 3)\n",
+        example: "# Replace a variable-length hop with explicit single-hop relationships:\nQuery.match(p).to(Knows, \"r\").node(f).return_(p.name)\n",
         rust: true,
     },
     DiagnosticEntry {
@@ -139,7 +139,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         why: "A traversal or relationship creation connects node labels that do not match the relationship's declared endpoints (reported in ConformanceReport), or a database driver reported a foreign-key endpoint violation.",
         fix: "Verify the traversal direction and node labels against the relationship's declared source and target models.",
         engines: &["all"],
-        example: "# Direction must match Knows(source_node=Person, target_node=Person):\nQuery.match(p).to(Knows).node(f)\n",
+        example: "# Direction must match Knows(source_node=Person, target_node=Person):\nQuery.match(p).to(Knows).node(f).return_(p.name)\n",
         rust: true,
     },
     DiagnosticEntry {

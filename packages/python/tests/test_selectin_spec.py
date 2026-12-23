@@ -145,9 +145,14 @@ def test_pyo3_selectin_compiles_all_dialects_and_directions() -> None:
 
         for pgq_dialect in ("sql_pgq", "duck_pgq"):
             pgq = nb.compile(dialect=pgq_dialect, graph_name="g")
+            membership = (
+                'CASE WHEN ($keys) IS NULL THEN NULL ELSE "src"."id" = ANY($keys) END'
+                if pgq_dialect == "duck_pgq"
+                else '"src"."id" = ANY($keys)'
+            )
             assert pgq["statement"] == (
                 f'SELECT * FROM GRAPH_TABLE (g MATCH ("src" IS "Person") {pgq_edge} '
-                '("dst" IS "Person") WHERE "src"."id" = ANY($keys) '
+                f'("dst" IS "Person") WHERE {membership} '
                 'COLUMNS ("src"."id" AS "__voyager_src_key", "dst"."id" AS "id", '
                 '"dst"."name" AS "name", "dst"."age" AS "age", '
                 '"rel"."since" AS "__voyager_rel_since"))'

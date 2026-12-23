@@ -7014,8 +7014,8 @@ mod tests {
     }
 
     #[test]
-    fn duckpgq_multi_hop_warning_is_only_returned_on_success() {
-        let success = json!({
+    fn duckpgq_multi_hop_quantifier_is_rejected_without_warnings() {
+        let multi_hop = json!({
             "spec_version": 1,
             "matches": [{
                 "paths": [[
@@ -7026,9 +7026,19 @@ mod tests {
             }],
             "projections": [["field", "p", "name", "a"]]
         });
-        let result = compile_dialect(&success, "duckpgq").unwrap();
-        assert_eq!(result.warnings.len(), 1);
-        assert!(result.warnings[0].contains("{1,3}"));
+        let error = compile_dialect(&multi_hop, "duckpgq").unwrap_err();
+        assert_eq!(error.code(), ErrorCode::UnsupportedFeature);
+        assert!(
+            error
+                .to_string()
+                .contains("Multi-hop variable-length path quantifier"),
+            "{error}"
+        );
+        assert!(
+            error.warnings().is_empty(),
+            "a rejected multi-hop spec compile must not carry warnings: {:?}",
+            error.warnings()
+        );
 
         let unbounded = json!({
             "spec_version": 1,
@@ -7045,7 +7055,7 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::UnsupportedFeature);
         assert!(
             error.warnings().is_empty(),
-            "a failed unbounded spec compile must not carry the multi-hop warning: {:?}",
+            "a failed unbounded spec compile must not carry warnings: {:?}",
             error.warnings()
         );
     }

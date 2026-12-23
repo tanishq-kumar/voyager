@@ -46,11 +46,11 @@ def test_not_in_compiles_to_negated_in(dialect: str) -> None:
         .compile(dialect, graph_name="g")
     )
     if dialect in ("sql_pgq", "duckpgq"):
-        expected = '"p"."name" <> ALL($__v0)'
+        assert '"p"."name" NOT IN ($__v0, $__v1)' in compiled.statement
+        assert compiled.parameters == {"__v0": "Mallory", "__v1": "Eve"}
     else:
-        expected = "NOT (p.name IN $__v0)"
-    assert expected in compiled.statement
-    assert compiled.parameters == {"__v0": ["Mallory", "Eve"]}
+        assert "NOT (p.name IN $__v0)" in compiled.statement
+        assert compiled.parameters == {"__v0": ["Mallory", "Eve"]}
 
 
 def _where_spec(operator: object) -> dict[str, object]:
@@ -98,8 +98,8 @@ def _not_in_spec(operator: str) -> dict[str, object]:
 def test_spec_not_in_spellings_still_compile(dialect: str, spelling: str) -> None:
     compiled = compile_query_from_spec(_not_in_spec(spelling), dialect, graph_name="g")
     if dialect in ("sql_pgq", "duckpgq"):
-        expected = '"p"."name" <> ALL($__v0)'
+        assert '"p"."name" NOT IN ($__v0, $__v1)' in compiled["statement"]
+        assert compiled["parameters"] == {"__v0": "Mallory", "__v1": "Eve"}
     else:
-        expected = "NOT (p.name IN $__v0)"
-    assert expected in compiled["statement"]
-    assert compiled["parameters"] == {"__v0": ["Mallory", "Eve"]}
+        assert "NOT (p.name IN $__v0)" in compiled["statement"]
+        assert compiled["parameters"] == {"__v0": ["Mallory", "Eve"]}

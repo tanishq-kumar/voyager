@@ -1699,14 +1699,16 @@ class Query:
             The Query instance for fluent chaining.
 
         Note:
-            On the ``duckpgq``/``duck_pgq`` dialect a bounded upper bound above
-            one hop adds a compile-time ``UserWarning`` when compilation
-            succeeds: DuckPGQ runs inside the DuckDB process and can abort it
-            after rows changed in the property graph's vertex or edge tables.
-            Recreate the property graph after writes and use a fresh connection,
-            or stay at a single hop. An unbounded upper bound (for example
-            ``hops(1, "unbounded")``) is refused with ``UNSUPPORTED_FEATURE``
-            instead.
+            On the ``duckpgq``/``duck_pgq`` dialect every quantifier other than
+            ``hops(1, 1)`` is refused at compile time with
+            ``UNSUPPORTED_FEATURE``, including fixed-length ``hops(n, n)`` with
+            ``n > 1`` that previously compiled: DuckPGQ element pattern
+            quantifiers omit the 0-hop self match and return deduplicated
+            reachable endpoints instead of one row per path, which differs
+            from Cypher trail semantics data-dependently. An unbounded upper
+            bound (for example ``hops(1, "unbounded")``) is refused with
+            ``UNSUPPORTED_FEATURE`` as well. Write explicit single-hop
+            relationships or use ``hops(1, 1)``.
         """
         if max_hops == "unbounded" or max_hops is None:
             max_val = None
