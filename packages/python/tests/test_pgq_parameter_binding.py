@@ -192,6 +192,31 @@ def test_duckdb_bridge_format_pgq_statement():
     assert lowercase_params == {}
 
 
+def test_duckdb_bridge_format_pgq_statement_casts_float_parameters_to_double():
+    """Interpolated finite floats stay DOUBLE (including nested and -0.0); Decimal stays exact."""
+    bridge = DuckDbBridge(MagicMock())
+    stmt = (
+        "SELECT * FROM GRAPH_TABLE (g MATCH (p) WHERE p.score = $score "
+        "AND p.ids = ANY($ids) COLUMNS (p.id))"
+    )
+    formatted, remaining = bridge._format_pgq_statement(stmt, {"score": 2.5, "ids": [1.0, 2.5]})
+    assert "p.score = CAST('2.5' AS DOUBLE)" in formatted
+    assert "p.ids IN (CAST('1.0' AS DOUBLE), CAST('2.5' AS DOUBLE))" in formatted
+    assert remaining == {}
+
+    formatted_negzero, _ = bridge._format_pgq_statement(
+        "SELECT * FROM GRAPH_TABLE (g MATCH (p) WHERE p.v = $v COLUMNS (p.id))",
+        {"v": -0.0},
+    )
+    assert "p.v = CAST('-0.0' AS DOUBLE)" in formatted_negzero
+
+    formatted_decimal, _ = bridge._format_pgq_statement(
+        "SELECT * FROM GRAPH_TABLE (g MATCH (p) WHERE p.amount = $amount COLUMNS (p.id))",
+        {"amount": Decimal("2.50")},
+    )
+    assert "p.amount = 2.50" in formatted_decimal
+
+
 # ===========================================================================
 # 2. Unit Tests (Offline / Not Live): PostgresBridge Parameter Binding
 # ===========================================================================

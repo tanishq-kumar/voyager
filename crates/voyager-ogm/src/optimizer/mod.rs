@@ -1,14 +1,14 @@
 //! Rule-based AST Query Optimizer for Voyager OGM.
 //!
 //! Provides multi-level rule-based optimizations over [`QueryAstArena`]:
-//! - **Constant Folding**: Pre-evaluates arithmetic expressions (`10 + 20` -> `30`), float operations, relational comparisons (`10 > 5` -> `true`), boolean identities, and nested partial reassociation (`(x + 10) + 20` -> `x + 30`) at compile time.
+//! - **Constant Folding**: Pre-evaluates literal arithmetic (excluding `Int64 / Int64`, whose truncation vs. float semantics differ across Cypher/PostgreSQL/AGE and DuckPGQ, and float modulo, which PostgreSQL SQL/PGQ rejects for `double precision`), float operations, relational comparisons (`10 > 5` -> `true`, leaving `NaN` and negative-zero ordered comparisons to the engine), boolean identities, literal-only numeric identities (`+ 0`/`0 +` only for known integer subtrees because IEEE `-0.0 + 0.0` is `+0.0`; `- 0`, `* 1`, `1 *` for known numeric subtrees; float `/ 1` for known float subtrees), and associative integer reassociation (only for non-folding literal-only integer arithmetic subtrees; identifiers, properties, parameters, and function calls have unknown type and never reassociate) at compile time.
 //! - **Anonymous Single-Hop Unrolling**: Clears `*1..1` bounds on anonymous edges that have no path variable, so they emit as plain hops instead of variable-length expansions.
 //! - **Predicate Pushdown**: Hoists single-node equality filters from `WHERE` clauses into inline node property patterns (`(p:Person {city: $__v0})`) to enable database index seeks before path traversal. A predicate moves only within the `MATCH` clause that owns the `WHERE`, never into an earlier clause or across an `OPTIONAL MATCH`; a variable bound by an earlier clause or an earlier clause kind the rule cannot reason about refuses the rewrite fail-closed.
 //! - **Pass-through `WITH` Pushdown**: Moves a conjunction of typed comparison, literal-list `IN` and node-label atoms (relationship property comparisons stay allowed) from a pure pass-through `WITH` into its immediately preceding `MATCH` that has no remaining `WHERE` of its own after predicate pushdown, only when every projection is a bare variable, every `WHERE` conjunct matches the positive atom grammar, and no `CALL` subquery or procedure `CALL` (with or without `YIELD`) precedes the target `MATCH` in the same query part.
 //! - **Edge Property Pushdown**: Hoists a single-hop edge property equality with an inline non-null scalar literal into the inline edge pattern (`-[r:TYPE {prop: $__v0}]->`) only within the `MATCH` that owns the `WHERE`, refusing an edge bound by an earlier clause.
 //! - **Subquery Predicate Pushdown**: Hoists a single-node equality with an inline non-null scalar literal into an inline node pattern inside an eligible `EXISTS { ... }` or `COUNT { ... }` body, only when every name the body binds or mentions is fresh for the whole statement (not bound, projected, aliased or mentioned anywhere else in the statement, including other clauses, subqueries and `UNION` branches).
 //! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
-//! - **Dead Variable Pruning**: In aggressive mode, eliminates unreferenced intermediate internal aliases.
+//! - **Dead Variable Pruning**: In aggressive mode, anonymises fresh internal `_`-prefixed node and path aliases only when they occur once in `MATCH` patterns within their clause scope (occurrence counts reset at `WITH`), are not already bound in scope (`WITH`, `CALL`, `UNWIND`, `LET`, `LOAD CSV`, or an earlier clause), and are never referenced elsewhere in the statement.
 //!
 //! The passes live in [`rules`] behind the [`rules::RewriteRule`] registry; shared
 //! traversal and analysis live in `walk` and `analysis`. The public API is re-exported
@@ -77,7 +77,7 @@ pub enum OptimizerRule {
     EdgePredicatePushdown,
     /// Hoists a single-node equality predicate into an inline node property pattern inside an eligible `EXISTS { ... }` or `COUNT { ... }` subquery body, only for inline non-null scalar literals and bodies whose every bound or mentioned name is fresh for the whole statement (not used anywhere else in the statement, including other clauses, subqueries and `UNION` branches).
     SubqueryPredicatePushdown,
-    /// Removes unreferenced internal aliases at [`OptimizationLevel::Aggressive`].
+    /// Anonymises fresh internal `_`-prefixed node and path aliases that occur once in `MATCH` patterns, are not already bound in scope, and are never referenced elsewhere in the statement at [`OptimizationLevel::Aggressive`].
     DeadVariablePruning,
 }
 
@@ -301,14 +301,14 @@ mod tests {
         let mut builder = QueryBuilder::new();
         builder.match_node(Some("p"), vec!["Person"]);
 
-        let name = builder.prop("p", "name");
-        let one = builder.literal(1i64);
-        let let_expr = builder.binary_expr(name, BinaryOp::Mul, one);
+        let three = builder.literal(3i64);
+        let four = builder.literal(4i64);
+        let let_expr = builder.binary_expr(three, BinaryOp::Mul, four);
         builder.let_("scaled", let_expr);
 
-        let age = builder.prop("p", "age");
-        let zero = builder.literal(0i64);
-        let with_expr = builder.binary_expr(age, BinaryOp::Add, zero);
+        let ten = builder.literal(10i64);
+        let twenty = builder.literal(20i64);
+        let with_expr = builder.binary_expr(ten, BinaryOp::Add, twenty);
         builder.r#with().select_expr(with_expr, Some("age"));
         builder.r#return().field("age", "", None::<String>);
 
@@ -319,12 +319,12 @@ mod tests {
         let with_change = report
             .changes
             .iter()
-            .position(|change| change.contains("expr + 0"))
+            .position(|change| change.contains("folded `Add`"))
             .expect("WITH expression should fold");
         let linear_change = report
             .changes
             .iter()
-            .position(|change| change.contains("expr * 1"))
+            .position(|change| change.contains("folded `Mul`"))
             .expect("LINEAR expression should fold");
         assert!(
             with_change < linear_change,
