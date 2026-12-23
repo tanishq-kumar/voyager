@@ -25,7 +25,6 @@ from voyager_ogm import (
     export_schema,
     node,
     relationship,
-    reset_alias_counters,
 )
 from voyager_ogm.bridge import AsyncMockBridge, MockBridge, create_bridge
 from voyager_ogm.models import (
@@ -34,6 +33,7 @@ from voyager_ogm.models import (
 from voyager_ogm.models import (
     RelationshipTo as ModelsRelationshipTo,
 )
+from voyager_ogm.models import reset_alias_counters
 from voyager_ogm.relationships import register_model_class
 
 HOST = get_test_host()

@@ -35,8 +35,8 @@ from voyager_ogm import (
     graph_table,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 pytestmark = pytest.mark.skipif(not HAS_SQLALCHEMY, reason="SQLAlchemy not installed")
 

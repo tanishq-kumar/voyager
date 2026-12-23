@@ -18,7 +18,6 @@ from voyager_ogm import (
     ident,
     list_comprehension,
     pattern_comprehension,
-    reset_alias_counters,
 )
 from voyager_ogm.expressions import (
     BinaryExpr,
@@ -27,6 +26,7 @@ from voyager_ogm.expressions import (
     PatternCompExpr,
     UnaryExpr,
 )
+from voyager_ogm.models import reset_alias_counters
 
 
 class Person(Node):

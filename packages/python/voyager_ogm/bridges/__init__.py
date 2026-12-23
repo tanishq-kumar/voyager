@@ -18,6 +18,12 @@ from voyager_ogm.bridges.base import (
     mask_uri_password,
     validate_graph_name,
 )
+from voyager_ogm.bridges.base import (
+    BulkExecutionResult as BulkExecutionResult,
+)
+from voyager_ogm.bridges.base import (
+    QuerySummary as QuerySummary,
+)
 from voyager_ogm.bridges.duckdb import AsyncDuckDbBridge, DuckDbBridge
 from voyager_ogm.bridges.falkordb import AsyncFalkorDBBridge, FalkorDBBridge
 from voyager_ogm.bridges.mock import AsyncMockBridge, MockBridge

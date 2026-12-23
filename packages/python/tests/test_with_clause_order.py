@@ -15,8 +15,8 @@ from voyager_ogm import (
     lit,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 
 @pytest.fixture(autouse=True)

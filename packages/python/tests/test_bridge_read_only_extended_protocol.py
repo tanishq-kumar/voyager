@@ -17,7 +17,14 @@ from pg_multi_statement_cases import (
     MULTI_STATEMENT_CASES,
     MULTI_STATEMENT_CASES_SCS_OFF,
 )
-from voyager_ogm import AsyncPostgresBridge, PostgresBridge, ReadOnlyViolation, VoyagerError
+from voyager_ogm import (
+    ReadOnlyViolation,
+    VoyagerError,
+)
+from voyager_ogm.bridges import (
+    AsyncPostgresBridge,
+    PostgresBridge,
+)
 from voyager_ogm.bridges.postgres import (
     _pg_has_multiple_statements,
     _pg_standard_conforming_strings,

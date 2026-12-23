@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import pytest
 from voyager_ogm import (
-    SPEC_VERSION,
     AsyncSession,
     MockBridge,
     Session,
@@ -16,16 +15,16 @@ from voyager_ogm import (
     col,
     create_bridge,
 )
-from voyager_ogm._voyager_rs import compile_query_from_spec
+from voyager_ogm._voyager_rs import QUERY_SPEC_VERSION, compile_query_from_spec
 
 # ---------------------------------------------------------------------------
 # 1. spec_version Protocol Verification
 # ---------------------------------------------------------------------------
 
 
-def test_spec_version_constant_exported() -> None:
-    """SPEC_VERSION must be exported at the package root and equal 1."""
-    assert SPEC_VERSION == 1
+def test_query_spec_version_constant_exported() -> None:
+    """QUERY_SPEC_VERSION must be 1 and exported from voyager_ogm._voyager_rs."""
+    assert QUERY_SPEC_VERSION == 1
 
 
 def test_expression_to_spec_dict_emits_spec_version() -> None:

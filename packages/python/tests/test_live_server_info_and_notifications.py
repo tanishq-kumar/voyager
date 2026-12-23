@@ -9,7 +9,15 @@ import neo4j
 import psycopg
 import pytest
 from conftest import get_test_host
-from voyager_ogm import AsyncSession, Neo4jBoltBridge, PostgresBridge, ServerInfo, Session
+from voyager_ogm import (
+    AsyncSession,
+    ServerInfo,
+    Session,
+)
+from voyager_ogm.bridges import (
+    Neo4jBoltBridge,
+    PostgresBridge,
+)
 
 pytestmark = pytest.mark.live
 

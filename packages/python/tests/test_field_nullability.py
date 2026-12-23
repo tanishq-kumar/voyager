@@ -9,12 +9,12 @@ from jsonschema import Draft202012Validator
 from voyager_ogm import (
     Field,
     Mapped,
-    NativeSchemaRegistry,
     Node,
     Relationship,
     SchemaManager,
     VectorProperty,
 )
+from voyager_ogm._voyager_rs import NativeSchemaRegistry
 
 
 class Zz332NullabilityMatrix(Node):

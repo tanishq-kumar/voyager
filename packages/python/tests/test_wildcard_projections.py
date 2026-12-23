@@ -7,13 +7,12 @@ from voyager_ogm import (
     Mapped,
     Query,
     VoyagerError,
-    WildcardExpr,
     col,
     compile_query_from_spec,
     node,
     wildcard,
 )
-from voyager_ogm.expressions import Expression, FunctionExpr, ListLiteralExpr
+from voyager_ogm.expressions import Expression, FunctionExpr, ListLiteralExpr, WildcardExpr
 
 
 @node(label="Person")

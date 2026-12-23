@@ -7,6 +7,10 @@ from pathlib import Path
 
 import pytest
 from voyager_ogm import (
+    VoyagerWarning,
+    silence_warning,
+)
+from voyager_ogm.errors import (
     CONFORMANCE_CODES,
     DIAGNOSTIC_CODES,
     ERROR_CODES,
@@ -18,10 +22,9 @@ from voyager_ogm import (
     VoyagerSchemaWarning,
     VoyagerTxWarning,
     VoyagerValueWarning,
-    VoyagerWarning,
-    silence_warning,
+    emit_warning,
+    format_diagnostic,
 )
-from voyager_ogm.errors import emit_warning, format_diagnostic
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -234,8 +237,9 @@ class TestAsyncWarningDeferrals:
         from typing import Any
 
         import duckdb
-        from voyager_ogm import AsyncSession, VoyagerValueWarning
+        from voyager_ogm import AsyncSession
         from voyager_ogm.bridge import AsyncDuckDbBridge
+        from voyager_ogm.errors import VoyagerValueWarning
 
         statement = "SELECT union_value(num := 2)::UNION(num INT, str VARCHAR) AS u"
 

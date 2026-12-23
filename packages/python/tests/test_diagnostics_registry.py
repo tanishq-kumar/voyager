@@ -1053,8 +1053,6 @@ fn lint() {
             SchemaManager,
             SchemaRegistry,
             Session,
-            extract_topology_from_query,
-            validate_graph_name,
             validate_query,
         )
         from voyager_ogm.query import CompiledQuery, ConformanceReport
@@ -1243,7 +1241,6 @@ fn lint() {
                 "Point": Point,
                 "validate_query": validate_query,
                 "compile_query_from_spec": compile_query_from_spec,
-                "extract_topology_from_query": extract_topology_from_query,
                 "VoyagerError": VoyagerError,
                 "Person": Person,
                 "Knows": Knows,
@@ -1253,7 +1250,6 @@ fn lint() {
                 "q": q,
                 "session": sess,
                 "uri": "duckdb://:memory:",
-                "validate_graph_name": validate_graph_name,
                 "registry": isolated_reg,
             }
             try:

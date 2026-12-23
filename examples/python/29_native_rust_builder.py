@@ -15,7 +15,7 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import NativeQueryBuilder
+from voyager_ogm._voyager_rs import NativeQueryBuilder
 
 
 def main() -> None:

@@ -8,12 +8,14 @@ from pathlib import Path
 import pytest
 import voyager_ogm
 from voyager_ogm import (
-    CONFORMANCE_CODES,
-    DIAGNOSTIC_CODES,
     FieldConstraintError,
     SchemaValidationError,
     VoyagerError,
     compile_query_from_spec,
+)
+from voyager_ogm.errors import (
+    CONFORMANCE_CODES,
+    DIAGNOSTIC_CODES,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

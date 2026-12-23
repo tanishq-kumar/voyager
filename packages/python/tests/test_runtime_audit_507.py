@@ -12,14 +12,13 @@ import duckdb
 import pytest
 from test_native_result_stream import _BoltStreamStub
 from voyager_ogm import (
-    AstExpr,
     AsyncSession,
     Session,
     VoyagerError,
     VoyagerTransactionError,
     _voyager_rs,
 )
-from voyager_ogm._voyager_rs import compile_query_from_spec
+from voyager_ogm._voyager_rs import AstExpr, compile_query_from_spec
 
 
 def _deep_list(depth: int) -> list[Any]:

@@ -55,10 +55,11 @@ Query Spec uses **major + revision** versioning:
   addition compiles exactly as before.
 - **Consumers report the revision they support.** This build accepts
   `spec_version: 1` up to revision `1`. The Rust crate exports
-  `voyager_ogm::spec::SPEC_VERSION` and `voyager_ogm::spec::SPEC_REVISION`,
-  Python exposes `voyager_ogm.QUERY_SPEC_VERSION` and
-  `voyager_ogm.QUERY_SPEC_REVISION`, and `voyager doctor` prints
-  `query spec: v1 revision 1`.
+  `voyager_ogm::spec::SPEC_VERSION` and `voyager_ogm::spec::SPEC_REVISION`;
+  Python exposes `QUERY_SPEC_VERSION` and `QUERY_SPEC_REVISION` from
+  `voyager_ogm._voyager_rs` (the old `voyager_ogm.QUERY_SPEC_VERSION` and
+  `voyager_ogm.QUERY_SPEC_REVISION` root imports still work through the 0.6.x
+  deprecation shim), and `voyager doctor` prints `query spec: v1 revision 1`.
 - **Newer documents are rejected, never guessed.** A document whose
   `spec_revision` is newer than the consumer supports fails with
   `INVALID_SPEC` at `/spec_revision` and a message like

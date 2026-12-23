@@ -16,7 +16,6 @@ from __future__ import annotations
 import polars as pl
 import pytest
 from voyager_ogm import (
-    AsyncRelateBridge,
     AsyncSession,
     Field,
     GraphNode,
@@ -25,14 +24,17 @@ from voyager_ogm import (
     Node,
     Point,
     Query,
-    RelateBridge,
     Relationship,
     Session,
     create_bridge,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.bridges import (
+    AsyncRelateBridge,
+    RelateBridge,
+)
+from voyager_ogm.models import reset_alias_counters
 
 try:
     import relate

@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 import voyager_ogm
 from voyager_ogm import (
-    AliasProxy,
     Field,
     Mapped,
     Node,
@@ -15,6 +14,9 @@ from voyager_ogm import (
     Relationship,
     node,
     relationship,
+)
+from voyager_ogm.models import (
+    AliasProxy,
     reset_alias_counters,
 )
 

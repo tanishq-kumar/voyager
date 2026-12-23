@@ -21,9 +21,9 @@ from voyager_ogm import (
     VoyagerError,
     compile_query_from_spec,
     node,
-    reset_alias_counters,
 )
 from voyager_ogm.bridge import DuckDbBridge, PostgresBridge
+from voyager_ogm.models import reset_alias_counters
 
 psycopg: Any = None
 try:

@@ -6,8 +6,6 @@ import json
 
 import pytest
 from voyager_ogm import (
-    QUERY_SPEC_REVISION,
-    QUERY_SPEC_VERSION,
     Field,
     Mapped,
     Node,
@@ -16,6 +14,10 @@ from voyager_ogm import (
     _voyager_rs,
     col,
     compile_query_from_spec,
+)
+from voyager_ogm._voyager_rs import (
+    QUERY_SPEC_REVISION,
+    QUERY_SPEC_VERSION,
 )
 
 BASE_SPEC = {

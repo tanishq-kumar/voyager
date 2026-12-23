@@ -6,15 +6,15 @@ import pytest
 from voyager_ogm import (
     Field,
     Mapped,
-    NativeSchemaRegistry,
     Node,
     Query,
     Relationship,
-    create_bulk_create_plan,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm._voyager_rs import NativeSchemaRegistry
+from voyager_ogm.ingestion import create_bulk_create_plan
+from voyager_ogm.models import reset_alias_counters
 
 
 @pytest.fixture(autouse=True)

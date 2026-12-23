@@ -21,9 +21,9 @@ from voyager_ogm import (
     export_schema,
     node,
     relationship,
-    reset_alias_counters,
 )
 from voyager_ogm.bridge import MockBridge
+from voyager_ogm.models import reset_alias_counters
 
 
 @node("Zz333NoneDefault")

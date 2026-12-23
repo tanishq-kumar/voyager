@@ -15,7 +15,6 @@ from jsonschema import Draft202012Validator
 from voyager_ogm import (
     Field,
     Mapped,
-    NativeSchemaRegistry,
     Node,
     Point,
     Relationship,
@@ -24,6 +23,7 @@ from voyager_ogm import (
     node,
     relationship,
 )
+from voyager_ogm._voyager_rs import NativeSchemaRegistry
 
 
 class Color(enum.Enum):

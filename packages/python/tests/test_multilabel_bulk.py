@@ -7,9 +7,11 @@ from voyager_ogm import (
     AmbiguousModelError,
     Field,
     Mapped,
-    ModelBinding,
     Node,
     SchemaRegistry,
+)
+from voyager_ogm._voyager_rs import ModelBinding
+from voyager_ogm.ingestion import (
     create_bulk_create_plan,
     create_bulk_merge_plan,
 )

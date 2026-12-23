@@ -325,7 +325,7 @@ def test_live_falkordb_timeout_does_not_poison_connection() -> None:
 def test_live_postgres_and_age_bridge_cancel_and_reuse_connection() -> None:
     """PostgresBridge cancels active PG19/AGE queries and transactions via Connection.cancel()."""
     import psycopg
-    from voyager_ogm import PostgresBridge
+    from voyager_ogm.bridges import PostgresBridge
 
     _require(PG19_PORT, "PostgreSQL 19")
     with psycopg.connect(PG19_URI, autocommit=True) as conn:
@@ -371,7 +371,7 @@ def test_live_postgres_and_age_bridge_cancel_and_reuse_connection() -> None:
 def test_live_neo4j_bridge_cancel_warns_unsupported() -> None:
     """Neo4jBoltBridge documents native-only cancel and Session.cancel() warns clearly."""
     import neo4j
-    from voyager_ogm import Neo4jBoltBridge
+    from voyager_ogm.bridges import Neo4jBoltBridge
     from voyager_ogm.errors import VoyagerDriverWarning
 
     _require(NEO4J_PORT, "Neo4j")

@@ -13,12 +13,14 @@ from voyager_ogm import (
     Query,
     Relationship,
     Session,
-    chunk_dataframe,
-    chunk_records,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.ingestion import (
+    chunk_dataframe,
+    chunk_records,
+)
+from voyager_ogm.models import reset_alias_counters
 
 
 @node("Person")

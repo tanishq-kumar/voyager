@@ -16,6 +16,10 @@ from voyager_ogm import (
     Node,
     Relationship,
     Session,
+    node,
+    relationship,
+)
+from voyager_ogm.ingestion import (
     create_csv_ingest_plan,
     create_csv_rel_ingest_plan,
     create_parquet_ingest_plan,
@@ -24,10 +28,8 @@ from voyager_ogm import (
     ingest_csv_relationships,
     ingest_parquet,
     ingest_parquet_relationships,
-    node,
-    relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 
 @node("User")

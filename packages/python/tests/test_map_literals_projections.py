@@ -6,7 +6,6 @@ import datetime
 
 import pytest
 from voyager_ogm import (
-    AstExpr,
     Field,
     Mapped,
     Node,
@@ -17,7 +16,7 @@ from voyager_ogm import (
     fn,
     map_,
 )
-from voyager_ogm._voyager_rs import compile_query_from_spec
+from voyager_ogm._voyager_rs import AstExpr, compile_query_from_spec
 from voyager_ogm.expressions import MapProjectionExpr
 
 

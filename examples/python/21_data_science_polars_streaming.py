@@ -17,7 +17,8 @@ Run with:
 from __future__ import annotations
 
 import polars as pl
-from voyager_ogm import generate_synthetic_stream, to_polars
+from voyager_ogm._voyager_rs import generate_synthetic_stream
+from voyager_ogm.streaming import to_polars
 
 
 def main() -> None:

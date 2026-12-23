@@ -18,16 +18,18 @@ Run with:
 from __future__ import annotations
 
 from voyager_ogm import (
-    DuckDbBridge,
     Field,
     Mapped,
     MockBridge,
     Node,
     Query,
-    RelateBridge,
     Session,
     create_bridge,
     node,
+)
+from voyager_ogm.bridges import (
+    DuckDbBridge,
+    RelateBridge,
 )
 
 

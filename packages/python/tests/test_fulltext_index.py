@@ -15,17 +15,17 @@ from voyager_ogm import (
     Relationship,
     SchemaManager,
     Session,
-    TextIndex,
     VectorProperty,
-    adapt_tantivy_query,
-    canonical_fulltext_index_name,
-    fulltext_index,
-    resolve_fulltext_search,
 )
 from voyager_ogm._voyager_rs import (
     canonical_fulltext_index_name as native_canonical_fulltext_index_name,
 )
-from voyager_ogm.schema import SchemaRegistry
+from voyager_ogm.schema import (
+    SchemaRegistry,
+    adapt_tantivy_query,
+    canonical_fulltext_index_name,
+    resolve_fulltext_search,
+)
 from voyager_ogm.session import AsyncSession
 
 
@@ -476,19 +476,18 @@ class TestFullTextSearchQuery:
 
 
 class TestDeveloperErgonomicsAliases:
-    """Tests developer ergonomics aliases: TextIndex, text_search, and model-level entrypoints."""
+    """Tests developer ergonomics aliases: text_search and model-level entrypoints."""
 
-    def test_text_index_alias_and_model_reflection(self) -> None:
-        assert TextIndex is FullTextIndex
-        assert fulltext_index is FullTextIndex
-
-        class ArticleWithAlias(Node):
-            __fulltext_indexes__ = [TextIndex(["headline", "content"], name="article_alias_idx")]
+    def test_fulltext_index_model_reflection(self) -> None:
+        class ArticleWithIndex(Node):
+            __fulltext_indexes__ = [
+                FullTextIndex(["headline", "content"], name="article_alias_idx")
+            ]
             headline: Mapped[str] = Field()
             content: Mapped[str] = Field()
 
         reg = SchemaRegistry.global_registry()
-        node_spec = reg.get_node("ArticleWithAlias")
+        node_spec = reg.get_node("ArticleWithIndex")
         assert node_spec is not None
         assert node_spec["fulltext_indexes"][0]["name"] == "article_alias_idx"
 
@@ -510,12 +509,12 @@ class TestDeveloperErgonomicsAliases:
 
     def test_node_and_relationship_model_search_entrypoints(self) -> None:
         class Paper(Node):
-            __fulltext_indexes__ = [TextIndex(["abstract"], name="paper_abstract_idx")]
+            __fulltext_indexes__ = [FullTextIndex(["abstract"], name="paper_abstract_idx")]
             abstract: Mapped[str] = Field()
             embedding: Mapped[list[float]] = VectorProperty(dimensions=128)
 
         class Cited(Relationship):
-            __fulltext_indexes__ = [TextIndex(["context"], name="cited_context_idx")]
+            __fulltext_indexes__ = [FullTextIndex(["context"], name="cited_context_idx")]
             context: Mapped[str] = Field()
 
         # 1. Model text_search returns executable Query
@@ -609,11 +608,11 @@ class TestLiveEngineFullTextIntegration:
             class LiveNeoDoc(Node):
                 title: Mapped[str] = Field()
                 body: Mapped[str] = Field()
-                __fulltext_indexes__ = [TextIndex(["title", "body"], name="live_neo_doc_ft")]
+                __fulltext_indexes__ = [FullTextIndex(["title", "body"], name="live_neo_doc_ft")]
 
             class LiveReviewedRel(Relationship):
                 comment: Mapped[str] = Field()
-                __fulltext_indexes__ = [TextIndex(["comment"], name="live_neo_rev_ft")]
+                __fulltext_indexes__ = [FullTextIndex(["comment"], name="live_neo_rev_ft")]
 
             try:
                 # 1. Clean up & Apply schema (creates fulltext indexes on node & rel)
@@ -691,11 +690,11 @@ class TestLiveEngineFullTextIntegration:
             class LiveMgDoc(Node):
                 title: Mapped[str] = Field()
                 summary: Mapped[str] = Field()
-                __fulltext_indexes__ = [TextIndex(["title", "summary"], name="live_mg_doc_ft")]
+                __fulltext_indexes__ = [FullTextIndex(["title", "summary"], name="live_mg_doc_ft")]
 
             class LiveMgReviewedRel(Relationship):
                 comment: Mapped[str] = Field()
-                __fulltext_indexes__ = [TextIndex(["comment"], name="live_mg_rev_ft")]
+                __fulltext_indexes__ = [FullTextIndex(["comment"], name="live_mg_rev_ft")]
 
             try:
                 # 1. Clean up & Apply schema (creates Tantivy node index and edge index)
@@ -784,7 +783,7 @@ class TestLiveEngineFullTextIntegration:
         class LiveFalkorDoc(Node):
             title: Mapped[str] = Field()
             description: Mapped[str] = Field()
-            __fulltext_indexes__ = [TextIndex(["title", "description"])]
+            __fulltext_indexes__ = [FullTextIndex(["title", "description"])]
 
         try:
             # 1. Clean up & Create indexes
@@ -841,11 +840,11 @@ class TestLiveEngineFullTextIntegration:
         class FalkorLifecycleItem(Node):
             name: Mapped[str] = Field()
             summary: Mapped[str] = Field()
-            __fulltext_indexes__ = [TextIndex(["name", "summary"])]
+            __fulltext_indexes__ = [FullTextIndex(["name", "summary"])]
 
         class FalkorLifecycleRel(Relationship):
             comment: Mapped[str] = Field()
-            __fulltext_indexes__ = [TextIndex(["comment"])]
+            __fulltext_indexes__ = [FullTextIndex(["comment"])]
 
         try:
             # 1. Clean up & Create indexes via session.create_indexes

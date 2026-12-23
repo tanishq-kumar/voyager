@@ -8,22 +8,24 @@ import polars as pl
 import pyarrow as pa
 import pytest
 from voyager_ogm import (
-    AsyncFalkorDBBridge,
     AsyncMockBridge,
+    AsyncSession,
+    MockBridge,
+    Session,
+)
+from voyager_ogm._voyager_rs import generate_synthetic_stream
+from voyager_ogm.bridges import (
+    AsyncFalkorDBBridge,
     AsyncNeo4jBoltBridge,
     AsyncPostgresBridge,
-    AsyncSession,
     DuckDbBridge,
     FalkorDBBridge,
-    MockBridge,
     Neo4jBoltBridge,
     PostgresBridge,
-    QueryResult,
     RelateBridge,
-    Session,
-    generate_synthetic_stream,
 )
 from voyager_ogm.session import ExecutionResult
+from voyager_ogm.streaming import QueryResult
 
 
 def test_execution_result_columns_read_only_and_keys() -> None:

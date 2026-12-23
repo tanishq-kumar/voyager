@@ -24,7 +24,6 @@ import json
 from voyager_ogm import (
     Field,
     Mapped,
-    NativeSchemaRegistry,
     Node,
     Relationship,
     SchemaManager,
@@ -32,6 +31,7 @@ from voyager_ogm import (
     node,
     relationship,
 )
+from voyager_ogm._voyager_rs import NativeSchemaRegistry
 
 # ---------------------------------------------------------------------------
 # 1. Declarative Graph Entity Definitions with Constraints & Indexes

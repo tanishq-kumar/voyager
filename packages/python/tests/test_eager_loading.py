@@ -18,29 +18,33 @@ import pytest
 from conftest import get_test_host
 from voyager_ogm import (
     AsyncMockBridge,
-    AsyncNeo4jBoltBridge,
-    AsyncRelationshipManager,
     AsyncSession,
     Field,
-    LoadOption,
     Mapped,
     MockBridge,
-    Neo4jBoltBridge,
     Node,
     Query,
     Relationship,
-    RelationshipDescriptor,
     RelationshipFrom,
-    RelationshipManager,
     RelationshipTo,
     Session,
     VoyagerError,
     prop,
-    reset_alias_counters,
     selectinload,
 )
+from voyager_ogm.bridges import (
+    AsyncNeo4jBoltBridge,
+    Neo4jBoltBridge,
+)
+from voyager_ogm.loading import LoadOption
 from voyager_ogm.loading import LoadOption as LoadingLoadOption
 from voyager_ogm.loading import selectinload as loading_selectinload
+from voyager_ogm.models import reset_alias_counters
+from voyager_ogm.relationships import (
+    AsyncRelationshipManager,
+    RelationshipDescriptor,
+    RelationshipManager,
+)
 from voyager_ogm.relationships import LoadOption as RelLoadOption
 from voyager_ogm.relationships import selectinload as rel_selectinload
 

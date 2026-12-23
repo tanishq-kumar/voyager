@@ -600,6 +600,3 @@ class MigrationRunner:
             database=self._database,
             dialect=self._dialect,
         )
-
-
-Migrator = MigrationRunner

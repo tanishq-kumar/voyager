@@ -9,17 +9,19 @@ from types import SimpleNamespace
 
 import pytest
 from voyager_ogm import (
-    AsyncNeo4jBoltBridge,
     AsyncSession,
     AsyncTransaction,
     Duration,
-    Neo4jBoltBridge,
     Query,
     ServerInfo,
     Session,
     VoyagerError,
     fn,
     lit,
+)
+from voyager_ogm.bridges import (
+    AsyncNeo4jBoltBridge,
+    Neo4jBoltBridge,
 )
 
 

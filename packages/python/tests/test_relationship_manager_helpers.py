@@ -22,9 +22,9 @@ from voyager_ogm import (
     Session,
     VoyagerError,
     export_schema,
-    reset_alias_counters,
 )
 from voyager_ogm.bridge import create_bridge
+from voyager_ogm.models import reset_alias_counters
 from voyager_ogm.relationships import _LoadedRelationshipEntry
 
 HOST = get_test_host()

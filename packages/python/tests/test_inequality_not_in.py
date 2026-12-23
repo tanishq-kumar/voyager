@@ -9,8 +9,8 @@ from voyager_ogm import (
     Query,
     compile_query_from_spec,
     node,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 DIALECTS = ["cypher", "apache_age", "iso_gql", "sql_pgq", "duckpgq"]
 

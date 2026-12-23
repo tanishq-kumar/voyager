@@ -11,7 +11,6 @@ import voyager_ogm
 from voyager_ogm import (
     AsyncSession,
     MigrationRunner,
-    Migrator,
     MockBridge,
     Query,
     ReadOnlyViolation,
@@ -47,10 +46,11 @@ def _write_sample_chain(root: Path) -> None:
 
 
 def test_config_symbols_exported_in_all() -> None:
-    for name in ("load_project_config", "Migrator", "MigrationRunner"):
+    for name in ("load_project_config", "MigrationRunner"):
         assert name in voyager_ogm.__all__
         assert hasattr(voyager_ogm, name)
-    assert Migrator is MigrationRunner
+    assert "Migrator" not in voyager_ogm.__all__
+    assert not hasattr(voyager_ogm, "Migrator")
 
 
 def test_load_project_config_precedence_and_redaction(
@@ -211,8 +211,8 @@ def test_migrator_from_profile_and_session_from_profile_opt_in_only(
     assert async_prof_session.graph_name == "zz_cfg492_graph"
     assert async_prof_session.protected is True
 
-    # Opt-in Migrator.from_profile wires directory, custom sum_file, and profile guardrails.
-    runner = Migrator.from_profile(
+    # Opt-in MigrationRunner.from_profile wires directory, custom sum_file, and profile guardrails.
+    runner = MigrationRunner.from_profile(
         "local",
         path=tmp_path,
         env_file=env_file,
@@ -246,7 +246,7 @@ def test_from_profile_with_source_skips_missing_credentials_and_session_enforces
     )
 
     # Finding #12: supplying `source=` must NOT fail on unset profile `password_env`.
-    runner = Migrator.from_profile(
+    runner = MigrationRunner.from_profile(
         "ro",
         path=tmp_path,
         source="bolt://127.0.0.1:7687",

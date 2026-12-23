@@ -10,14 +10,12 @@ import pytest
 from voyager_ogm import (
     AmbiguousModelError,
     AsyncMockBridge,
-    AsyncNeo4jBoltBridge,
     AsyncSession,
     Field,
     GraphNode,
     GraphRelationship,
     Mapped,
     MockBridge,
-    Neo4jBoltBridge,
     Node,
     Query,
     Relationship,
@@ -28,6 +26,10 @@ from voyager_ogm import (
     VoyagerError,
     load_project_config,
     reset_config,
+)
+from voyager_ogm.bridges import (
+    AsyncNeo4jBoltBridge,
+    Neo4jBoltBridge,
 )
 from voyager_ogm.errors import DIAGNOSTIC_CODES, ERROR_CODES
 from voyager_ogm.query import _get_query_hidden_columns

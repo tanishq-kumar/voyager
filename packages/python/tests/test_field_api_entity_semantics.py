@@ -5,8 +5,14 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from voyager_ogm import Field, Mapped, Node, Query, Relationship, reset_alias_counters
-from voyager_ogm.models import BoundField, PredicateExpr
+from voyager_ogm import (
+    Field,
+    Mapped,
+    Node,
+    Query,
+    Relationship,
+)
+from voyager_ogm.models import BoundField, PredicateExpr, reset_alias_counters
 
 
 class Ticket(Node):

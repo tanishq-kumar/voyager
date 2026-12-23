@@ -610,7 +610,7 @@ if PSYCOPG2_AVAILABLE:
     def test_psycopg2_scanner_rejects_backslash_quote_escape(engine: str) -> None:
         """A backslash is not a quote escape in a standard-conforming string."""
         import psycopg2
-        from voyager_ogm import PostgresBridge
+        from voyager_ogm.bridges import PostgresBridge
 
         _require(engine)
         graph = f"zz_ro127_{uuid.uuid4().hex[:8]}" if engine == "age" else None

@@ -14,14 +14,14 @@ from voyager_ogm import (
     Mapped,
     MockBridge,
     Node,
-    QueryResult,
     Relationship,
     Session,
     node,
     relationship,
-    reset_alias_counters,
     to_networkx,
 )
+from voyager_ogm.models import reset_alias_counters
+from voyager_ogm.streaming import QueryResult
 
 nx = pytest.importorskip("networkx")
 

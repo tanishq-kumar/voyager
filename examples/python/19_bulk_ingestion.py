@@ -32,10 +32,10 @@ from voyager_ogm import (
     Node,
     Relationship,
     Session,
-    create_csv_ingest_plan,
     node,
     relationship,
 )
+from voyager_ogm.ingestion import create_csv_ingest_plan
 
 
 @node(label="User")

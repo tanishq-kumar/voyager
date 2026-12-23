@@ -216,7 +216,8 @@ emitted text and parameters unchanged.
 When a query projects whole graph entities (`RETURN a, r, p`, `collect(n)`, or `{node: a}`), `Session.execute()` returns read-only `GraphNode`, `GraphRelationship`, and `GraphPath` values on every engine and backend (Neo4j, Memgraph, FalkorDB, Apache AGE, and Relate):
 
 ```python
-from voyager_ogm import GraphNode, GraphRelationship, GraphPath, json_default
+from voyager_ogm import GraphNode, GraphRelationship, GraphPath
+from voyager_ogm.entities import json_default
 import json
 
 row = session.execute("MATCH p=(a:Person)-[r:KNOWS]->(b:Person) RETURN a, r, p").first()

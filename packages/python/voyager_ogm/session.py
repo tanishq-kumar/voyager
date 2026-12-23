@@ -1076,10 +1076,6 @@ class ExecutionResult(list[dict[str, Any]]):
         return self.show(**kwargs)
 
 
-# Alias for backward compatibility
-Result = ExecutionResult
-
-
 def _safe_redacted_exc_message(exc: BaseException, *, redact_dsn: bool = False) -> str:
     """Returns a credential-redacted message for ``exc`` without failing on broken ``__str__``."""
     raw, _ = _safe_exc_str(exc)

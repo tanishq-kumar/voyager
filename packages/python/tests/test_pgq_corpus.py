@@ -25,8 +25,8 @@ from voyager_ogm import (
     VoyagerError,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 PGQ_TCK_DIR = REPO_ROOT / "test_data" / "tck" / "sql_pgq"

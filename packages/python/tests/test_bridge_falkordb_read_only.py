@@ -8,15 +8,17 @@ from types import SimpleNamespace
 
 import pytest
 from voyager_ogm import (
-    AsyncNeo4jBoltBridge,
     AsyncSession,
-    Neo4jBoltBridge,
     ReadOnlyViolation,
     Session,
-    VoyagerDriverWarning,
     VoyagerError,
 )
 from voyager_ogm.bridge import AsyncNeo4jBoltTransaction, Neo4jBoltTransaction
+from voyager_ogm.bridges import (
+    AsyncNeo4jBoltBridge,
+    Neo4jBoltBridge,
+)
+from voyager_ogm.errors import VoyagerDriverWarning
 
 _COMPAT_AGENT = "Neo4j/5.13.0"
 _CONNECTION_ID = "b6f1f089-fc05-472f-a5c5-dccf08c26c8e"

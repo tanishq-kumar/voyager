@@ -10,8 +10,8 @@ from voyager_ogm import (
     Relationship,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 
 @pytest.fixture(autouse=True)
@@ -318,13 +318,14 @@ def test_predicate_and_field_boolean_truthiness_guard():
     assert "WHERE p.name = u.username" in compiled.statement
 
 
-def test_view_graph_ergonomic_alias():
-    """Verifies that view_graph is an ergonomic alias for show."""
+def test_show_is_exported_without_view_graph_alias():
+    """Verifies that show is exported and the retired view_graph alias is gone."""
     import voyager_ogm
-    from voyager_ogm import show, view_graph
+    import voyager_ogm.viewer as viewer
+    from voyager_ogm import show
     from voyager_ogm.viewer import show as viewer_show
-    from voyager_ogm.viewer import view_graph as viewer_view_graph
 
-    assert view_graph is show
-    assert viewer_view_graph is viewer_show
-    assert "view_graph" in voyager_ogm.__all__
+    assert show is viewer_show
+    assert "view_graph" not in voyager_ogm.__all__
+    assert not hasattr(voyager_ogm, "view_graph")
+    assert not hasattr(viewer, "view_graph")

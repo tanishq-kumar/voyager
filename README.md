@@ -376,7 +376,8 @@ Traditional Python OGMs instantiate thousands of Python objects when fetching qu
 
 ```python
 import polars as pl
-from voyager_ogm import generate_synthetic_stream, to_polars
+from voyager_ogm._voyager_rs import generate_synthetic_stream
+from voyager_ogm.streaming import to_polars
 
 # Stream query records directly into Polars in milliseconds
 stream = generate_synthetic_stream(100_000)
@@ -516,7 +517,7 @@ with session.unit_of_work():
 Voyager includes a built-in interactive graph viewer with force-directed physics, Cartesian dot grid, schema legend chips, and an inspector drawer.
 
 ```python
-from voyager_ogm import explore, show  # or view_graph
+from voyager_ogm import explore, show
 
 # In a Marimo notebook cell or VS Code interactive notebook (.ipynb):
 show(query)  # or explore(records)

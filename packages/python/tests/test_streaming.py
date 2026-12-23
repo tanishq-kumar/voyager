@@ -16,10 +16,10 @@ from voyager_ogm import (
     AsyncResultStream,
     AsyncSession,
     MockBridge,
-    Neo4jBoltBridge,
     ResultStream,
     Session,
 )
+from voyager_ogm.bridges import Neo4jBoltBridge
 
 
 def _records(count: int) -> list[dict[str, Any]]:

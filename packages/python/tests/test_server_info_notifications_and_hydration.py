@@ -22,28 +22,32 @@ from test_native_result_types import (
 )
 from voyager_ogm import (
     AsyncMockBridge,
-    AsyncNeo4jBoltBridge,
-    AsyncPostgresBridge,
     AsyncSession,
     Field,
     GraphNode,
     GraphRelationship,
     Mapped,
     MockBridge,
-    Neo4jBoltBridge,
     Node,
-    NotificationPosition,
     Point,
-    PostgresBridge,
-    QueryNotification,
-    QuerySummary,
-    RelateBridge,
     Relationship,
     SchemaValidationError,
     ServerInfo,
     Session,
     node,
     relationship,
+)
+from voyager_ogm._voyager_rs import (
+    NotificationPosition,
+    QueryNotification,
+)
+from voyager_ogm.bridges import (
+    AsyncNeo4jBoltBridge,
+    AsyncPostgresBridge,
+    Neo4jBoltBridge,
+    PostgresBridge,
+    QuerySummary,
+    RelateBridge,
 )
 from voyager_ogm.bridges.falkordb import AsyncFalkorDBBridge, FalkorDBBridge
 
@@ -575,7 +579,7 @@ def test_bridge_stream_captures_summary_notifications_and_logs_once(
     """Neo4jBoltBridge and PostgresBridge streams populate summary notifications and log once."""
     import logging
 
-    from voyager_ogm import PostgresBridge
+    from voyager_ogm.bridges import PostgresBridge
     from voyager_ogm.bridges.base import QuerySummary
     from voyager_ogm.bridges.neo4j import Neo4jBoltBridge
 

@@ -13,8 +13,14 @@ from typing import Any
 import pytest
 from conftest import get_test_host
 from conftest import is_port_open as _is_port_open
-from voyager_ogm import Field, Node, Query, node, reset_alias_counters
+from voyager_ogm import (
+    Field,
+    Node,
+    Query,
+    node,
+)
 from voyager_ogm.bridge import DuckDbBridge, PostgresBridge
+from voyager_ogm.models import reset_alias_counters
 from voyager_ogm.session import Session
 
 psycopg: Any = None
