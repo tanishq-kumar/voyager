@@ -6462,7 +6462,7 @@ mod tests {
         });
         let builder = build_query(&spec).unwrap();
         let (arena, root) = builder.try_build().unwrap();
-        let exported = crate::spec_export::spec_from_ast(&arena, root).unwrap();
+        let exported = crate::spec::export::spec_from_ast(&arena, root).unwrap();
         let exported_json = exported.to_json_value();
         assert_eq!(
             exported_json["matches"][0]["where"],
@@ -6483,12 +6483,12 @@ mod tests {
             .r#return()
             .field("q", "name", None::<&str>);
         let (arena, root) = builder.try_build().expect("valid multi-stage pipeline");
-        let exported = crate::spec_export::spec_from_ast(&arena, root).unwrap();
+        let exported = crate::spec::export::spec_from_ast(&arena, root).unwrap();
         let document = exported.to_json_value();
         assert!(document["pipeline"].is_array(), "{document}");
         let rebuilt = build_query(&document).expect("exported pipeline builds");
         let (rebuilt_arena, rebuilt_root) = rebuilt.try_build().expect("pipeline builds an AST");
-        let re_exported = crate::spec_export::spec_from_ast(&rebuilt_arena, rebuilt_root).unwrap();
+        let re_exported = crate::spec::export::spec_from_ast(&rebuilt_arena, rebuilt_root).unwrap();
         let left =
             crate::spec::compile(&document, "cypher", &SpecCompileOptions::default()).unwrap();
         let right = crate::spec::compile(
@@ -6512,7 +6512,7 @@ mod tests {
             .r#return()
             .field("p", "name", None::<&str>);
         let (arena, root) = builder.try_build().expect("valid WITH then SET");
-        let exported = crate::spec_export::spec_from_ast(&arena, root).unwrap();
+        let exported = crate::spec::export::spec_from_ast(&arena, root).unwrap();
         let exported_json = exported.to_json_value();
         assert!(exported_json["with_clauses"].is_array());
         assert!(exported_json["mutations"].is_array());
@@ -6544,7 +6544,7 @@ mod tests {
             .field("p", "name", None::<&str>)
             .field("q", "name", None::<&str>);
         let (arena, root) = builder.try_build().expect("valid WITH p pipeline");
-        let exported = crate::spec_export::spec_from_ast(&arena, root).unwrap();
+        let exported = crate::spec::export::spec_from_ast(&arena, root).unwrap();
         let document = exported.to_json_value();
         assert!(document["pipeline"].is_array(), "{document}");
         assert_eq!(

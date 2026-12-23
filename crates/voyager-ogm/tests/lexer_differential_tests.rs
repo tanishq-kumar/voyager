@@ -1,4 +1,4 @@
-#![cfg(feature = "serde")]
+#![cfg(feature = "migrations")]
 
 //! Differential checks across `spec/corpus/`, `test_data/`, and `tests/data/migration_oracle/`
 //! against a frozen branch-base snapshot (a7e0128) (`tests/data/lexer_origin_snapshot.json`).
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use voyager_ogm::ast::{
     GovernanceSyntax, StatementMutationInfo, classify_statement_governance,
     classify_statement_governance_for_syntax, classify_statement_mutations,
@@ -18,21 +18,15 @@ use voyager_ogm::ast::{
 use voyager_ogm::compile::Dialect;
 use voyager_ogm::migrations::{
     CompileMigrationOptions, LoadedRevision, MIGRATION_SCHEMA_VERSION, MigrationChain,
-    MigrationDirection, MigrationRevision, MigrationStep, SqlTokenKind, StepSafety, compile_plan,
-    scan_sql_statements, scan_sql_statements_checked, sha256_hex, split_raw_statements,
-    split_raw_statements_for_dialect, split_raw_statements_for_dialect_checked,
+    MigrationDirection, MigrationRevision, MigrationStep, StepSafety, compile_plan, sha256_hex,
+    split_raw_statements, split_raw_statements_for_dialect,
+    split_raw_statements_for_dialect_checked,
 };
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::topology::GraphTopology;
 
 const EXPECTED_GENERATOR_VERSION: u32 = 3;
 const EXPECTED_BASELINE_COMMIT: &str = "a7e01289e17f426707d79e034d99d3a1057ae711";
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct SnapshotToken {
-    kind: String,
-    text: String,
-}
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct SnapshotGov {
@@ -62,11 +56,8 @@ struct SnapshotEntry {
     engine_target: String,
     is_cypher: bool,
     split_sha256: String,
-    scanned_sha256: String,
     #[serde(default)]
     split: Option<Vec<String>>,
-    #[serde(default)]
-    scanned: Option<Vec<Vec<SnapshotToken>>>,
     gov_target: SnapshotGov,
     gov_unknown: SnapshotGov,
     mutations: SnapshotGov,
@@ -82,26 +73,8 @@ struct SnapshotDocument {
     entries: Vec<SnapshotEntry>,
 }
 
-/// Explicit allow-list of `(relative_path, field_name, expected_new_sha256)` tuples
-/// where an intentional lexical fix changes the output relative to the pinned baseline.
-const ALLOWLISTED_DELTAS: &[(&str, &str, &str)] = &[
-    // Cypher seed fixture contains Cypher `\'` inside `'Jerry O\'Connell'`, which
-    // flips quote parity under PostgreSQL `standard_conforming_strings = on`
-    // (`SQL_POSTGRES`) and makes a later `"` look unterminated; `scan_sql_statements`
-    // now fails open by dropping the unterminated tail instead of emitting an unclosed
-    // `QuotedIdent` token.
-    (
-        "test_data/movies/seed.cypher",
-        "scanned",
-        "233e8178714c9873fad0cce26dd03da07a9969ea8c42ef08e6f12d90ae0d3a73",
-    ),
-];
-
-fn allowlisted_new_sha(path: &str, field: &str) -> Option<&'static str> {
-    ALLOWLISTED_DELTAS
-        .iter()
-        .find(|(p, f, _)| *p == path && *f == field)
-        .map(|(_, _, sha)| *sha)
+fn allowlisted_new_sha(_path: &str, _field: &str) -> Option<&'static str> {
+    None
 }
 
 fn repo_root() -> PathBuf {
@@ -124,17 +97,6 @@ fn collect_corpus_files(dir: &Path, out: &mut Vec<PathBuf>) {
         {
             out.push(path);
         }
-    }
-}
-
-fn token_kind_name(kind: SqlTokenKind) -> &'static str {
-    match kind {
-        SqlTokenKind::Ident => "Ident",
-        SqlTokenKind::QuotedIdent => "QuotedIdent",
-        SqlTokenKind::StringLiteral => "StringLiteral",
-        SqlTokenKind::LParen => "LParen",
-        SqlTokenKind::RParen => "RParen",
-        SqlTokenKind::Other => "Other",
     }
 }
 
@@ -257,61 +219,6 @@ fn corpus_and_seed_queries_match_branch_base_snapshot() {
         {
             unexpected_diffs.push(format!(
                 "{rel}: full split mismatch despite matching sha256"
-            ));
-        }
-
-        let to_snapshot_tokens = |stmts: Vec<Vec<voyager_ogm::migrations::SqlToken<'_>>>| {
-            stmts
-                .into_iter()
-                .map(|stmt| {
-                    stmt.into_iter()
-                        .map(|tok| SnapshotToken {
-                            kind: token_kind_name(tok.kind).to_string(),
-                            text: tok.text.to_string(),
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        };
-        let actual_scanned = to_snapshot_tokens(scan_sql_statements(&text));
-        if !expected.is_cypher {
-            let checked_scan = scan_sql_statements_checked(&text)
-                .unwrap_or_else(|err| panic!("{rel}: checked SQL scan failed: {err}"));
-            let actual_checked_scanned = to_snapshot_tokens(checked_scan);
-            assert_eq!(
-                actual_scanned, actual_checked_scanned,
-                "{rel}: checked vs unchecked scan tokens"
-            );
-        } else if rel == "test_data/movies/seed.cypher" {
-            assert!(
-                scan_sql_statements_checked(&text).is_err(),
-                "{rel}: scan_sql_statements_checked must fail closed on Cypher \\' quote parity flip"
-            );
-        }
-        let actual_scanned_sha256 = sha256_hex(&serde_json::to_vec(&actual_scanned).unwrap());
-        if actual_scanned_sha256 != expected.scanned_sha256 {
-            match allowlisted_new_sha(rel, "scanned") {
-                Some(pinned_sha) => {
-                    assert!(
-                        expected.scanned.is_some(),
-                        "{rel}: allowlisted snapshot entry must retain full baseline `scanned` payload"
-                    );
-                    if pinned_sha != actual_scanned_sha256 {
-                        unexpected_diffs.push(format!(
-                            "{rel}: allowlisted scanned digest changed (expected new {pinned_sha}, got {actual_scanned_sha256})"
-                        ));
-                    }
-                }
-                None => unexpected_diffs.push(format!(
-                    "{rel}: scan_sql_statements digest mismatch (old={}, new={actual_scanned_sha256})",
-                    expected.scanned_sha256
-                )),
-            }
-        } else if let Some(expected_scanned) = &expected.scanned
-            && actual_scanned != *expected_scanned
-        {
-            unexpected_diffs.push(format!(
-                "{rel}: full scanned mismatch despite matching sha256"
             ));
         }
 
@@ -469,59 +376,9 @@ fn differential_records_intentional_lexical_fixes() {
     ] {
         assert!(split_raw_statements_for_dialect_checked(unterminated, Some("sql")).is_err());
         assert!(split_raw_statements(unterminated).is_empty());
-        assert!(scan_sql_statements_checked(unterminated).is_err());
     }
 
-    // 7. `scan_sql_statements` preserves exact single-character `Other` token boundaries.
-    let scanned: Vec<Vec<(SqlTokenKind, &str)>> =
-        scan_sql_statements("MATCH (a)-[r]->(b) WHERE a.x >= 0.95 AND a.k = $__v0; SELECT 0x1f")
-            .into_iter()
-            .map(|stmt| stmt.into_iter().map(|t| (t.kind, t.text)).collect())
-            .collect();
-    assert_eq!(
-        scanned[0],
-        vec![
-            (SqlTokenKind::Ident, "MATCH"),
-            (SqlTokenKind::LParen, "("),
-            (SqlTokenKind::Ident, "a"),
-            (SqlTokenKind::RParen, ")"),
-            (SqlTokenKind::Other, "-"),
-            (SqlTokenKind::Other, "["),
-            (SqlTokenKind::Ident, "r"),
-            (SqlTokenKind::Other, "]"),
-            (SqlTokenKind::Other, "-"),
-            (SqlTokenKind::Other, ">"),
-            (SqlTokenKind::LParen, "("),
-            (SqlTokenKind::Ident, "b"),
-            (SqlTokenKind::RParen, ")"),
-            (SqlTokenKind::Ident, "WHERE"),
-            (SqlTokenKind::Ident, "a"),
-            (SqlTokenKind::Other, "."),
-            (SqlTokenKind::Ident, "x"),
-            (SqlTokenKind::Other, ">"),
-            (SqlTokenKind::Other, "="),
-            (SqlTokenKind::Other, "0"),
-            (SqlTokenKind::Other, "."),
-            (SqlTokenKind::Other, "95"),
-            (SqlTokenKind::Ident, "AND"),
-            (SqlTokenKind::Ident, "a"),
-            (SqlTokenKind::Other, "."),
-            (SqlTokenKind::Ident, "k"),
-            (SqlTokenKind::Other, "="),
-            (SqlTokenKind::Other, "$"),
-            (SqlTokenKind::Ident, "__v0"),
-        ]
-    );
-    assert_eq!(
-        scanned[1],
-        vec![
-            (SqlTokenKind::Ident, "SELECT"),
-            (SqlTokenKind::Other, "0"),
-            (SqlTokenKind::Ident, "x1f"),
-        ]
-    );
-
-    // 8. AST governance: `1$$a$$`, NBSP/BOM, quoted procedure names, and trailing-comma SET lists.
+    // 7. AST governance: `1$$a$$`, NBSP/BOM, quoted procedure names, and trailing-comma SET lists.
     let digit_dollar = classify_statement_governance_for_syntax(
         "SELECT 1$$DELETE FROM t$$",
         GovernanceSyntax::Sql,

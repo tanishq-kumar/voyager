@@ -19,8 +19,8 @@ workspace = true
 
 [dependencies]
 voyager-lex = { workspace = true }
-# Exact pin: `DEFAULT_IGNORABLE_RANGES` in `src/ast.rs` matches Unicode 17.0.0 (`unicode-ident` 1.0.24).
-unicode-ident = "=1.0.24"
+# Exact `DEFAULT_IGNORABLE_RANGES` consistency with Unicode 17.0.0 is verified by `ast::tests::default_ignorable_table_is_sorted_disjoint_and_complete`.
+unicode-ident = "1"
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -33,8 +33,10 @@ arrow-array = { workspace = true, optional = true, features = ["ffi"] }
 arrow-schema = { workspace = true, optional = true }
 
 [features]
-default = ["serde", "arrow"]
-serde = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:toml", "dep:toml_edit", "dep:url"]
+default = ["serde"]
+serde = ["dep:serde", "dep:serde_json"]
+migrations = ["serde", "dep:sha2"]
+config = ["serde", "dep:sha2", "dep:toml", "dep:toml_edit", "dep:url"]
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]
@@ -52,7 +54,7 @@ harness = false
 [[bench]]
 name = "migrations_bench"
 harness = false
-required-features = ["serde"]
+required-features = ["migrations"]
 
 [[bench]]
 name = "governance_bench"

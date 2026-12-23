@@ -22,7 +22,7 @@ fn call_union_spec_json() -> String {
     query.call_subquery(body, Vec::new());
     query.r#return().field("v", "", None::<&str>);
     let (arena, root) = query.build();
-    voyager_ogm::spec_export::spec_from_ast(&arena, root)
+    voyager_ogm::spec::export::spec_from_ast(&arena, root)
         .expect("export union-in-call query spec")
         .to_json_value()
         .to_string()

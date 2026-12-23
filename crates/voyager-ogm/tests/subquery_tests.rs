@@ -744,11 +744,11 @@ fn hand_built_oversized_batch_size_is_rejected_by_the_emitter_and_exporter() {
         assert!(error.to_string().contains("signed 64-bit"), "{error}");
     }
 
-    let error = voyager_ogm::spec_export::spec_from_ast(&arena, root)
+    let error = voyager_ogm::spec::export::spec_from_ast(&arena, root)
         .expect_err("the exporter rejects an oversized hand-built batch size");
     assert!(matches!(
         error,
-        voyager_ogm::spec_export::SpecExportError::Invalid(_)
+        voyager_ogm::spec::export::SpecExportError::Invalid(_)
     ));
     assert!(error.to_string().contains("signed 64-bit"), "{error}");
 }

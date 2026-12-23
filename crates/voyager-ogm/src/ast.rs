@@ -3899,7 +3899,7 @@ pub fn classify_statement_governance_for_syntax(
 /// Unlike [`classify_statement_governance_for_syntax`] with
 /// [`GovernanceSyntax::Cypher`], this does not decode the text again, so a caller
 /// that decoded once sees the same single-pass reading the engine applies.
-#[cfg(feature = "serde")]
+#[cfg(feature = "migrations")]
 pub(crate) fn classify_cypher_governance_reading(statement: &str) -> StatementMutationInfo {
     classify_statement_governance_for_dialect(statement, DialectConfig::CYPHER_NEO4J, false, 0)
 }

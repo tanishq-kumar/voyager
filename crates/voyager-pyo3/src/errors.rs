@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyUserWarning};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use voyager_ogm::ErrorCode;
-use voyager_ogm::spec_export::SpecExportError;
+use voyager_ogm::spec::export::SpecExportError;
 
 pyo3::create_exception!(
     voyager_ogm._voyager_rs,

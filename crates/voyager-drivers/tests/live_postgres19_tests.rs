@@ -1,8 +1,10 @@
 //! Live integration test suite for PostgreSQL 19 Beta 3 over native wire protocol.
 
 use std::collections::HashMap;
-use voyager_drivers::postgres::{PostgresConnection, PostgresTransaction};
-use voyager_drivers::{AsyncConnection, ParsedUri};
+use voyager_drivers::config::PoolConfig;
+use voyager_drivers::pool::ConnectionPool;
+use voyager_drivers::postgres::PostgresConnection;
+use voyager_drivers::{AsyncConnection, NativeTransaction, ParsedUri};
 
 const PG19_USER: &str = "postgres";
 const PG19_PASSWORD: &str = "voyagerpass123";
@@ -155,9 +157,17 @@ async fn test_live_postgres19_transactions() {
         .await
         .unwrap();
 
+    let pool: ConnectionPool<PostgresConnection> =
+        ConnectionPool::from_fn(PoolConfig::default(), || async {
+            let parsed = ParsedUri::parse(&pg19_uri())?;
+            PostgresConnection::connect(&parsed).await
+        });
+
     // 1. Committed Transaction
     {
-        let mut tx = PostgresTransaction::begin(&mut conn).await.unwrap();
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .unwrap();
         let _ = tx
             .execute(
                 "INSERT INTO net_tx_test VALUES (1, 'Committed');",
@@ -176,7 +186,9 @@ async fn test_live_postgres19_transactions() {
 
     // 2. Aborted / Rolled Back Transaction
     {
-        let mut tx = PostgresTransaction::begin(&mut conn).await.unwrap();
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .unwrap();
         let _ = tx
             .execute(
                 "INSERT INTO net_tx_test VALUES (2, 'Aborted');",
@@ -195,7 +207,9 @@ async fn test_live_postgres19_transactions() {
 
     // 3. Savepoints
     {
-        let mut tx = PostgresTransaction::begin(&mut conn).await.unwrap();
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .unwrap();
         let _ = tx
             .execute(
                 "INSERT INTO net_tx_test VALUES (3, 'Before SP');",

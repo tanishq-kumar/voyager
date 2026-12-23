@@ -6,12 +6,18 @@
 //! - [`emitters`]: Multi-dialect query string emitters (openCypher, SQL:2023 PGQ, ISO GQL, Apache AGE).
 //! - [`visitor`]: AST Visitor trait and compilation result containers.
 //! - [`error`]: Error types and diagnostic reporting.
-//! - [`arrow`]: Apache Arrow bridge (available with the `arrow` feature).
-//! - [`bridge`]: Database bridge traits and mock implementations.
+//! - `arrow`: Apache Arrow bridge (available with the `arrow` feature).
 //! - [`bulk`]: Bulk-ingestion plan and statement compilation.
 //! - [`cache`]: Compiled-query cache.
+//! - [`mod@compile`]: High-level compilation entry points.
+//! - `config`: Project configuration discovery and trust (available with the `config` feature).
+//! - [`diagnostics`]: Diagnostic codes and metadata.
+//! - `migrations`: Versioned schema migrations engine (available with the `migrations` feature).
 //! - [`optimizer`]: AST optimizer and optimization levels.
 //! - [`schema`]: Schema registry, constraints, indexes, and conformance reports.
+//! - [`schema_diff`]: Schema diffing and engine capability checks.
+//! - `schema_ir`: Schema IR v1 types and serialization (available with the `serde` feature).
+//! - `spec`: Query Spec v1 AST representation and export (available with the `serde` feature).
 //! - [`topology`]: Graph topology extraction.
 //! - [`transaction`]: Transactions, savepoints, and units of work.
 
@@ -21,18 +27,19 @@
 #[cfg(feature = "arrow")]
 pub mod arrow;
 pub mod ast;
-pub mod bridge;
 pub mod builder;
 pub mod bulk;
 pub mod cache;
 pub mod compile;
-#[cfg(feature = "serde")]
+#[cfg(feature = "config")]
 pub mod config;
 pub mod diagnostics;
 pub mod emitters;
 pub mod error;
+#[cfg(any(feature = "config", feature = "migrations"))]
+mod fs_digest;
 mod guards;
-#[cfg(feature = "serde")]
+#[cfg(feature = "migrations")]
 pub mod migrations;
 pub mod optimizer;
 pub mod schema;
@@ -42,8 +49,6 @@ pub mod schema_ir;
 mod scope;
 #[cfg(feature = "serde")]
 pub mod spec;
-#[cfg(feature = "serde")]
-pub mod spec_export;
 pub mod topology;
 pub mod transaction;
 pub mod visitor;
@@ -52,7 +57,6 @@ pub use ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LabelExpression, LiteralValue,
     MapProjectionElement, NodeHandle, PaginationValue, ProjectionItem, QueryAstArena, QueryClause,
 };
-pub use bridge::{DatabaseBridge, MockDatabaseBridge, QueryResult, QuerySummary};
 pub use builder::{QueryBuilder, SelectInLoadSpec};
 pub use cache::{CacheMetrics, CompiledQueryCache, global_query_cache};
 pub use compile::{

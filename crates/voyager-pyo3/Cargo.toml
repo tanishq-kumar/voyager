@@ -23,7 +23,7 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-voyager-ogm = { workspace = true, features = ["serde", "arrow"] }
+voyager-ogm = { workspace = true, features = ["serde", "config", "migrations", "arrow"] }
 voyager-lex = { workspace = true }
 voyager-drivers = { workspace = true, features = ["bolt", "postgres", "redis", "arrow", "tls"] }
 tokio = { workspace = true }

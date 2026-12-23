@@ -13,8 +13,8 @@ use voyager_ogm::ast::{AstNode, BinaryOp, ExecutionMode, QueryClause};
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::compile::{CompileOptions, Dialect, compile};
 use voyager_ogm::emitters::{AgeEmitter, CypherEmitter, IsoGqlEmitter, SqlPgqEmitter};
+use voyager_ogm::spec::export::spec_from_ast;
 use voyager_ogm::spec::{SpecCompileOptions, compile as compile_spec};
-use voyager_ogm::spec_export::spec_from_ast;
 use voyager_ogm::visitor::AstVisitor;
 
 fn cypher(builder: QueryBuilder) -> String {

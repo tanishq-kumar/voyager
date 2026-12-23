@@ -1104,14 +1104,14 @@ pub fn pgq_edge_table_name(type_name: &str) -> String {
 ///
 /// The role (`src`) plus the endpoint node's primary-key column (`pid`) keeps
 /// the source and destination columns distinct even for a self-relationship.
-pub fn pgq_edge_source_key(primary_key: &str) -> String {
+pub(crate) fn pgq_edge_source_key(primary_key: &str) -> String {
     format!("src_{primary_key}")
 }
 
 /// Returns the destination endpoint foreign-key column name for an edge table.
 ///
 /// See [`pgq_edge_source_key`] for the naming rule.
-pub fn pgq_edge_destination_key(primary_key: &str) -> String {
+pub(crate) fn pgq_edge_destination_key(primary_key: &str) -> String {
     format!("dst_{primary_key}")
 }
 
@@ -1735,7 +1735,7 @@ pub fn emit_pgq_drop_property_graph_ddl_with_dialect(
 
 /// DDL operation kind for capability checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DdlOp {
+pub(crate) enum DdlOp {
     /// CREATE INDEX statement generation.
     CreateIndex,
     /// CREATE CONSTRAINT statement generation.
@@ -1853,7 +1853,7 @@ fn emit_falkordb_constraint_commands<'a>(
 /// compilation and table DDL, so every spelling the query side accepts reaches
 /// the same DDL family here. Unknown dialects are rejected instead of silently
 /// falling back to openCypher DDL.
-pub fn ensure_ddl_supported(dialect: &str, op: DdlOp) -> Result<DdlDialect> {
+pub(crate) fn ensure_ddl_supported(dialect: &str, op: DdlOp) -> Result<DdlDialect> {
     let Some(family) = DdlDialect::parse_str(dialect) else {
         return Err(Error::UnsupportedDialect {
             dialect: format!("'{dialect}'"),
@@ -1876,7 +1876,7 @@ pub fn ensure_ddl_supported(dialect: &str, op: DdlOp) -> Result<DdlDialect> {
 
 /// Predicate identifying whether a field requires a pure index (excluding unique/primary_key).
 #[inline]
-pub fn is_pure_index_field(field: &FieldDescriptor) -> bool {
+pub(crate) fn is_pure_index_field(field: &FieldDescriptor) -> bool {
     field.indexed && !field.unique && !field.primary_key
 }
 
@@ -3269,4 +3269,69 @@ pub fn emit_rel_drop_constraint_ddl_with_graph(
         }
     }
     Ok(statements)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DdlDialect, DdlOp, ensure_ddl_supported};
+
+    #[test]
+    fn ensure_ddl_supported_routes_aliases_to_the_same_family() {
+        for alias in ["cypher", "cypher_25", "opencypher", "neo4j"] {
+            assert_eq!(
+                ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
+                DdlDialect::Cypher
+            );
+        }
+        for alias in ["sql", "postgres", "postgresql", "sql_pgq", "pgq"] {
+            assert_eq!(
+                ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
+                DdlDialect::Sql
+            );
+        }
+        for alias in ["duckdb", "duckpgq", "duck_pgq"] {
+            assert_eq!(
+                ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
+                DdlDialect::DuckDb
+            );
+        }
+        assert_eq!(
+            ensure_ddl_supported("memgraph", DdlOp::CreateConstraint).unwrap(),
+            DdlDialect::Memgraph
+        );
+        for alias in ["falkordb", "falkor"] {
+            assert_eq!(
+                ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
+                DdlDialect::FalkorDb
+            );
+            assert_eq!(
+                ensure_ddl_supported(alias, DdlOp::CreateConstraint).unwrap(),
+                DdlDialect::FalkorDb
+            );
+            assert_eq!(
+                ensure_ddl_supported(alias, DdlOp::DropConstraint).unwrap(),
+                DdlDialect::FalkorDb
+            );
+        }
+        for alias in ["age", "apache_age", "postgres_age"] {
+            assert_eq!(
+                ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
+                DdlDialect::Age
+            );
+            assert!(ensure_ddl_supported(alias, DdlOp::CreateConstraint).is_err());
+        }
+    }
+
+    #[test]
+    fn ensure_ddl_supported_rejects_unknown_dialects() {
+        for dialect in ["bogus", "gql", "iso_gql", ""] {
+            let err = ensure_ddl_supported(dialect, DdlOp::CreateIndex)
+                .expect_err("unknown DDL dialects must not fall back to Cypher");
+            let message = err.to_string();
+            assert!(
+                message.contains("DDL generation"),
+                "unexpected message for {dialect:?}: {message}"
+            );
+        }
+    }
 }

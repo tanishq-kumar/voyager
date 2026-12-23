@@ -1910,7 +1910,8 @@ fn build_column_values(
 /// Ensures that any `FixedSizeBinary(16)` UUID field tagged with
 /// `ARROW:extension:name=arrow.uuid` also carries `voyager.type=uuid` (and vice versa),
 /// preserving all existing `voyager.*` and extension metadata at every depth.
-pub fn canonicalize_field_metadata(field: &Field) -> Field {
+#[cfg(test)]
+pub(crate) fn canonicalize_field_metadata(field: &Field) -> Field {
     let mut meta = field.metadata().clone();
 
     let new_dt = match field.data_type() {

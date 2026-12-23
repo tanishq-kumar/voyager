@@ -114,6 +114,16 @@ pub enum SpecExportError {
     Invalid(String),
 }
 
+impl SpecExportError {
+    /// Returns the machine-readable error code associated with this export failure.
+    pub fn code(&self) -> crate::error::ErrorCode {
+        match self {
+            Self::Unsupported { .. } => crate::error::ErrorCode::UnsupportedFeature,
+            Self::Invalid(_) => crate::error::ErrorCode::InvalidClause,
+        }
+    }
+}
+
 impl fmt::Display for SpecExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

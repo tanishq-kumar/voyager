@@ -12,8 +12,8 @@ use voyager_ogm::error::Error;
 use voyager_ogm::schema::{
     FieldDescriptor, FieldType, NodeSchema, RelationshipDeclaration, SchemaRegistry,
 };
+use voyager_ogm::spec::export::{SpecExportError, spec_from_ast};
 use voyager_ogm::spec::{SpecCompileOptions, compile as compile_spec};
-use voyager_ogm::spec_export::{SpecExportError, spec_from_ast};
 use voyager_ogm::visitor::AstVisitor;
 
 fn compile(builder: &mut QueryBuilder) -> (String, usize) {

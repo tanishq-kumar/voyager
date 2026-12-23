@@ -72,10 +72,14 @@ check-features:
     cargo clippy -p voyager-lex -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --features serde -- -D warnings
+    cargo clippy -p voyager-ogm --no-default-features --features config -- -D warnings
+    cargo clippy -p voyager-ogm --no-default-features --features migrations -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --features arrow -- -D warnings
     cargo clippy -p voyager-ogm -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --all-targets -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --features serde --all-targets -- -D warnings
+    cargo clippy -p voyager-ogm --no-default-features --features config --all-targets -- -D warnings
+    cargo clippy -p voyager-ogm --no-default-features --features migrations --all-targets -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --features arrow --all-targets -- -D warnings
     cargo clippy -p voyager-drivers --no-default-features -- -D warnings
     cargo clippy -p voyager-drivers --no-default-features --features testkit -- -D warnings

@@ -17,7 +17,7 @@ use crate::params::ParamValue;
 use crate::redis::codec::{read_resp_value, write_command};
 use crate::redis::graph::{FalkorCompactResult, FalkorGraphSchema, FalkorQueryResult};
 use crate::redis::resp::RespValue;
-use crate::redis::transaction::{RedisTransaction, format_cypher_with_params};
+use crate::redis::transaction::format_cypher_with_params;
 use crate::tls::{NetStream, TlsOptions, TlsVerification};
 use crate::uri::ParsedUri;
 
@@ -283,11 +283,6 @@ impl RedisConnection {
     /// Returns the metadata key-value map reported by the server during HELLO.
     pub fn server_info(&self) -> &HashMap<String, RespValue> {
         &self.server_info
-    }
-
-    /// Internal helper to update connection transaction status.
-    pub(crate) fn set_in_transaction(&mut self, in_tx: bool) {
-        self.in_transaction = in_tx;
     }
 
     /// Returns the active query timeout.
@@ -671,14 +666,6 @@ impl RedisConnection {
             ))),
             _ => Ok(()),
         }
-    }
-
-    /// The legacy Redis `MULTI` API is intentionally unsupported as a transaction.
-    ///
-    /// FalkorDB/Redis cannot provide rollback or read-your-writes, so this
-    /// legacy entry point fails like the [`AsyncConnection`] transaction API.
-    pub async fn begin_transaction(&mut self) -> Result<RedisTransaction<'_>> {
-        Err(falkordb_transaction_error())
     }
 }
 

@@ -7,7 +7,6 @@
 extern crate alloc;
 
 mod dialect;
-pub mod keywords;
 mod lexer;
 mod line_col;
 #[cfg(feature = "alloc")]
