@@ -1,0 +1,10 @@
+{"id": "duck-001", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "SELECT 1 AS ok", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-002", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "WITH x AS (SELECT 1 AS v) SELECT * FROM x", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-007", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "SHOW TABLES", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-010", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "TABLE zz_gov0_tbl", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-011", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "VALUES (1, 'a')", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-022", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "EXPLAIN SELECT * FROM zz_gov0_tbl", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-023", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "SELECT * FROM read_parquet('zz_gov0_local.parquet')", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-024", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "SELECT * FROM read_csv('zz_gov0.csv', auto_detect=true)", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-025", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "SELECT * FROM read_json('zz_gov0.json')", "targets": ["duck_pgq"], "category": "must_not_refuse"}
+{"id": "duck-026", "suite": "09_duckdb_read_only", "kind": "statement", "statement": "EXPLAIN ANALYZE SELECT * FROM zz_gov0_tbl", "targets": ["duck_pgq"], "category": "must_not_refuse"}

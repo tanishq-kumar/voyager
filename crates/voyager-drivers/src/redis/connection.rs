@@ -1726,3 +1726,7 @@ mod tests {
         let _ = server_task.await;
     }
 }
+
+#[cfg(test)]
+#[path = "ro_diff_tests.rs"]
+mod ro_diff_tests;

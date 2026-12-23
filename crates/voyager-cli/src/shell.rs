@@ -313,6 +313,10 @@ mod render;
 #[path = "shell_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "shell_diff_tests.rs"]
+mod shell_diff_tests;
+
 /// Runs the interactive shell command.
 pub(crate) async fn run_shell(
     args: ShellArgs,

@@ -2549,3 +2549,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "params_diff_tests.rs"]
+mod params_diff_tests;
