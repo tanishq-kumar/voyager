@@ -434,10 +434,15 @@ fn selectin_relationship_compiles_all_dialects_and_directions_with_c8_metadata()
                     assert_eq!(col_names.len(), 8);
                 }
                 Dialect::SqlPgq | Dialect::DuckPgq => {
+                    let membership = if matches!(dialect, Dialect::DuckPgq) {
+                        "CASE WHEN ($keys) IS NULL THEN NULL ELSE \"src\".\"id\" = ANY($keys) END"
+                    } else {
+                        "\"src\".\"id\" = ANY($keys)"
+                    };
                     assert_eq!(
                         compiled.statement,
                         format!(
-                            r#"SELECT * FROM GRAPH_TABLE (g MATCH ("src" IS "Person") {pgq_edge} ("dst" IS "Person") WHERE "src"."id" = ANY($keys) COLUMNS ("src"."id" AS "__voyager_src_key", "dst"."id" AS "id", "dst"."name" AS "name", "dst"."age" AS "age", "rel"."since" AS "__voyager_rel_since"))"#
+                            r#"SELECT * FROM GRAPH_TABLE (g MATCH ("src" IS "Person") {pgq_edge} ("dst" IS "Person") WHERE {membership} COLUMNS ("src"."id" AS "__voyager_src_key", "dst"."id" AS "id", "dst"."name" AS "name", "dst"."age" AS "age", "rel"."since" AS "__voyager_rel_since"))"#
                         )
                     );
                     assert_eq!(

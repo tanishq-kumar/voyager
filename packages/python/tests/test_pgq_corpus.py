@@ -275,12 +275,23 @@ def test_compile_variable_length_paths_query():
     )
     with pytest.raises(VoyagerError, match="quantifier"):
         q.compile("sql_pgq", graph_name="social_net_pg")
-    compiled = q.compile("duckpgq", graph_name="social_net_pg")
+    with pytest.raises(VoyagerError, match="Multi-hop variable-length path quantifier"):
+        q.compile("duckpgq", graph_name="social_net_pg")
+    single = (
+        Query.match(p1)
+        .where(p1.name == "Alice")
+        .to(Knows, "k")
+        .hops(1, 1)
+        .node(p2)
+        .return_(start_person=p1.name, reachable_person=p2.name)
+        .order_by(p2.name)
+    )
+    compiled = single.compile("duckpgq", graph_name="social_net_pg")
     stmt = compiled.statement
 
     assert "FROM GRAPH_TABLE (social_net_pg MATCH" in stmt
     assert (
-        '("p1" IS "Person" WHERE "p1"."name" = $__v0) -["k" IS "knows"]->{1,3} ("p2" IS "Person")'
+        '("p1" IS "Person" WHERE "p1"."name" = $__v0) -["k" IS "knows"]->{1,1} ("p2" IS "Person")'
         in stmt
     )
     assert 'COLUMNS ("p1"."name" AS "start_person", "p2"."name" AS "reachable_person")' in stmt

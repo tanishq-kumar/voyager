@@ -2,7 +2,7 @@
 //!
 //! Ingests and validates DuckPGQ & SQL:2023 PGQ scenarios:
 //! 1. GRAPH_TABLE syntax generation with IS Label predicates
-//! 2. Multi-hop and bounded repetition paths (-[IS KNOWS]{min, max}->)
+//! 2. Single-hop paths and compile-time quantifier validation (DuckPGQ refuses quantifiers other than `hops(1, 1)`)
 //! 3. Incoming (<-[...]-) and undirected (-[...] -) traversals
 //! 4. Full operator set (=, !=, >, >=, <, <=, IN, NOT IN, LIKE translations for CONTAINS, STARTS WITH, ENDS WITH)
 //! 5. Aggregations in COLUMNS: COUNT, AVG, SUM, MIN, MAX, ARRAY_AGG
@@ -94,19 +94,6 @@ fn test_pgq_all_operator_translations() {
             "\"p\".\"age\" <= $__v0",
             LiteralValue::Int64(65),
         ),
-        (
-            BinaryOp::In,
-            "\"p\".\"age\" = ANY($__v0)",
-            LiteralValue::List(vec![
-                LiteralValue::String("London".into()),
-                LiteralValue::String("Paris".into()),
-            ]),
-        ),
-        (
-            BinaryOp::NotIn,
-            "\"p\".\"age\" <> ALL($__v0)",
-            LiteralValue::List(vec![LiteralValue::String("Rome".into())]),
-        ),
     ];
 
     for (op, predicate, lit) in ops {
@@ -126,6 +113,47 @@ fn test_pgq_all_operator_translations() {
             res.statement
         );
         assert_eq!(res.parameters.get("__v0"), Some(&lit));
+    }
+
+    for (op, predicate, params) in [
+        (
+            BinaryOp::In,
+            "\"p\".\"age\" IN ($__v0, $__v1)",
+            vec![
+                ("__v0", LiteralValue::String("London".into())),
+                ("__v1", LiteralValue::String("Paris".into())),
+            ],
+        ),
+        (
+            BinaryOp::NotIn,
+            "\"p\".\"age\" NOT IN ($__v0)",
+            vec![("__v0", LiteralValue::String("Rome".into()))],
+        ),
+    ] {
+        let list = if op == BinaryOp::In {
+            LiteralValue::List(vec![
+                LiteralValue::String("London".into()),
+                LiteralValue::String("Paris".into()),
+            ])
+        } else {
+            LiteralValue::List(vec![LiteralValue::String("Rome".into())])
+        };
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .where_property("p", "age", op, list)
+            .field("p", "name", None::<String>);
+        let (arena, root) = builder.build();
+        let mut pgq = SqlPgqEmitter::new("g");
+        let res = pgq.visit_query(&arena, root).unwrap();
+        assert!(
+            res.statement.contains(predicate),
+            "Failed for op {op:?}: {}",
+            res.statement
+        );
+        for (key, value) in params {
+            assert_eq!(res.parameters.get(key), Some(&value));
+        }
     }
 }
 
@@ -187,8 +215,8 @@ fn test_pgq_multi_hop_and_quantified_hops() {
         "(\"a\" IS \"Person\") -[\"r1\" IS \"KNOWS\"]-> (\"b\" IS \"Person\") -[\"r2\" IS \"WORKS_AT\"]-> (\"c\" IS \"Company\")"
     ));
 
-    // Variable hops: PostgreSQL 19 rejects element pattern quantifiers, while
-    // DuckPGQ still emits the bounded quantifier.
+    // Variable hops: PostgreSQL 19 rejects element pattern quantifiers and
+    // DuckPGQ refuses zero/multi-hop quantifiers.
     let mut b_hops = QueryBuilder::new();
     b_hops
         .match_node(Some("a"), vec!["Person"])
@@ -203,8 +231,22 @@ fn test_pgq_multi_hop_and_quantified_hops() {
         Err(voyager_ogm::Error::UnsupportedFeature { .. })
     ));
     let mut duck = SqlPgqEmitter::new("corp_graph").for_duckpgq();
-    let res_h = duck.visit_query(&a_h, r_h).unwrap();
-    assert!(res_h.statement.contains("-[\"r\" IS \"KNOWS\"]->{1,3}"));
+    assert!(matches!(
+        duck.visit_query(&a_h, r_h),
+        Err(voyager_ogm::Error::UnsupportedFeature { .. })
+    ));
+
+    let mut b_single = QueryBuilder::new();
+    b_single
+        .match_node(Some("a"), vec!["Person"])
+        .to(vec!["KNOWS".to_string()], Some("r".to_string()))
+        .hops(1, 1)
+        .node(Some("b"), vec!["Person"])
+        .field("b", "name", None::<String>);
+    let (a_s, r_s) = b_single.build();
+    let mut duck = SqlPgqEmitter::new("corp_graph").for_duckpgq();
+    let res_s = duck.visit_query(&a_s, r_s).unwrap();
+    assert!(res_s.statement.contains("-[\"r\" IS \"KNOWS\"]->{1,1}"));
 }
 
 #[test]

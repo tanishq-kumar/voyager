@@ -82,13 +82,13 @@ def _reset():
         (lambda p: p.age <= 65, '"p"."age" <= $__v0', {"__v0": 65}),
         (
             lambda p: p.city.in_(["London", "Paris"]),
-            '"p"."city" = ANY($__v0)',
-            {"__v0": ["London", "Paris"]},
+            '"p"."city" IN ($__v0, $__v1)',
+            {"__v0": "London", "__v1": "Paris"},
         ),
         (
             lambda p: p.city.not_in(["Rome", "Tokyo"]),
-            '"p"."city" <> ALL($__v0)',
-            {"__v0": ["Rome", "Tokyo"]},
+            '"p"."city" NOT IN ($__v0, $__v1)',
+            {"__v0": "Rome", "__v1": "Tokyo"},
         ),
         (lambda p: p.city.contains("don"), 'strpos("p"."city", $__v0) > 0', {"__v0": "don"}),
         (lambda p: p.name.startswith("Al"), 'starts_with("p"."name", $__v0)', {"__v0": "Al"}),
@@ -157,23 +157,19 @@ def test_pgq_multi_hop_chain_traversal():
 
 
 @pytest.mark.parametrize(
-    ("min_hops", "max_hops", "expected_quantifier"),
-    [
-        (1, 2, '-["r" IS "KNOWS"]->{1,2}'),
-        (1, 3, '-["r" IS "KNOWS"]->{1,3}'),
-        (2, 5, '-["r" IS "KNOWS"]->{2,5}'),
-    ],
-    ids=["hops_1_2", "hops_1_3", "hops_2_5"],
+    ("min_hops", "max_hops"),
+    [(1, 2), (1, 3), (2, 5), (0, 1)],
+    ids=["hops_1_2", "hops_1_3", "hops_2_5", "hops_0_1"],
 )
-def test_pgq_quantified_path_repetition(min_hops, max_hops, expected_quantifier):
-    """PostgreSQL rejects quantifiers while DuckPGQ keeps the bounded form."""
+def test_pgq_quantified_path_repetition(min_hops, max_hops):
+    """PostgreSQL rejects all quantifiers and DuckPGQ refuses zero/multi-hop."""
     a = Person.alias("a")
     b = Person.alias("b")
     q = Query.match(a).to(Knows, "r").hops(min_hops, max_hops).node(b).return_(a.name, b.name)
-    with pytest.raises(VoyagerError):
+    with pytest.raises(VoyagerError, match="quantifier"):
         q.compile("sql_pgq", graph_name="g")
-    compiled = q.compile("duckpgq", graph_name="g")
-    assert expected_quantifier in compiled.statement
+    with pytest.raises(VoyagerError, match="variable-length path quantifier"):
+        q.compile("duckpgq", graph_name="g")
 
 
 def test_pgq_scalar_function_mappings():
@@ -401,7 +397,7 @@ def test_live_duckdb_relational_graph_schema_and_polars():
     undir_records = session.execute(q_undir.compile("sql_pgq", graph_name="corp_graph")).all()
     assert len(undir_records) == 6
 
-    # Scenario 5: Variable-length quantifier repetition ->{1,2}
+    # Scenario 5: DuckPGQ refuses zero/multi-hop quantifiers; a single hop runs.
     q_hops = (
         Query.match(p)
         .to(Knows, "r")
@@ -410,9 +406,19 @@ def test_live_duckdb_relational_graph_schema_and_polars():
         .return_(source=p.name, reachable=p2.name)
         .order_by(p.name)
     )
-    hops_compiled = q_hops.compile("duckpgq", graph_name="corp_graph")
+    with pytest.raises(VoyagerError, match="Multi-hop variable-length path quantifier"):
+        q_hops.compile("duckpgq", graph_name="corp_graph")
+    q_single_hop = (
+        Query.match(p)
+        .to(Knows, "r")
+        .hops(1, 1)
+        .node(p2)
+        .return_(source=p.name, reachable=p2.name)
+        .order_by(p.name)
+    )
+    hops_compiled = q_single_hop.compile("duckpgq", graph_name="corp_graph")
     hops_records = session.execute(hops_compiled).all()
-    assert len(hops_records) == 5
+    assert len(hops_records) == 3
 
     # Scenario 6: Grouped Aggregations (COUNT, AVG, MIN, MAX, SUM) + Pagination (LIMIT/OFFSET)
     q_agg = (

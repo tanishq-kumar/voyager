@@ -1201,6 +1201,7 @@ fn lint() {
                     else:
                         resolve_expr(node.func, env_types, local_names, code)
 
+        compiled_query_examples = 0
         for entry in entries:
             code = entry["code"]
             src = entry["example"]
@@ -1265,11 +1266,31 @@ fn lint() {
                         assert exc_info.value.code == expected_error_examples[code]
                     else:
                         exec(compiled, ns)
+                        for statement in tree.body:
+                            if isinstance(statement, ast.Expr) and "Query" in ast.unparse(
+                                statement.value
+                            ):
+                                built = eval(
+                                    compile(
+                                        ast.Expression(statement.value),
+                                        f"registry.toml:{code}",
+                                        "eval",
+                                    ),
+                                    ns,
+                                )
+                                if isinstance(built, Query):
+                                    compiled_query_examples += 1
+                                    for dialect in ("sql_pgq", "duck_pgq"):
+                                        result = built.compile(
+                                            dialect=dialect, graph_name="diagnostics_example"
+                                        )
+                                        assert result.statement, (code, dialect)
             finally:
                 sess.close()
                 new_sess = ns.get("session")
                 if isinstance(new_sess, Session) and new_sess is not sess:
                     new_sess.close()
+        assert compiled_query_examples > 0
 
 
 class TestStructuredErrorAttributes:

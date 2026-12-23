@@ -695,17 +695,19 @@ fn two_unaliased_expressions() -> QueryBuilder {
 }
 
 #[test]
-fn non_wildcard_columns_keep_the_absolute_projection_index() {
-    // The base checkout resolved the whole list at once, so two unnamed
-    // expressions are col_0 and col_1 on every dialect.
+fn non_wildcard_columns_use_the_dialect_default_name_scheme() {
+    // Cypher-family dialects resolve the whole list at once, so two unnamed
+    // expressions are col_0 and col_1; AGE and SQL/PGQ/DuckPGQ use col and
+    // col_1 through their disambiguator, and complex projections get explicit
+    // aliases so row keys match the metadata.
     for (dialect, expected) in [
         (Dialect::Cypher, ["col_0", "col_1"]),
         (Dialect::Cypher25, ["col_0", "col_1"]),
         (Dialect::FalkorDb, ["col_0", "col_1"]),
         (Dialect::IsoGql, ["col_0", "col_1"]),
         (Dialect::age("zz_f156c"), ["col", "col_1"]),
-        (Dialect::SqlPgq, ["col_0", "col_1"]),
-        (Dialect::DuckPgq, ["col_0", "col_1"]),
+        (Dialect::SqlPgq, ["col", "col_1"]),
+        (Dialect::DuckPgq, ["col", "col_1"]),
     ] {
         let compiled = compile(
             two_unaliased_expressions(),

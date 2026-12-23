@@ -301,7 +301,7 @@ fn to_integer_and_to_float_match_cypher_conversions() {
     }
     let invalid = person_projection(json!(["fn", "toInteger", [["lit", "abc"]]]));
     let stmt = statement(&invalid, "sql_pgq");
-    assert!(stmt.contains("ELSE NULL END"), "{stmt}");
+    assert!(stmt.contains("CAST(NULL AS BIGINT)"), "{stmt}");
 }
 
 #[test]

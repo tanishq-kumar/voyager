@@ -66,9 +66,10 @@ Query Spec uses **major + revision** versioning:
   revision 1.` An older consumer therefore refuses a document instead of
   silently dropping a construct it does not understand.
 - **The guarantee takes effect with Voyager 1.0.0.** Until then (0.x releases),
-  v1 may still change in breaking ways. Each such change bumps the revision and
-  is listed as **Breaking** in `CHANGELOG.md`; the alternative spellings
-  removed in this revision are an example.
+  v1 may still change in breaking ways and is listed as **Breaking** in
+  `CHANGELOG.md`. Before 0.9.0, vector expectations may change without a
+  `SPEC_REVISION` bump; from 0.9.0, each breaking change bumps the revision
+  (the alternative spellings removed in this revision are an example).
 - **`Query.to_spec_dict()` exports the query before optimisation.** It
   serialises the fluent query as built, not the optimised AST, so
   `compile(..., optimize=True)` may emit a different statement.

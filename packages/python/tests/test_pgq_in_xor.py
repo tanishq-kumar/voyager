@@ -228,10 +228,10 @@ def test_in_literal_list_compiles_to_parenthesised_values(dialect: str) -> None:
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
-def test_in_list_parameter_compiles_to_any(dialect: str) -> None:
+def test_in_list_parameter_compiles_to_parenthesised_values(dialect: str) -> None:
     statement, parameters = _in_parameter(dialect, "g")
-    assert '"p"."name" = ANY($__v0)' in statement
-    assert parameters == {"__v0": ["Alice", "Bob"]}
+    assert '"p"."name" IN ($__v0, $__v1)' in statement
+    assert parameters == {"__v0": "Alice", "__v1": "Bob"}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
@@ -241,15 +241,15 @@ def test_not_in_compiles_to_all_or_a_parenthesised_list(dialect: str) -> None:
     assert literal_parameters == {"__v0": "Alice", "__v1": "Bob"}
 
     parameter_statement, parameter_parameters = _not_in_parameter(dialect, "g")
-    assert '"p"."name" <> ALL($__v0)' in parameter_statement
-    assert parameter_parameters == {"__v0": ["Alice", "Bob"]}
+    assert '"p"."name" NOT IN ($__v0, $__v1)' in parameter_statement
+    assert parameter_parameters == {"__v0": "Alice", "__v1": "Bob"}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_not_over_in_stays_a_negated_membership(dialect: str) -> None:
     statement, parameters = _not_over_in(dialect, "g")
-    assert 'NOT ("p"."name" = ANY($__v0))' in statement
-    assert parameters == {"__v0": ["Alice", "Bob"]}
+    assert 'NOT ("p"."name" IN ($__v0, $__v1))' in statement
+    assert parameters == {"__v0": "Alice", "__v1": "Bob"}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])

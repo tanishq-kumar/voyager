@@ -528,6 +528,309 @@ enum ListElementFamily {
     List,
 }
 
+const SQL_NUMBER_REGEX: &str = r"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$";
+const SQL_FLOAT_STRING_REGEX: &str = r"^[ \t\n\r\f\v]*([+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?|NaN|[+-]?Infinity)[ \t\n\r\f\v]*$";
+const SQL_HUGE_EXPONENT_REGEX: &str = r"[eE][+-]?[0-9]{11,}$";
+const PG_TEXT_TYPES: &str =
+    "'text'::regtype, 'character varying'::regtype, 'bpchar'::regtype, 'name'::regtype";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CypherIntegerString {
+    Invalid,
+    Value(i64),
+    OutOfRange,
+}
+
+fn is_cypher_float_text(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        index += 1;
+    }
+    let integer_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    let mut has_digits = index > integer_start;
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        let fraction_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        has_digits = has_digits || index > fraction_start;
+    }
+    if !has_digits {
+        return false;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == exponent_start {
+            return false;
+        }
+    }
+    index == bytes.len()
+}
+
+fn parse_cypher_integer_string(value: &str) -> CypherIntegerString {
+    if !is_cypher_float_text(value) {
+        return CypherIntegerString::Invalid;
+    }
+    let bytes = value.as_bytes();
+    let negative = bytes.first() == Some(&b'-');
+    let mut index = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        index += 1;
+    }
+    let integer_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    let integer_part = &value[integer_start..index];
+    let mut fraction_part = "";
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        let fraction_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        fraction_part = &value[fraction_start..index];
+    }
+    let mut exponent: i64 = 0;
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        let exponent_negative = bytes.get(index) == Some(&b'-');
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let exponent_digits = &value[exponent_start..index];
+        if exponent_digits.len() > 10 {
+            return CypherIntegerString::Invalid;
+        }
+        let parsed = exponent_digits.parse::<i64>().unwrap_or(0);
+        if exponent_negative && parsed >= 2_147_483_648 {
+            return CypherIntegerString::Invalid;
+        }
+        if !exponent_negative && parsed > 2_147_483_648 {
+            return CypherIntegerString::Invalid;
+        }
+        exponent = if exponent_negative { -parsed } else { parsed };
+    }
+    let digits = format!("{integer_part}{fraction_part}");
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return CypherIntegerString::Value(0);
+    }
+    let leading_zeros = digits.len() - trimmed.len();
+    let point = integer_part.len() as i64 + exponent - leading_zeros as i64;
+    if point <= 0 {
+        return CypherIntegerString::Value(0);
+    }
+    if point > 19 {
+        return CypherIntegerString::OutOfRange;
+    }
+    let point = point as usize;
+    let mut integer_digits = String::with_capacity(point);
+    if point >= trimmed.len() {
+        integer_digits.push_str(trimmed);
+        for _ in 0..(point - trimmed.len()) {
+            integer_digits.push('0');
+        }
+    } else {
+        integer_digits.push_str(&trimmed[..point]);
+    }
+    let fraction_nonzero =
+        point < trimmed.len() && trimmed[point..].bytes().any(|byte| byte != b'0');
+    let bound = if negative {
+        "9223372036854775808"
+    } else {
+        "9223372036854775807"
+    };
+    let overflow = integer_digits.len() == bound.len()
+        && (integer_digits.as_str() > bound
+            || (integer_digits.as_str() == bound && fraction_nonzero));
+    if overflow {
+        return CypherIntegerString::OutOfRange;
+    }
+    let signed = if negative {
+        format!("-{integer_digits}")
+    } else {
+        integer_digits
+    };
+    CypherIntegerString::Value(signed.parse::<i64>().unwrap())
+}
+
+fn trim_cypher_float_whitespace(value: &str) -> &str {
+    value.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}'))
+}
+
+fn parse_cypher_float_string(value: &str) -> Option<f64> {
+    let trimmed = trim_cypher_float_whitespace(value);
+    match trimmed {
+        "NaN" => Some(f64::NAN),
+        "Infinity" | "+Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ if is_cypher_float_text(trimmed) => trimmed.parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// Truncates toward zero and saturates to the signed 64-bit range, matching
+/// Cypher `toInteger` on floating-point values (NaN becomes zero).
+fn saturating_trunc_to_i64(value: f64) -> i64 {
+    if value.is_nan() {
+        0
+    } else if value >= 9_223_372_036_854_775_808.0 {
+        i64::MAX
+    } else if value <= -9_223_372_036_854_775_808.0 {
+        i64::MIN
+    } else {
+        value.trunc() as i64
+    }
+}
+
+fn pg_safe_cast_sql(text_expression: &str, pg_input_type: &str, sql_type: &str) -> String {
+    format!(
+        "CAST(CASE WHEN pg_input_is_valid(({text_expression}), '{pg_input_type}') THEN ({text_expression}) END AS {sql_type})"
+    )
+}
+
+const PG_DOUBLE_OVERFLOW_BOUND: &str = "CAST('1.797693134862315807937289714053e308' AS NUMERIC)";
+const PG_DOUBLE_UNDERFLOW_BOUND: &str = "CAST('2.470328229206232720882843964341e-324' AS NUMERIC)";
+
+fn pg_numeric_to_int_sql(expression: &str) -> String {
+    let value = format!("({expression})");
+    format!(
+        "CASE WHEN {value} = 'NaN'::numeric THEN CAST(0 AS BIGINT) \
+         ELSE CAST(LEAST(GREATEST(TRUNC({value}), -9223372036854775808::numeric), 9223372036854775807::numeric) AS BIGINT) END"
+    )
+}
+
+fn pg_double_to_int_sql(expression: &str, text: &str) -> String {
+    let value = format!("({expression})");
+    format!(
+        "CASE WHEN {value} = 'NaN'::double precision THEN CAST(0 AS BIGINT) \
+         WHEN abs({value}) >= CAST('9223372036854775808' AS double precision) THEN CASE WHEN left(({text}), 1) = '-' THEN CAST(-9223372036854775808 AS BIGINT) ELSE CAST(9223372036854775807 AS BIGINT) END \
+         ELSE CAST(TRUNC(LEAST(GREATEST({value}, CAST('-9223372036854775808' AS double precision)), CAST('9223372036854774784' AS double precision))) AS BIGINT) END"
+    )
+}
+
+fn pg_text_to_int_sql(expression: &str) -> String {
+    let text = format!("CAST(({expression}) AS TEXT)");
+    let numeric = pg_safe_cast_sql(&text, "numeric", "NUMERIC");
+    let is_text = format!("pg_typeof(({expression})) IN ({PG_TEXT_TYPES})");
+    let overflow = format!("CAST(CASE WHEN {is_text} THEN {numeric} * 2 ELSE 0 END AS BIGINT)");
+    let invalid_numeric = format!(
+        "CAST(CAST(CASE WHEN ({text}) ~ '{SQL_NUMBER_REGEX}' AND ({text}) !~ '{SQL_HUGE_EXPONENT_REGEX}' AND ({text}) !~ '[eE]-' AND COALESCE((regexp_match({text}, '[eE]([+-]?[0-9]+)$'))[1]::BIGINT, 0) BETWEEN -2147483647 AND 2147483648 THEN {text} ELSE '0' END AS NUMERIC) * 0 AS BIGINT)"
+    );
+    let truncated = format!(
+        "CAST(LEAST(GREATEST(TRUNC({numeric}), -9223372036854775808::numeric), 9223372036854775807::numeric) AS BIGINT)"
+    );
+    format!(
+        "CASE WHEN {text} IS NULL THEN CAST(NULL AS BIGINT) \
+         WHEN {text} !~ '{SQL_NUMBER_REGEX}' THEN CAST(NULL AS BIGINT) \
+         WHEN ({text}) ~ '[eE]' AND (({text}) ~ '{SQL_HUGE_EXPONENT_REGEX}' OR COALESCE((regexp_match({text}, '[eE]([+-]?[0-9]+)$'))[1]::BIGINT, 0) NOT BETWEEN -2147483647 AND 2147483648) THEN CAST(NULL AS BIGINT) \
+         WHEN pg_input_is_valid({text}, 'numeric') THEN CASE WHEN {numeric} NOT BETWEEN -9223372036854775808::NUMERIC AND 9223372036854775807::NUMERIC THEN {overflow} ELSE {truncated} END \
+         WHEN {text} ~ '[eE]-' THEN CAST(0 AS BIGINT) \
+         ELSE {invalid_numeric} END"
+    )
+}
+
+fn pg_numeric_to_float_sql(expression: &str, text: &str) -> String {
+    let value = format!("({expression})");
+    format!(
+        "CASE WHEN {value} = 'NaN'::numeric THEN CAST('NaN' AS DOUBLE PRECISION) \
+         WHEN abs({value}) >= {PG_DOUBLE_OVERFLOW_BOUND} THEN CASE WHEN left(({text}), 1) = '-' THEN CAST('-Infinity' AS DOUBLE PRECISION) ELSE CAST('Infinity' AS DOUBLE PRECISION) END \
+         WHEN abs({value}) <= {PG_DOUBLE_UNDERFLOW_BOUND} AND {value} <> 0 THEN CASE WHEN left(({text}), 1) = '-' THEN CAST('-0.0' AS DOUBLE PRECISION) ELSE CAST(0.0 AS DOUBLE PRECISION) END \
+         ELSE CAST({value} AS DOUBLE PRECISION) END"
+    )
+}
+
+fn pg_text_to_float_sql(expression: &str) -> String {
+    let text = format!("CAST(({expression}) AS TEXT)");
+    let trimmed = format!("btrim(({text}), E' \\t\\n\\r\\f\\v')");
+    let special = pg_safe_cast_sql(&trimmed, "double precision", "DOUBLE PRECISION");
+    let signed_zero = format!(
+        "CASE WHEN left(({trimmed}), 1) = '-' THEN CAST('-0.0' AS DOUBLE PRECISION) ELSE CAST(0.0 AS DOUBLE PRECISION) END"
+    );
+    let signed_infinity = format!(
+        "CASE WHEN left(({trimmed}), 1) = '-' THEN CAST('-Infinity' AS DOUBLE PRECISION) ELSE CAST('Infinity' AS DOUBLE PRECISION) END"
+    );
+    format!(
+        "CASE WHEN {text} IS NULL THEN CAST(NULL AS DOUBLE PRECISION) \
+         WHEN {text} !~ '{SQL_FLOAT_STRING_REGEX}' THEN CAST(NULL AS DOUBLE PRECISION) \
+         ELSE COALESCE({special}, CASE WHEN ({trimmed}) ~ '^[+-]?0*([.]0*)?([eE][+-]?[0-9]+)?$' OR ({trimmed}) ~ '^[+-]?0*[.]' OR ({trimmed}) ~ '[eE]-' THEN {signed_zero} \
+              ELSE {signed_infinity} END) END"
+    )
+}
+
+fn duck_double_to_int_sql(expression: &str) -> String {
+    format!(
+        "CASE WHEN isnan({expression}) THEN CAST(0 AS BIGINT) \
+         WHEN ({expression}) >= 9223372036854775808.0 THEN CAST(9223372036854775807 AS BIGINT) \
+         WHEN ({expression}) <= -9223372036854775808.0 THEN CAST(-9223372036854775808 AS BIGINT) \
+         ELSE CAST(TRUNC({expression}) AS BIGINT) END"
+    )
+}
+
+fn duck_text_to_int_case_sql() -> String {
+    let overflow = "COALESCE(sat, error('integer value out of range'))";
+    format!(
+        "CASE WHEN NOT t ~ '{SQL_NUMBER_REGEX}' THEN NULL \
+           WHEN t ~ '{SQL_HUGE_EXPONENT_REGEX}' THEN NULL \
+           WHEN COALESCE(TRY_CAST(regexp_extract(t, '[eE]([+-]?[0-9]+)$', 1) AS BIGINT), 0) NOT BETWEEN -2147483647 AND 2147483648 THEN NULL \
+           WHEN d IS NULL THEN CASE WHEN t ~ '[eE]-' THEN CAST(0 AS BIGINT) ELSE {overflow} END \
+           WHEN d > CAST(9223372036854775807 AS DECIMAL(38,19)) OR d < CAST(-9223372036854775808 AS DECIMAL(38,19)) THEN {overflow} \
+           ELSE CAST(TRUNC(d) AS BIGINT) END"
+    )
+}
+
+fn duck_text_to_float_sql(expression: &str) -> String {
+    let text = format!("CAST(({expression}) AS VARCHAR)");
+    format!(
+        "CASE WHEN {text} IS NULL THEN CAST(NULL AS DOUBLE) \
+         WHEN {text} ~ '{SQL_FLOAT_STRING_REGEX}' THEN TRY_CAST({text} AS DOUBLE) \
+         ELSE CAST(NULL AS DOUBLE) END"
+    )
+}
+
+fn is_static_boolean_expression(node: &AstNode) -> bool {
+    match node {
+        AstNode::BinaryExpression { op, .. } => matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::Lte
+                | BinaryOp::Gt
+                | BinaryOp::Gte
+                | BinaryOp::In
+                | BinaryOp::NotIn
+                | BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Xor
+                | BinaryOp::Contains
+                | BinaryOp::StartsWith
+                | BinaryOp::EndsWith
+        ),
+        AstNode::UnaryExpression { op, .. } => {
+            matches!(op, UnaryOp::Not | UnaryOp::IsNull | UnaryOp::IsNotNull)
+        }
+        _ => false,
+    }
+}
+
 /// Returns the static type family of a list element, or `None` when it is not
 /// statically known (`NULL`, parameters, properties, function calls, ...).
 fn list_element_family(node: &AstNode) -> Option<ListElementFamily> {
@@ -645,10 +948,7 @@ impl SqlPgqEmitter {
     /// or collide with a user variable, and it is never stored in the AST, so it
     /// cannot appear in `RETURN` / `COLUMNS` output. DuckPGQ uses the same
     /// generated variable because a bare column is ambiguous when any element in
-    /// scope exposes a property with the same name. DuckPGQ rejects a property
-    /// reference to an element variable declared inside a quantified edge above
-    /// one hop, so a quantified edge with an inline map is refused at compile
-    /// time for that flavor (see [`Self::validate_duckpgq_quantified_edge_map`]).
+    /// scope exposes a property with the same name.
     fn pgq_fresh_pattern_variable(&mut self, arena: &QueryAstArena, kind: &str) -> String {
         loop {
             let candidate = format!("__pgq_{kind}{}", self.pgq_pattern_variable_counter);
@@ -843,9 +1143,6 @@ impl SqlPgqEmitter {
                 self.validate_edge_label_expression(expr)?;
             }
             self.validate_edge_quantifier(*min_hops, *max_hops)?;
-            if !predicates.is_empty() {
-                self.validate_duckpgq_quantified_edge_map(*min_hops, *max_hops)?;
-            }
 
             let generated_variable = variable.is_none() && !predicates.is_empty();
             let pattern_variable = if generated_variable {
@@ -1221,6 +1518,9 @@ impl SqlPgqEmitter {
                         });
                     }
                     "substring" => return self.emit_substring(arena, arguments),
+                    "left" | "right" => {
+                        return self.emit_left_right(arena, &lower, arguments);
+                    }
                     "tostring" | "to_string" | "tointeger" | "to_integer" | "tofloat"
                     | "to_float" | "toboolean" | "to_boolean" => {
                         return self.emit_type_cast(arena, &lower, name, arguments);
@@ -1234,19 +1534,11 @@ impl SqlPgqEmitter {
                     "round" if !self.is_duckpgq() && arguments.len() == 1 => {
                         return self.emit_pg_round_single(arena, arguments);
                     }
-                    "round" if !self.is_duckpgq() && arguments.len() == 2 => {
-                        return self.emit_pg_round(arena, arguments);
+                    "round" if arguments.len() == 2 => {
+                        return self.emit_two_arg_round(arena, arguments);
                     }
                     "size" if arguments.len() == 1 => {
-                        if matches!(
-                            arena.get(arguments[0])?,
-                            AstNode::ListLiteral(_) | AstNode::Literal(LiteralValue::List(_))
-                        ) {
-                            self.buffer.push_str("CARDINALITY(");
-                            self.emit_expression(arena, arguments[0], false)?;
-                            self.buffer.push(')');
-                            return Ok(());
-                        }
+                        return self.emit_size(arena, arguments[0]);
                     }
                     _ => {}
                 }
@@ -1524,6 +1816,178 @@ impl SqlPgqEmitter {
         Ok(())
     }
 
+    fn emit_left_right(
+        &mut self,
+        arena: &QueryAstArena,
+        lower_name: &str,
+        arguments: &[NodeHandle],
+    ) -> Result<()> {
+        let [value, length] = arguments else {
+            return Err(Error::EmissionError(format!(
+                "Function '{lower_name}' expects 2 arguments, got {}",
+                arguments.len()
+            )));
+        };
+        if let AstNode::Literal(lit) = arena.get(*length)? {
+            let negative = match lit {
+                LiteralValue::Int64(value) => *value < 0,
+                LiteralValue::Float64(value) => *value < 0.0,
+                _ => false,
+            };
+            if negative {
+                return Err(Error::EmissionError(format!(
+                    "Function '{lower_name}' length cannot be negative"
+                )));
+            }
+        }
+        let value_sql = self.render_expression_to_string(arena, *value)?;
+        let length_sql = self.render_expression_to_string(arena, *length)?;
+        let dynamic_guard = !matches!(
+            arena.get(*length)?,
+            AstNode::Literal(
+                LiteralValue::Int64(_)
+                    | LiteralValue::Float64(_)
+                    | LiteralValue::Null
+                    | LiteralValue::Bool(_)
+            )
+        );
+        let function = if lower_name == "left" {
+            "LEFT"
+        } else {
+            "RIGHT"
+        };
+        if self.is_duckpgq() {
+            if dynamic_guard {
+                self.buffer.push_str(&format!(
+                    "CASE WHEN ({length_sql}) < 0 THEN error('negative length') ELSE {function}({value_sql}, {length_sql}) END"
+                ));
+            } else {
+                self.buffer
+                    .push_str(&format!("{function}({value_sql}, {length_sql})"));
+            }
+            return Ok(());
+        }
+        if dynamic_guard {
+            self.buffer.push_str(&format!(
+                "CASE WHEN CAST(({length_sql}) AS INTEGER) < 0 THEN CAST(CAST(({length_sql}) AS INTEGER) / 0 AS TEXT) ELSE {function}({value_sql}, CAST(({length_sql}) AS INTEGER)) END"
+            ));
+        } else {
+            // PostgreSQL has only LEFT/RIGHT(text, integer); an integer literal
+            // binds as BIGINT (int8) and resolves to no overload.
+            self.buffer.push_str(&format!(
+                "{function}({value_sql}, CAST({length_sql} AS INTEGER))"
+            ));
+        }
+        Ok(())
+    }
+
+    fn emit_size(&mut self, arena: &QueryAstArena, operand: NodeHandle) -> Result<()> {
+        let node = arena.get(operand)?;
+        match node {
+            AstNode::ListLiteral(items) => {
+                if items.is_empty() {
+                    self.buffer.push_str("CAST(0 AS BIGINT)");
+                    return Ok(());
+                }
+                self.buffer.push_str("CARDINALITY(");
+                self.emit_expression(arena, operand, false)?;
+                self.buffer.push(')');
+                return Ok(());
+            }
+            AstNode::Literal(LiteralValue::List(items)) => {
+                self.buffer
+                    .push_str(&format!("CAST({} AS BIGINT)", items.len()));
+                return Ok(());
+            }
+            AstNode::Literal(LiteralValue::Null) => {
+                self.buffer.push_str("CAST(NULL AS BIGINT)");
+                return Ok(());
+            }
+            AstNode::Literal(LiteralValue::String(_)) => {
+                self.buffer.push_str("LENGTH(CAST((");
+                self.emit_expression(arena, operand, false)?;
+                self.buffer.push_str(") AS TEXT))");
+                return Ok(());
+            }
+            AstNode::Literal(
+                LiteralValue::Map(_)
+                | LiteralValue::Int64(_)
+                | LiteralValue::Float64(_)
+                | LiteralValue::Bool(_)
+                | LiteralValue::ParameterRef(_)
+                | LiteralValue::Date(_)
+                | LiteralValue::DateTime(_)
+                | LiteralValue::LocalDateTime(_)
+                | LiteralValue::Time(_)
+                | LiteralValue::LocalTime(_)
+                | LiteralValue::Duration(_)
+                | LiteralValue::Point2D { .. }
+                | LiteralValue::Point3D { .. },
+            ) => {
+                return Err(Error::EmissionError(
+                    "Function 'size' expects a list or string operand; map and other scalar literals are not supported on SQL/PGQ or DuckPGQ"
+                        .to_string(),
+                ));
+            }
+            AstNode::Parameter(name) => {
+                let name = name.clone();
+                if self.is_duckpgq() {
+                    let expr = format!("${name}");
+                    self.buffer.push_str(&self.duck_size_sql(&expr));
+                } else {
+                    self.buffer.push_str(&self.pg_parameter_size_sql(&name));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let expression = self.render_expression_to_string(arena, operand)?;
+        if self.is_duckpgq() {
+            self.buffer.push_str(&self.duck_size_sql(&expression));
+        } else {
+            let safe_array = format!(
+                "CASE WHEN jsonb_typeof(to_jsonb(({expression}))) = 'array' THEN to_jsonb(({expression})) ELSE CAST(NULL AS JSONB) END"
+            );
+            self.buffer.push_str(&format!(
+                "CASE WHEN ({expression}) IS NULL THEN CAST(NULL AS BIGINT) \
+                 WHEN jsonb_typeof(to_jsonb(({expression}))) = 'array' THEN CAST(jsonb_array_length({safe_array}) AS BIGINT) \
+                 WHEN jsonb_typeof(to_jsonb(({expression}))) = 'string' THEN CAST(LENGTH(CAST(({expression}) AS TEXT)) AS BIGINT) \
+                 ELSE CAST(NULL AS BIGINT) END"
+            ));
+        }
+        Ok(())
+    }
+
+    fn duck_size_sql(&self, expression: &str) -> String {
+        format!(
+            "CASE WHEN ({expression}) IS NULL THEN CAST(NULL AS BIGINT) \
+             WHEN json_type(to_json(({expression}))) = 'ARRAY' THEN CAST(json_array_length(to_json(({expression}))) AS BIGINT) \
+             WHEN json_type(to_json(({expression}))) = 'VARCHAR' THEN CAST(LENGTH(CAST(({expression}) AS VARCHAR)) AS BIGINT) \
+             ELSE CAST(NULL AS BIGINT) END"
+        )
+    }
+
+    fn pg_parameter_size_sql(&self, name: &str) -> String {
+        let element_text = format!("CAST((ARRAY[${name}])[1] AS TEXT)");
+        let array_value = pg_safe_cast_sql(&element_text, "text[]", "text[]");
+        let parsed_length = format!("array_length({array_value}, 1)");
+        let nested_json = format!("CAST(translate({element_text}, '{{}}', '[]') AS jsonb)");
+        let array_size = format!(
+            "CASE WHEN left({element_text}, 1) = '{{' AND pg_input_is_valid({element_text}, 'text[]') \
+             THEN CAST(CASE WHEN {parsed_length} IS NOT NULL THEN {parsed_length} \
+                  WHEN {element_text} ~ '^[{{}},]+$' AND pg_input_is_valid(translate({element_text}, '{{}}', '[]'), 'jsonb') \
+                  THEN jsonb_array_length({nested_json}) \
+                  ELSE 0 END AS BIGINT) \
+             ELSE CAST(LENGTH({element_text}) AS BIGINT) END"
+        );
+        format!(
+            "CASE WHEN array_ndims(ARRAY[${name}]) > 1 THEN CAST(array_length(ARRAY[${name}], 2) AS BIGINT) \
+             WHEN (ARRAY[${name}])[1] IS NULL THEN CAST(NULL AS BIGINT) \
+             WHEN pg_typeof(ARRAY[${name}]) = 'text[]'::regtype THEN {array_size} \
+             ELSE CAST(NULL AS BIGINT) END"
+        )
+    }
+
     fn emit_type_cast(
         &mut self,
         arena: &QueryAstArena,
@@ -1537,6 +2001,13 @@ impl SqlPgqEmitter {
                 arguments.len()
             )));
         };
+        if matches!(
+            lower_name,
+            "tointeger" | "to_integer" | "tofloat" | "to_float"
+        ) && let AstNode::Literal(literal) = arena.get(*arg)?
+        {
+            return self.emit_numeric_literal(literal, lower_name);
+        }
         if !self.is_duckpgq()
             && matches!(
                 lower_name,
@@ -1544,6 +2015,14 @@ impl SqlPgqEmitter {
             )
         {
             return self.emit_pg_numeric_conversion(arena, *arg, lower_name);
+        }
+        if self.is_duckpgq()
+            && matches!(
+                lower_name,
+                "tointeger" | "to_integer" | "tofloat" | "to_float"
+            )
+        {
+            return self.emit_duckpgq_numeric_conversion(arena, *arg, lower_name);
         }
         let target_type = match lower_name {
             "tostring" | "to_string" => "TEXT",
@@ -1557,6 +2036,76 @@ impl SqlPgqEmitter {
         self.buffer.push_str(" AS ");
         self.buffer.push_str(target_type);
         self.buffer.push(')');
+        Ok(())
+    }
+
+    fn emit_numeric_literal(&mut self, literal: &LiteralValue, lower_name: &str) -> Result<()> {
+        let float_type = if self.is_duckpgq() {
+            "DOUBLE"
+        } else {
+            "DOUBLE PRECISION"
+        };
+        if matches!(lower_name, "tointeger" | "to_integer") {
+            let sql = match literal {
+                LiteralValue::Bool(value) => {
+                    format!("CAST({} AS BIGINT)", if *value { 1 } else { 0 })
+                }
+                LiteralValue::Int64(value) => format!("CAST({value} AS BIGINT)"),
+                LiteralValue::Float64(value) => {
+                    format!("CAST({} AS BIGINT)", saturating_trunc_to_i64(*value))
+                }
+                LiteralValue::String(value) => match parse_cypher_integer_string(value) {
+                    CypherIntegerString::Invalid => "CAST(NULL AS BIGINT)".to_string(),
+                    CypherIntegerString::Value(parsed) => format!("CAST({parsed} AS BIGINT)"),
+                    CypherIntegerString::OutOfRange if self.is_duckpgq() => {
+                        "error('integer value out of range')".to_string()
+                    }
+                    CypherIntegerString::OutOfRange => {
+                        format!("CAST({} AS BIGINT)", sql_string_literal(value))
+                    }
+                },
+                _ => "CAST(NULL AS BIGINT)".to_string(),
+            };
+            self.buffer.push_str(&sql);
+            return Ok(());
+        }
+        let sql = match literal {
+            LiteralValue::Int64(value) => format!("CAST({value} AS {float_type})"),
+            LiteralValue::Float64(value) => {
+                if value.is_nan() {
+                    format!("CAST('NaN' AS {float_type})")
+                } else if value.is_infinite() {
+                    let token = if value.is_sign_negative() {
+                        "-Infinity"
+                    } else {
+                        "Infinity"
+                    };
+                    format!("CAST('{token}' AS {float_type})")
+                } else {
+                    format!("CAST({value:?} AS {float_type})")
+                }
+            }
+            LiteralValue::String(value) => match parse_cypher_float_string(value) {
+                Some(parsed) if parsed.is_nan() => format!("CAST('NaN' AS {float_type})"),
+                Some(parsed) if parsed.is_infinite() => {
+                    let token = if parsed.is_sign_negative() {
+                        "-Infinity"
+                    } else {
+                        "Infinity"
+                    };
+                    format!("CAST('{token}' AS {float_type})")
+                }
+                Some(parsed) => {
+                    format!(
+                        "CAST({} AS {float_type})",
+                        sql_string_literal(&format!("{parsed:?}"))
+                    )
+                }
+                None => format!("CAST(NULL AS {float_type})"),
+            },
+            _ => format!("CAST(NULL AS {float_type})"),
+        };
+        self.buffer.push_str(&sql);
         Ok(())
     }
 
@@ -1585,49 +2134,153 @@ impl SqlPgqEmitter {
         arg: NodeHandle,
         lower_name: &str,
     ) -> Result<()> {
-        let expr = self.render_expression_to_string(arena, arg)?;
-        let text = format!("CAST(({expr}) AS TEXT)");
+        let arg_node = arena.get(arg)?;
+        if let AstNode::Parameter(name) = arg_node {
+            let expression = format!("(ARRAY[${name}])[1]");
+            let sql = self.pg_numeric_sql(&expression, lower_name);
+            self.buffer.push_str(&sql);
+            return Ok(());
+        }
+        let expression = self.render_expression_to_string(arena, arg)?;
+        if matches!(lower_name, "tointeger" | "to_integer")
+            && is_static_boolean_expression(arg_node)
+        {
+            self.buffer.push_str(&format!(
+                "CASE WHEN ({expression}) IS NULL THEN CAST(NULL AS BIGINT) WHEN CAST(({expression}) AS TEXT) = 'true' THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END"
+            ));
+            return Ok(());
+        }
+        let sql = self.pg_numeric_sql(&expression, lower_name);
+        self.buffer.push_str(&sql);
+        Ok(())
+    }
+
+    fn pg_numeric_sql(&self, expression: &str, lower_name: &str) -> String {
+        let integer_types = "'smallint'::regtype, 'integer'::regtype, 'bigint'::regtype";
+        let float_types = "'real'::regtype, 'double precision'::regtype";
+        let text_types = PG_TEXT_TYPES;
+        let text = format!("CAST(({expression}) AS TEXT)");
         if matches!(lower_name, "tointeger" | "to_integer") {
-            self.buffer.push_str("CASE WHEN ");
-            self.buffer.push_str(&text);
-            self.buffer.push_str(" IS NULL THEN NULL WHEN ");
-            self.buffer.push_str(&text);
-            self.buffer.push_str(" ~ '^[+-]?[0-9]+$' THEN CAST(");
-            self.buffer.push_str(&text);
-            self.buffer.push_str(" AS BIGINT) WHEN ");
-            self.buffer.push_str(&text);
-            self.buffer
-                .push_str(" ~ '^[+-]?([0-9]+\\.[0-9]*|\\.[0-9]+)$' THEN CAST(TRUNC(CAST(");
-            self.buffer.push_str(&text);
-            self.buffer
-                .push_str(" AS DOUBLE PRECISION)) AS BIGINT) ELSE NULL END");
-        } else {
-            self.buffer.push_str("CASE WHEN ");
-            self.buffer.push_str(&text);
-            self.buffer.push_str(" IS NULL THEN NULL WHEN ");
-            self.buffer.push_str(&text);
-            self.buffer.push_str(
-                " ~ '^([+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?|NaN|[+-]?Infinity)$' THEN CAST(",
+            let integer = pg_safe_cast_sql(&text, "bigint", "BIGINT");
+            let double = pg_double_to_int_sql(
+                &pg_safe_cast_sql(&text, "double precision", "DOUBLE PRECISION"),
+                &text,
             );
-            self.buffer.push_str(&text);
-            self.buffer.push_str(" AS DOUBLE PRECISION) ELSE NULL END");
+            let numeric = pg_numeric_to_int_sql(&pg_safe_cast_sql(&text, "numeric", "NUMERIC"));
+            let text_conversion = pg_text_to_int_sql(expression);
+            format!(
+                "CASE WHEN ({expression}) IS NULL THEN CAST(NULL AS BIGINT) \
+                 WHEN pg_typeof(({expression})) IN ({text_types}) THEN {text_conversion} \
+                 WHEN pg_typeof(({expression})) = 'numeric'::regtype THEN {numeric} \
+                 WHEN pg_typeof(({expression})) IN ({float_types}) THEN {double} \
+                 WHEN pg_typeof(({expression})) IN ({integer_types}) THEN {integer} \
+                 WHEN pg_typeof(({expression})) = 'boolean'::regtype THEN CASE WHEN CAST(({expression}) AS TEXT) = 'true' THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END \
+                 ELSE CAST(NULL AS BIGINT) END"
+            )
+        } else {
+            let double = pg_safe_cast_sql(&text, "double precision", "DOUBLE PRECISION");
+            let numeric =
+                pg_numeric_to_float_sql(&pg_safe_cast_sql(&text, "numeric", "NUMERIC"), &text);
+            let text_conversion = pg_text_to_float_sql(expression);
+            format!(
+                "CASE WHEN ({expression}) IS NULL THEN CAST(NULL AS DOUBLE PRECISION) \
+                 WHEN pg_typeof(({expression})) IN ({text_types}) THEN {text_conversion} \
+                 WHEN pg_typeof(({expression})) = 'numeric'::regtype THEN {numeric} \
+                 WHEN pg_typeof(({expression})) IN ({integer_types}, {float_types}) THEN {double} \
+                 WHEN pg_typeof(({expression})) = 'boolean'::regtype THEN CAST(NULL AS DOUBLE PRECISION) \
+                 ELSE CAST(NULL AS DOUBLE PRECISION) END"
+            )
+        }
+    }
+
+    fn emit_duckpgq_numeric_conversion(
+        &mut self,
+        arena: &QueryAstArena,
+        arg: NodeHandle,
+        lower_name: &str,
+    ) -> Result<()> {
+        let expr = self.render_expression_to_string(arena, arg)?;
+        let value = format!("({expr})");
+        if matches!(lower_name, "tointeger" | "to_integer") {
+            let clamped = duck_double_to_int_sql("dv");
+            let text_conversion = duck_text_to_int_case_sql();
+            self.buffer.push_str(&format!(
+                "(SELECT CASE WHEN v IS NULL THEN NULL \
+                 WHEN typeof(v) = 'VARCHAR' OR typeof(v) LIKE 'DECIMAL%' THEN {text_conversion} \
+                 WHEN typeof(v) = 'BOOLEAN' OR typeof(v) LIKE '%INT%' THEN TRY_CAST(v AS BIGINT) \
+                 WHEN typeof(v) IN ('FLOAT', 'DOUBLE') THEN {clamped} \
+                 ELSE NULL END \
+                 FROM (SELECT v, CAST(v AS VARCHAR) AS t, TRY_CAST(t AS DECIMAL(38,19)) AS d, TRY_CAST(v AS DOUBLE) AS dv, \
+                              CASE WHEN typeof(v) LIKE 'DECIMAL%' THEN CASE WHEN left(t, 1) = '-' THEN CAST(-9223372036854775808 AS BIGINT) ELSE CAST(9223372036854775807 AS BIGINT) END ELSE NULL END AS sat \
+                       FROM (SELECT {value} AS v) q1) q0)"
+            ));
+        } else {
+            let text_conversion = duck_text_to_float_sql(&expr);
+            self.buffer.push_str(&format!(
+                "CASE WHEN {value} IS NULL THEN CAST(NULL AS DOUBLE) \
+                 WHEN typeof({value}) = 'VARCHAR' THEN {text_conversion} \
+                 WHEN typeof({value}) = 'BOOLEAN' THEN CAST(NULL AS DOUBLE) \
+                 WHEN typeof({value}) LIKE '%INT%' OR typeof({value}) IN ('FLOAT', 'DOUBLE') OR typeof({value}) LIKE 'DECIMAL%' THEN TRY_CAST({value} AS DOUBLE) \
+                 ELSE CAST(NULL AS DOUBLE) END"
+            ));
         }
         Ok(())
     }
 
-    fn emit_pg_round(&mut self, arena: &QueryAstArena, arguments: &[NodeHandle]) -> Result<()> {
+    fn emit_two_arg_round(
+        &mut self,
+        arena: &QueryAstArena,
+        arguments: &[NodeHandle],
+    ) -> Result<()> {
         let [value, precision] = arguments else {
             return Err(Error::EmissionError(format!(
                 "Function 'round' expects 1 or 2 arguments, got {}",
                 arguments.len()
             )));
         };
-        // PostgreSQL 2-arg ROUND only accepts (NUMERIC, INTEGER).
-        self.buffer.push_str("ROUND(CAST(");
-        self.emit_expression(arena, *value, false)?;
-        self.buffer.push_str(" AS NUMERIC), CAST(");
-        self.emit_expression(arena, *precision, false)?;
-        self.buffer.push_str(" AS INTEGER))");
+        if let AstNode::Literal(lit) = arena.get(*precision)? {
+            let negative = match lit {
+                LiteralValue::Int64(value) => *value < 0,
+                LiteralValue::Float64(value) => *value < 0.0,
+                _ => false,
+            };
+            if negative {
+                return Err(Error::EmissionError(
+                    "Function 'round' precision cannot be negative".to_string(),
+                ));
+            }
+        }
+        let dynamic_guard = !matches!(
+            arena.get(*precision)?,
+            AstNode::Literal(
+                LiteralValue::Int64(_)
+                    | LiteralValue::Float64(_)
+                    | LiteralValue::Null
+                    | LiteralValue::Bool(_)
+            )
+        );
+        let value_sql = self.render_expression_to_string(arena, *value)?;
+        let precision_sql = self.render_expression_to_string(arena, *precision)?;
+        if self.is_duckpgq() {
+            if dynamic_guard {
+                self.buffer.push_str(&format!(
+                    "CASE WHEN ({precision_sql}) < 0 THEN error('negative precision') ELSE ROUND({value_sql}, {precision_sql}) END"
+                ));
+            } else {
+                self.buffer
+                    .push_str(&format!("ROUND({value_sql}, {precision_sql})"));
+            }
+            return Ok(());
+        }
+        if dynamic_guard {
+            self.buffer.push_str(&format!(
+                "CASE WHEN CAST(({precision_sql}) AS INTEGER) < 0 THEN CAST(CAST(({precision_sql}) AS INTEGER) / 0 AS DOUBLE PRECISION) ELSE CAST(ROUND(CAST({value_sql} AS NUMERIC), CAST(({precision_sql}) AS INTEGER)) AS DOUBLE PRECISION) END"
+            ));
+        } else {
+            self.buffer.push_str(&format!(
+                "CAST(ROUND(CAST({value_sql} AS NUMERIC), CAST({precision_sql} AS INTEGER)) AS DOUBLE PRECISION)"
+            ));
+        }
         Ok(())
     }
 
@@ -1746,6 +2399,66 @@ impl SqlPgqEmitter {
             }
             return Ok(());
         }
+        // Model fields lower a Python list literal (including an empty one) as
+        // LiteralValue::List rather than AstNode::ListLiteral. Treat it the
+        // same way so `not_in([])` becomes TRUE and non-empty lists inline.
+        if let AstNode::Literal(LiteralValue::List(items)) = arena.get(right)? {
+            if items.is_empty() {
+                self.buffer.push_str(if negated { "TRUE" } else { "FALSE" });
+                return Ok(());
+            }
+            if nested {
+                self.buffer.push('(');
+            }
+            self.emit_expression(arena, left, true)?;
+            self.buffer
+                .push_str(if negated { " NOT IN (" } else { " IN (" });
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    self.buffer.push_str(", ");
+                }
+                self.emit_literal_value_operand(item)?;
+            }
+            self.buffer.push(')');
+            if nested {
+                self.buffer.push(')');
+            }
+            return Ok(());
+        }
+        if matches!(arena.get(right)?, AstNode::Literal(LiteralValue::Null)) {
+            if nested {
+                self.buffer.push('(');
+            }
+            self.buffer.push_str("NULL");
+            if nested {
+                self.buffer.push(')');
+            }
+            return Ok(());
+        }
+
+        if self.is_duckpgq() {
+            // DuckDB evaluates `x <> ALL(NULL)` as TRUE and `x = ANY(NULL)`
+            // as FALSE; guard a null RHS so membership against NULL yields
+            // NULL like the Cypher engines and PostgreSQL.
+            let left_sql = self.render_expression_to_string(arena, left)?;
+            let right_sql = self.render_expression_to_string(arena, right)?;
+            if nested {
+                self.buffer.push('(');
+            }
+            self.buffer.push_str("CASE WHEN (");
+            self.buffer.push_str(&right_sql);
+            self.buffer.push_str(") IS NULL THEN NULL ELSE ");
+            self.buffer.push_str(&left_sql);
+            self.buffer
+                .push_str(if negated { " <> ALL(" } else { " = ANY(" });
+            self.buffer.push_str(&right_sql);
+            self.buffer.push(')');
+            self.buffer.push_str(" END");
+            if nested {
+                self.buffer.push(')');
+            }
+            return Ok(());
+        }
 
         if nested {
             self.buffer.push('(');
@@ -1758,6 +2471,41 @@ impl SqlPgqEmitter {
         if nested {
             self.buffer.push(')');
         }
+        Ok(())
+    }
+
+    /// Emits one `LiteralValue` list element as an operand (typed literals and
+    /// non-finite floats inline, other values as generated parameters).
+    fn emit_literal_value_operand(&mut self, lit: &LiteralValue) -> Result<()> {
+        if self.emit_typed_literal(lit)? {
+            return Ok(());
+        }
+        if let LiteralValue::Float64(value) = lit
+            && !value.is_finite()
+        {
+            let token = if value.is_nan() {
+                "NaN"
+            } else if value.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            };
+            let sql_type = match self.flavor {
+                SqlPgqFlavor::Postgres => "DOUBLE PRECISION",
+                SqlPgqFlavor::DuckPgq => "DOUBLE",
+            };
+            self.buffer.push_str("CAST('");
+            self.buffer.push_str(token);
+            self.buffer.push_str("' AS ");
+            self.buffer.push_str(sql_type);
+            self.buffer.push(')');
+            return Ok(());
+        }
+        let param_name = crate::emitters::generated_param_name(self.param_counter);
+        self.param_counter += 1;
+        self.buffer.push('$');
+        self.buffer.push_str(&param_name);
+        self.parameters.insert(param_name, lit.clone());
         Ok(())
     }
 
@@ -2141,45 +2889,37 @@ impl SqlPgqEmitter {
                 ),
             });
         }
+        if self.is_duckpgq() && (min_hops.is_some() || max_hops.is_some()) {
+            let effective_min = min_hops.unwrap_or(1);
+            let quantifier = format!(
+                "{{{},{}}}",
+                min_hops
+                    .map(|min| min.to_string())
+                    .unwrap_or_else(|| "1".to_string()),
+                max_hops.map(|max| max.to_string()).unwrap_or_default()
+            );
+            if effective_min == 0 || max_hops == Some(0) {
+                return Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: format!(
+                        "Zero-hop variable-length path quantifier ('{quantifier}') - DuckPGQ element pattern quantifiers omit the 0-hop self match instead of returning it; match the zero-hop node separately or use hops(1, 1)"
+                    ),
+                });
+            }
+            let allows_multiple_hops = match max_hops {
+                Some(max) => max > 1 || effective_min > 1,
+                None => effective_min > 1,
+            };
+            if allows_multiple_hops {
+                return Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: format!(
+                        "Multi-hop variable-length path quantifier ('{quantifier}') - DuckPGQ element pattern quantifiers return deduplicated reachable endpoints instead of one row per path, which differs from Cypher trail semantics; write the hops explicitly as single-hop relationships or use hops(1, 1)"
+                    ),
+                });
+            }
+        }
         Ok(())
-    }
-
-    /// Rejects an inline property map on a DuckPGQ quantified edge whose bounds
-    /// allow more than one hop.
-    ///
-    /// DuckPGQ accepts the element declaration itself, but it rejects a property
-    /// reference to an element variable declared inside a quantified edge above
-    /// one hop with `Referenced table "..." not found`. Refusing the shape here
-    /// reports a coded compile error instead of an engine `BinderException`.
-    /// Map-less quantified edges and a `{1,1}` bound stay allowed.
-    fn validate_duckpgq_quantified_edge_map(
-        &self,
-        min_hops: Option<u32>,
-        max_hops: Option<u32>,
-    ) -> Result<()> {
-        if !self.is_duckpgq() {
-            return Ok(());
-        }
-        let allows_multiple_hops = match max_hops {
-            Some(max) => max > 1,
-            None => min_hops.is_some(),
-        };
-        if !allows_multiple_hops {
-            return Ok(());
-        }
-        let quantifier = format!(
-            "{{{},{}}}",
-            min_hops
-                .map(|min| min.to_string())
-                .unwrap_or_else(|| "1".to_string()),
-            max_hops.map(|max| max.to_string()).unwrap_or_default()
-        );
-        Err(Error::UnsupportedFeature {
-            dialect: self.dialect_name.clone(),
-            feature: format!(
-                "Quantified edge with an inline property map ('{quantifier}') - DuckPGQ rejects a property reference to an element variable declared inside a quantified edge above one hop; filter the edge with a separate MATCH ... WHERE, or use a single hop"
-            ),
-        })
     }
 
     fn validate_edge_pattern(&self, arena: &QueryAstArena, edge_handle: NodeHandle) -> Result<()> {
@@ -3135,7 +3875,17 @@ impl AstVisitor for SqlPgqEmitter {
                 self.buffer.push_str(&format!(" OFFSET {skip}"));
             }
 
-            let columns = ColumnMeta::from_projections(arena, &projections_list);
+            let columns = projections_list
+                .iter()
+                .enumerate()
+                .map(|(idx, proj)| {
+                    let name = disambiguated[idx].name.clone();
+                    ColumnMeta {
+                        alias: proj.alias.as_ref().map(|_| name.clone()),
+                        name,
+                    }
+                })
+                .collect();
 
             Ok(CompiledQuery::with_columns(
                 std::mem::take(&mut self.buffer),
@@ -4480,18 +5230,74 @@ mod tests {
         let (arena, root) = builder.build();
 
         let pg = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
-        assert_eq!(
-            pg.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (CAST(\"p\".\"age\" AS TEXT) AS \"s\", CASE WHEN CAST((\"p\".\"age_str\") AS TEXT) IS NULL THEN NULL WHEN CAST((\"p\".\"age_str\") AS TEXT) ~ '^[+-]?[0-9]+$' THEN CAST(CAST((\"p\".\"age_str\") AS TEXT) AS BIGINT) WHEN CAST((\"p\".\"age_str\") AS TEXT) ~ '^[+-]?([0-9]+\\.[0-9]*|\\.[0-9]+)$' THEN CAST(TRUNC(CAST(CAST((\"p\".\"age_str\") AS TEXT) AS DOUBLE PRECISION)) AS BIGINT) ELSE NULL END AS \"i\", CASE WHEN CAST((\"p\".\"age\") AS TEXT) IS NULL THEN NULL WHEN CAST((\"p\".\"age\") AS TEXT) ~ '^([+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?|NaN|[+-]?Infinity)$' THEN CAST(CAST((\"p\".\"age\") AS TEXT) AS DOUBLE PRECISION) ELSE NULL END AS \"f\", CAST($__v0 AS BOOLEAN) AS \"b\"))"
+        assert!(
+            pg.statement
+                .contains("CAST(\"p\".\"age\" AS TEXT) AS \"s\""),
+            "{}",
+            pg.statement
+        );
+        assert!(
+            pg.statement
+                .contains("pg_typeof((\"p\".\"age_str\")) IN ('smallint'::regtype"),
+            "{}",
+            pg.statement
+        );
+        assert!(
+            pg.statement
+                .contains("pg_input_is_valid((CAST((\"p\".\"age_str\") AS TEXT)), 'numeric')"),
+            "{}",
+            pg.statement
+        );
+        assert!(
+            pg.statement.contains("9223372036854775808::numeric"),
+            "{}",
+            pg.statement
+        );
+        assert!(
+            pg.statement
+                .contains("pg_input_is_valid((CAST((\"p\".\"age\") AS TEXT)), 'double precision')"),
+            "{}",
+            pg.statement
+        );
+        assert!(
+            pg.statement.contains("CAST($__v0 AS BOOLEAN) AS \"b\""),
+            "{}",
+            pg.statement
         );
 
         let duck = SqlPgqEmitter::new("g")
             .for_duckpgq()
             .visit_query(&arena, root)
             .unwrap();
-        assert_eq!(
-            duck.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (CAST(\"p\".\"age\" AS TEXT) AS \"s\", CAST(\"p\".\"age_str\" AS BIGINT) AS \"i\", CAST(\"p\".\"age\" AS DOUBLE PRECISION) AS \"f\", CAST($__v0 AS BOOLEAN) AS \"b\"))"
+        assert!(
+            duck.statement
+                .contains("CAST(\"p\".\"age\" AS TEXT) AS \"s\""),
+            "{}",
+            duck.statement
+        );
+        assert!(
+            duck.statement
+                .contains("WHEN typeof(v) = 'VARCHAR' OR typeof(v) LIKE 'DECIMAL%'"),
+            "{}",
+            duck.statement
+        );
+        assert!(
+            duck.statement.contains(
+                "FROM (SELECT v, CAST(v AS VARCHAR) AS t, TRY_CAST(t AS DECIMAL(38,19)) AS d, TRY_CAST(v AS DOUBLE) AS dv, "
+            ),
+            "{}",
+            duck.statement
+        );
+        assert!(
+            duck.statement
+                .contains("TRY_CAST((\"p\".\"age\") AS DOUBLE)"),
+            "{}",
+            duck.statement
+        );
+        assert!(
+            duck.statement.contains("CAST($__v0 AS BOOLEAN) AS \"b\""),
+            "{}",
+            duck.statement
         );
     }
 
@@ -4554,7 +5360,7 @@ mod tests {
         let pg = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
         assert_eq!(
             pg.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (ROUND(CAST(\"p\".\"score\" AS NUMERIC), CAST($__v0 AS INTEGER)) AS \"r2\", CAST(ROUND(CAST(\"p\".\"score\" AS NUMERIC)) AS DOUBLE PRECISION) AS \"r1\"))"
+            "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (CAST(ROUND(CAST(\"p\".\"score\" AS NUMERIC), CAST($__v0 AS INTEGER)) AS DOUBLE PRECISION) AS \"r2\", CAST(ROUND(CAST(\"p\".\"score\" AS NUMERIC)) AS DOUBLE PRECISION) AS \"r1\"))"
         );
 
         let duck = SqlPgqEmitter::new("g")
@@ -4568,7 +5374,7 @@ mod tests {
     }
 
     #[test]
-    fn sql_pgq_rejects_bounded_quantifiers_while_duckpgq_emits_them() {
+    fn sql_pgq_and_duckpgq_reject_bounded_quantifiers() {
         let mut builder = QueryBuilder::new();
         builder
             .r#match()
@@ -4581,29 +5387,30 @@ mod tests {
             .field("b", "name", Some("b_name"));
         let (arena, root) = builder.build();
 
-        let err = SqlPgqEmitter::new("g")
-            .visit_query(&arena, root)
-            .unwrap_err();
-        match err {
-            Error::UnsupportedFeature { dialect, feature } => {
-                assert_eq!(dialect, "sql_pgq");
-                assert!(
-                    feature.contains("PostgreSQL 19 SQL/PGQ rejects element pattern quantifiers"),
-                    "Expected PostgreSQL 19 SQL/PGQ quantifier hint: {feature}"
-                );
+        for (mut emitter, expected_dialect, expected_message) in [
+            (
+                SqlPgqEmitter::new("g"),
+                "sql_pgq",
+                "PostgreSQL 19 SQL/PGQ rejects element pattern quantifiers",
+            ),
+            (
+                SqlPgqEmitter::new("g").for_duckpgq(),
+                "duck_pgq",
+                "Multi-hop variable-length path quantifier",
+            ),
+        ] {
+            let err = emitter.visit_query(&arena, root).unwrap_err();
+            match err {
+                Error::UnsupportedFeature { dialect, feature } => {
+                    assert_eq!(dialect, expected_dialect);
+                    assert!(
+                        feature.contains(expected_message),
+                        "Expected {expected_message:?} in {feature:?}"
+                    );
+                }
+                other => panic!("Expected UnsupportedFeature, got {other:?}"),
             }
-            other => panic!("Expected UnsupportedFeature, got {other:?}"),
         }
-
-        let duck = SqlPgqEmitter::new("g")
-            .for_duckpgq()
-            .visit_query(&arena, root)
-            .unwrap();
-        assert!(
-            duck.statement.contains("-[\"r\" IS \"KNOWS\"]->{1,2}"),
-            "DuckPGQ must keep bounded quantifiers: {}",
-            duck.statement
-        );
     }
 
     #[test]
@@ -4787,15 +5594,15 @@ mod tests {
                     Error::UnsupportedFeature { dialect, feature } => {
                         assert_eq!(dialect, "duck_pgq");
                         assert!(
-                            feature.contains("Quantified edge with an inline property map"),
-                            "feature must name the shape: {feature}"
+                            feature.contains("Multi-hop variable-length path quantifier"),
+                            "feature must name the multi-hop restriction: {feature}"
                         );
                         assert!(
                             feature.contains("DuckPGQ"),
                             "feature must name the engine: {feature}"
                         );
                         assert!(
-                            feature.contains("MATCH ... WHERE") && feature.contains("single hop"),
+                            feature.contains("hops(1, 1)"),
                             "feature must name a workaround: {feature}"
                         );
                     }
@@ -4807,7 +5614,7 @@ mod tests {
 
     #[test]
     fn duck_pgq_allows_map_less_and_single_hop_quantified_edges() {
-        // A map-less quantified edge stays allowed, anonymous or user-named.
+        // A map-less multi-hop quantified edge is refused for the same reason.
         for variable in [None, Some("e0")] {
             let mut builder = QueryBuilder::new();
             builder
@@ -4817,20 +5624,14 @@ mod tests {
                 .node(Some("b"), vec!["Person"])
                 .field("a", "name", Some("a_name"));
             let (arena, root) = builder.build();
-            let compiled = SqlPgqEmitter::new("g")
+            let error = SqlPgqEmitter::new("g")
                 .for_duckpgq()
                 .visit_query(&arena, root)
-                .unwrap();
-            assert!(
-                compiled.statement.contains("]->{1,2} "),
-                "map-less quantified edge must stay allowed: {}",
-                compiled.statement
-            );
-            assert!(
-                !compiled.statement.contains(" WHERE "),
-                "map-less quantified edge must not gain a predicate: {}",
-                compiled.statement
-            );
+                .unwrap_err();
+            assert!(matches!(
+                error.code(),
+                crate::error::ErrorCode::UnsupportedFeature
+            ));
         }
 
         // A `{1,1}` bound with an inline map stays allowed, anonymous or user-named.

@@ -3,10 +3,10 @@
 Covers:
 - BH-01: 0-based ``fn.substring`` offset translation on ``sql_pgq`` and ``duckpgq``.
 - BH-03: ``fn.split`` emitting ``STRING_TO_ARRAY`` on PostgreSQL vs ``STRING_SPLIT`` on DuckPGQ.
-- BH-04: ``fn.to_string`` / ``to_integer`` / ``to_float`` / ``to_boolean`` SQL ``CAST(...)``.
+- BH-04: ``fn.to_string`` / ``to_integer`` / ``to_float`` / ``to_boolean`` SQL conversion lowering.
 - BH-05: Compile-time ``UnsupportedFeature`` rejection for Cypher graph-introspection functions.
-- BH-06: 2-arg ``fn.round_`` emitting ``ROUND(CAST(x AS NUMERIC), CAST(n AS INTEGER))`` on PostgreSQL.
-- BH-08: Compile-time ``UnsupportedFeature`` rejection for unbounded ``hops(n, None)``.
+- BH-06: 2-arg ``fn.round_`` emitting ``CAST(ROUND(CAST(x AS NUMERIC), CAST(n AS INTEGER)) AS DOUBLE PRECISION)`` on PostgreSQL.
+- BH-08: Compile-time ``UnsupportedFeature`` rejection for unbounded ``hops(n, None)`` and DuckPGQ zero/multi-hop quantifiers.
 """
 
 from __future__ import annotations
@@ -121,11 +121,24 @@ def test_bh04_type_casts_emit_valid_sql_casts(dialect: str) -> None:
     if dialect == "sql_pgq":
         assert "TRUNC" in compiled.statement
         assert "CASE WHEN" in compiled.statement
-        assert 'ELSE NULL END AS "as_int"' in compiled.statement
-        assert 'ELSE NULL END AS "as_flt"' in compiled.statement
+        assert "pg_typeof(" in compiled.statement
+        assert "'boolean'::regtype" in compiled.statement
+        assert "[eE][+-]?[0-9]+)?$" in compiled.statement
+        assert "pg_input_is_valid(" in compiled.statement
+        assert "9223372036854775808::numeric" in compiled.statement
+        assert "CAST(9223372036854775807 AS BIGINT)" in compiled.statement
+        assert 'AS "as_int"' in compiled.statement
+        assert 'AS "as_flt"' in compiled.statement
     else:
-        assert 'CAST("p"."age_str" AS BIGINT) AS "as_int"' in compiled.statement
-        assert 'CAST("p"."age" AS DOUBLE PRECISION) AS "as_flt"' in compiled.statement
+        assert "WHEN typeof(v) = 'VARCHAR' OR typeof(v) LIKE 'DECIMAL%'" in compiled.statement
+        assert (
+            "FROM (SELECT v, CAST(v AS VARCHAR) AS t, TRY_CAST(t AS DECIMAL(38,19)) AS d, TRY_CAST(v AS DOUBLE) AS dv, "
+            in compiled.statement
+        )
+        assert "CAST(9223372036854775807 AS BIGINT)" in compiled.statement
+        assert "NOT BETWEEN -2147483647 AND 2147483648" in compiled.statement
+        assert 'WHEN typeof(("p"."age")) = \'VARCHAR\'' in compiled.statement
+        assert 'TRY_CAST(("p"."age") AS DOUBLE)' in compiled.statement
     assert 'CAST("p"."bool_str" AS BOOLEAN) AS "as_bool"' in compiled.statement
 
 
@@ -182,7 +195,10 @@ def test_bh06_two_arg_round_postgres_vs_duckpgq() -> None:
     query = Query.match(p).return_(r2=fn.round_(p.score, 1), r1=fn.round_(p.score))
 
     pg = query.compile("sql_pgq", graph_name=GRAPH_NAME)
-    assert 'ROUND(CAST("p"."score" AS NUMERIC), CAST($__v0 AS INTEGER)) AS "r2"' in pg.statement
+    assert (
+        'CAST(ROUND(CAST("p"."score" AS NUMERIC), CAST($__v0 AS INTEGER)) AS DOUBLE PRECISION) AS "r2"'
+        in pg.statement
+    )
     assert 'CAST(ROUND(CAST("p"."score" AS NUMERIC)) AS DOUBLE PRECISION) AS "r1"' in pg.statement
 
     duck = query.compile("duckpgq", graph_name=GRAPH_NAME)
@@ -202,30 +218,33 @@ def test_bh08_unbounded_hops_rejected(dialect: str, min_hops: int) -> None:
         query.compile(dialect, graph_name=GRAPH_NAME)
 
 
-def test_duckpgq_multi_hop_path_warns_about_the_table_change_crash() -> None:
+def test_duckpgq_rejects_zero_and_multi_hop_quantifiers() -> None:
     p1 = ZzBhB1Person.alias("p1")
     p2 = ZzBhB1Person.alias("p2")
     k = ZzBhB1Knows.alias("k")
 
-    for min_hops, max_hops, quantifier in ((1, 3, "{1,3}"), (2, 2, "{2,2}")):
+    for min_hops, max_hops, expected in (
+        (0, 1, "Zero-hop variable-length path quantifier"),
+        (1, 3, "Multi-hop variable-length path quantifier"),
+        (2, 2, "Multi-hop variable-length path quantifier"),
+    ):
         query = Query.match(p1).to(k).hops(min_hops, max_hops).node(p2).return_(a=p1.name)
-        with pytest.warns(UserWarning, match=r"duck_pgq.*crash.*fresh connection") as caught:
-            compiled = query.compile("duckpgq", graph_name=GRAPH_NAME)
-        messages = [str(item.message) for item in caught]
-        assert len(messages) == 1, messages
-        assert quantifier in messages[0]
-        assert "Recreate the property graph" in messages[0]
-        assert f"]->{quantifier} " in compiled.statement
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            with pytest.raises(VoyagerError, match=expected) as exc_info:
+                query.compile("duckpgq", graph_name=GRAPH_NAME)
+        assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+        assert not recorded
 
     single_hop = Query.match(p1).to(k).hops(1, 1).node(p2).return_(a=p1.name)
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always")
         compiled = single_hop.compile("duckpgq", graph_name=GRAPH_NAME)
-    assert not [item for item in recorded if "crash" in str(item.message).lower()]
+    assert not recorded
     assert "]->{1,1} " in compiled.statement
 
 
-def test_duckpgq_multi_hop_warning_only_on_successful_compile() -> None:
+def test_duckpgq_quantifier_rejection_through_spec() -> None:
     p1 = ZzBhB1Person.alias("p1")
     p2 = ZzBhB1Person.alias("p2")
     p3 = ZzBhB1Person.alias("p3")
@@ -233,44 +252,29 @@ def test_duckpgq_multi_hop_warning_only_on_successful_compile() -> None:
 
     bounded = Query.match(p1).to(k).hops(1, 3).node(p2).return_(a=p1.name)
     spec = bounded.to_spec_dict()
-    with pytest.warns(UserWarning, match=r"duck_pgq.*crash.*fresh connection") as caught:
-        from_spec = compile_query_from_spec(spec, "duckpgq", graph_name=GRAPH_NAME)
-    messages = [str(item.message) for item in caught]
-    assert len(messages) == 1, messages
-    assert "{1,3}" in messages[0]
-    assert "]->{1,3} " in from_spec["statement"]
+    with pytest.raises(VoyagerError, match="Multi-hop variable-length path quantifier") as exc_info:
+        compile_query_from_spec(spec, "duckpgq", graph_name=GRAPH_NAME)
+    assert exc_info.value.code == "UNSUPPORTED_FEATURE"
 
     unbounded = Query.match(p1).to(k).hops(1, "unbounded").node(p2).return_(a=p1.name)
-    with warnings.catch_warnings(record=True) as recorded:
-        warnings.simplefilter("always")
-        with pytest.raises(VoyagerError, match="Unbounded") as exc_info:
-            unbounded.compile("duckpgq", graph_name=GRAPH_NAME)
+    with pytest.raises(VoyagerError, match="Unbounded") as exc_info:
+        unbounded.compile("duckpgq", graph_name=GRAPH_NAME)
     assert exc_info.value.code == "UNSUPPORTED_FEATURE"
-    assert recorded == []
 
     unbounded_spec = unbounded.to_spec_dict()
-    with warnings.catch_warnings(record=True) as recorded:
-        warnings.simplefilter("always")
-        with pytest.raises(VoyagerError, match="Unbounded") as exc_info:
-            compile_query_from_spec(unbounded_spec, "duckpgq", graph_name=GRAPH_NAME)
+    with pytest.raises(VoyagerError, match="Unbounded") as exc_info:
+        compile_query_from_spec(unbounded_spec, "duckpgq", graph_name=GRAPH_NAME)
     assert exc_info.value.code == "UNSUPPORTED_FEATURE"
-    assert recorded == []
 
     optional = Query.match(p1).optional_match(p3).to(k).hops(1, 3).node(p2).return_(a=p1.name)
-    with warnings.catch_warnings(record=True) as recorded:
-        warnings.simplefilter("always")
-        with pytest.raises(VoyagerError, match="OPTIONAL MATCH") as exc_info:
-            optional.compile("duckpgq", graph_name=GRAPH_NAME)
+    with pytest.raises(VoyagerError, match="OPTIONAL MATCH") as exc_info:
+        optional.compile("duckpgq", graph_name=GRAPH_NAME)
     assert exc_info.value.code == "UNSUPPORTED_FEATURE"
-    assert recorded == []
 
     optional_spec = optional.to_spec_dict()
-    with warnings.catch_warnings(record=True) as recorded:
-        warnings.simplefilter("always")
-        with pytest.raises(VoyagerError, match="OPTIONAL MATCH") as exc_info:
-            compile_query_from_spec(optional_spec, "duckpgq", graph_name=GRAPH_NAME)
+    with pytest.raises(VoyagerError, match="OPTIONAL MATCH") as exc_info:
+        compile_query_from_spec(optional_spec, "duckpgq", graph_name=GRAPH_NAME)
     assert exc_info.value.code == "UNSUPPORTED_FEATURE"
-    assert recorded == []
 
 
 # ---------------------------------------------------------------------------

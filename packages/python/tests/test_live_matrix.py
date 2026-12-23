@@ -71,6 +71,7 @@ from voyager_ogm import (
     Relationship,
     SchemaManager,
     Session,
+    VoyagerError,
     case,
     fn,
     node,
@@ -1307,8 +1308,7 @@ class TestDuckDbLiveMatrix:
         res4 = session.execute(q4.compile("sql_pgq", graph_name="all_scenarios_graph"))
         assert len(res4) == 6
 
-        # Scenario 5: Variable-length quantifier repetition ->{1,2}
-        # DuckPGQ keeps the bounded quantifier; PostgreSQL 19 SQL/PGQ rejects it.
+        # Scenario 5: DuckPGQ refuses zero/multi-hop quantifiers; single hop works.
         q5 = (
             Query.match(p)
             .to(Knows, "r")
@@ -1317,7 +1317,17 @@ class TestDuckDbLiveMatrix:
             .return_(source=p.name, reachable=p2.name)
             .order_by(p.name)
         )
-        res5 = session.execute(q5.compile("duckpgq", graph_name="all_scenarios_graph"))
+        with pytest.raises(VoyagerError, match="Multi-hop variable-length path quantifier"):
+            q5.compile("duckpgq", graph_name="all_scenarios_graph")
+        q5_single = (
+            Query.match(p)
+            .to(Knows, "r")
+            .hops(1, 1)
+            .node(p2)
+            .return_(source=p.name, reachable=p2.name)
+            .order_by(p.name)
+        )
+        res5 = session.execute(q5_single.compile("duckpgq", graph_name="all_scenarios_graph"))
         assert len(res5) > 0
 
         # Scenario 6: Grouped Aggregations (COUNT, AVG, MIN, MAX, SUM) + Pagination (LIMIT/OFFSET)
