@@ -2,7 +2,7 @@
 //!
 //! Teaches:
 //! - Compile-time arithmetic reduction: `(7 * 24 * 60 * 60) -> 604800`
-//! - Associative arithmetic reassociation
+//! - Safe folding boundaries (properties and untyped operands are never reassociated; `+ 0` identity folding is limited to known integer subtrees)
 //! - Index seek predicate pushdown hoisting into `{age: $__v0}`
 //! - Multi-dialect optimization across openCypher, SQL:2023 PGQ, and ISO GQL
 //!

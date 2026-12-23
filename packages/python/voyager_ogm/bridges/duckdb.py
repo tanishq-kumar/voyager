@@ -173,8 +173,13 @@ def _encode_duckdb_literal(v: Any) -> str:
     Handles str with proper quoting, int, float (including nan/inf), bool, None,
     date/datetime/time, list/tuple, and dict/map. Raises TypeError for unsupported types.
     """
+    return _encode_duckdb_literal_impl(v, cast_float=False)
+
+
+def _encode_duckdb_literal_impl(v: Any, *, cast_float: bool) -> str:
+    """Encodes a SQL literal, optionally casting finite Python floats to DOUBLE."""
     if isinstance(v, Json):
-        return _encode_duckdb_literal(v.value)
+        return _encode_duckdb_literal_impl(v.value, cast_float=cast_float)
     if v is None:
         return "NULL"
     if isinstance(v, bool):
@@ -186,6 +191,9 @@ def _encode_duckdb_literal(v: Any) -> str:
             return "'nan'::DOUBLE"
         if math.isinf(v):
             return "'inf'::DOUBLE" if v > 0 else "'-inf'::DOUBLE"
+        if cast_float:
+            # Text cast keeps the sign of `-0.0` (a numeric literal loses it).
+            return f"CAST('{repr(v)}' AS DOUBLE)"
         return repr(v)
     if isinstance(v, Decimal):
         if v.is_nan():
@@ -205,11 +213,13 @@ def _encode_duckdb_literal(v: Any) -> str:
     if isinstance(v, datetime.time):
         return f"TIME '{v.isoformat()}'"
     if isinstance(v, (list, tuple)):
-        items = [_encode_duckdb_literal(elem) for elem in v]
+        items = [_encode_duckdb_literal_impl(elem, cast_float=cast_float) for elem in v]
         return f"[{', '.join(items)}]"
     if isinstance(v, (dict, Mapping)):
         items = [
-            f"{_encode_duckdb_literal(k)}: {_encode_duckdb_literal(val)}" for k, val in v.items()
+            f"{_encode_duckdb_literal_impl(k, cast_float=cast_float)}: "
+            f"{_encode_duckdb_literal_impl(val, cast_float=cast_float)}"
+            for k, val in v.items()
         ]
         return f"MAP {{{', '.join(items)}}}"
     raise TypeError(
@@ -217,14 +227,16 @@ def _encode_duckdb_literal(v: Any) -> str:
     )
 
 
-def _encode_duckdb_in_tuple(values: Sequence[Any]) -> str:
+def _encode_duckdb_in_tuple(values: Sequence[Any], *, cast_float: bool = False) -> str:
     """Encodes a non-empty Python sequence as a SQL scalar tuple for ``IN``.
 
     ``x IN [a, b]`` (a DuckDB list) does not propagate a NULL list element
     through ``NOT IN`` like SQL ``IN`` does, so DuckPGQ membership rewrites use
     a scalar tuple (``x IN (a, b)``) instead.
     """
-    return "(" + ", ".join(_encode_duckdb_literal(v) for v in values) + ")"
+    return (
+        "(" + ", ".join(_encode_duckdb_literal_impl(v, cast_float=cast_float) for v in values) + ")"
+    )
 
 
 def _duckdb_json_parameter_keys(statement: str) -> set[str]:
@@ -629,9 +641,9 @@ class DuckDbBridge:
             if kind in ("any", "all") and isinstance(value, (list, tuple)):
                 if value:
                     replacement = (
-                        f" IN {_encode_duckdb_in_tuple(value)}"
+                        f" IN {_encode_duckdb_in_tuple(value, cast_float=True)}"
                         if kind == "any"
-                        else f" NOT IN {_encode_duckdb_in_tuple(value)}"
+                        else f" NOT IN {_encode_duckdb_in_tuple(value, cast_float=True)}"
                     )
                 else:
                     # `IN ()` is invalid; FALSE/TRUE is the emitter's empty-list
@@ -640,7 +652,7 @@ class DuckDbBridge:
                 replace_start = start
                 replace_end = end
             else:
-                replacement = _encode_duckdb_literal(value)
+                replacement = _encode_duckdb_literal_impl(value, cast_float=True)
                 replace_start = param_start
                 replace_end = param_end
             pieces.append(statement[copied:replace_start])

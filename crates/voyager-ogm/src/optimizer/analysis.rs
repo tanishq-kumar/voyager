@@ -4,12 +4,14 @@
 //! folding and dead-variable pruning cannot drift apart:
 //! - [`is_constant_expression`] decides whether a value can be hoisted.
 //! - [`collect_used_variables`] walks statements, clauses, patterns, expressions and
-//!   subquery bodies and records every variable name a query reads.
+//!   subquery bodies and records every variable name a query reads, while
+//!   [`collect_retained_pattern_bindings`] marks pattern variables that dead-variable
+//!   pruning must keep per path because they are in scope or repeat in their clause scope.
 //!
 //! The expression walk here matches every [`AstNode`] variant explicitly, so a new
 //! variant is a compile error until variable analysis decides what it reads.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AstNode, NodeHandle, QueryAstArena, QueryClause};
 use crate::error::Result;
@@ -161,9 +163,9 @@ pub(crate) fn collect_used_variables(
 ///
 /// `include_pattern_bindings` is true for subquery bodies and pattern-comprehension
 /// paths: a pattern there may bind or reference a name from the enclosing query, and
-/// every such name must count as used. The top-level statement keeps the historical
-/// behaviour of not treating its own pattern aliases as references so dead-variable
-/// pruning can still remove unreferenced `_` aliases.
+/// every such name must count as used. At the top-level statement, pattern bindings
+/// are left out of `used_vars` so dead-variable pruning can decide per path from
+/// [`collect_retained_pattern_bindings`] whether an alias is a fresh single binding.
 fn collect_statement_vars(
     arena: &QueryAstArena,
     root: NodeHandle,
@@ -302,8 +304,8 @@ fn collect_statement_vars(
                             continue;
                         };
                         for &path in paths {
-                            scope_names
-                                .extend(crate::scope::collect_bound_path_names(arena, path)?);
+                            let bound_names = crate::scope::collect_bound_path_names(arena, path)?;
+                            scope_names.extend(bound_names);
                         }
                     }
                     QueryClause::Mutation(mut_h) => {
@@ -358,7 +360,17 @@ fn collect_statement_vars(
                             used_vars,
                             include_pattern_bindings,
                         )?;
-                        if let Some(return_clause) = arena.get(*subquery)?.query_return_clause()
+                        let return_clause = match arena.get(*subquery)? {
+                            AstNode::QueryStatement { .. } => {
+                                arena.get(*subquery)?.query_return_clause()
+                            }
+                            AstNode::UnionStatement { queries, .. } => queries
+                                .first()
+                                .and_then(|&branch| arena.get(branch).ok())
+                                .and_then(|node| node.query_return_clause()),
+                            _ => None,
+                        };
+                        if let Some(return_clause) = return_clause
                             && let AstNode::ReturnClause { projections, .. } =
                                 arena.get(return_clause)?
                         {
@@ -438,6 +450,156 @@ fn collect_statement_vars(
         | AstNode::LetClause { .. }
         | AstNode::FilterClause { .. } => {}
     }
+    Ok(())
+}
+
+/// Returns, for each top-level `MATCH` path handle, the pattern variable names
+/// that dead-variable pruning must retain because they are already bound in scope
+/// (`WITH`, `CALL`, `UNWIND`, `LET`, `LOAD CSV`, or an earlier clause) or occur
+/// more than once in `MATCH` patterns within the same clause scope.
+///
+/// Occurrence counts reset at each `WITH`, so a repeated name before `WITH` does
+/// not retain a fresh single-occurrence alias of the same name after it.
+pub(crate) fn collect_retained_pattern_bindings(
+    arena: &QueryAstArena,
+    root: NodeHandle,
+) -> Result<HashMap<NodeHandle, HashSet<String>>> {
+    let mut retained = HashMap::new();
+    match arena.get(root)? {
+        AstNode::UnionStatement { queries, .. } => {
+            for &query in queries {
+                collect_query_retained_pattern_bindings(arena, query, &mut retained)?;
+            }
+        }
+        AstNode::QueryStatement { .. } => {
+            collect_query_retained_pattern_bindings(arena, root, &mut retained)?;
+        }
+        _ => {}
+    }
+    Ok(retained)
+}
+
+fn flush_pattern_scope(
+    occurrences: &mut Vec<(NodeHandle, String)>,
+    retained: &mut HashMap<NodeHandle, HashSet<String>>,
+) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (_, name) in occurrences.iter() {
+        *counts.entry(name.clone()).or_insert(0) += 1;
+    }
+    for (path, name) in occurrences.drain(..) {
+        if counts.get(&name).is_some_and(|&count| count > 1) {
+            retained.entry(path).or_default().insert(name);
+        }
+    }
+}
+
+fn collect_query_retained_pattern_bindings(
+    arena: &QueryAstArena,
+    root: NodeHandle,
+    retained: &mut HashMap<NodeHandle, HashSet<String>>,
+) -> Result<()> {
+    let AstNode::QueryStatement { clauses, .. } = arena.get(root)? else {
+        return Ok(());
+    };
+    let mut scope_names: HashSet<String> = HashSet::new();
+    let mut occurrences: Vec<(NodeHandle, String)> = Vec::new();
+    for clause in clauses {
+        match clause {
+            QueryClause::LoadCsv(load_h) => {
+                if let AstNode::LoadCsvClause { alias, .. } = arena.get(*load_h)? {
+                    scope_names.insert(alias.clone());
+                }
+            }
+            QueryClause::Unwind(unwind_h) => {
+                if let AstNode::UnwindClause { alias, .. } = arena.get(*unwind_h)? {
+                    scope_names.insert(alias.clone());
+                }
+            }
+            QueryClause::Linear(lin_h) => {
+                if let AstNode::LetClause { variable, .. } = arena.get(*lin_h)? {
+                    scope_names.insert(variable.clone());
+                }
+            }
+            QueryClause::With(with_h) => {
+                if let AstNode::WithClause { projections, .. } = arena.get(*with_h)? {
+                    let has_wildcard = projections.iter().any(|proj| proj.is_wildcard);
+                    let mut projected = if has_wildcard {
+                        scope_names.clone()
+                    } else {
+                        HashSet::new()
+                    };
+                    for proj in projections {
+                        if proj.is_wildcard {
+                            continue;
+                        }
+                        if let Some(name) = crate::scope::projection_output_name(arena, proj) {
+                            projected.insert(name);
+                        }
+                    }
+                    scope_names = projected;
+                }
+                flush_pattern_scope(&mut occurrences, retained);
+            }
+            QueryClause::Match(match_h) => {
+                let AstNode::MatchClause { paths, .. } = arena.get(*match_h)? else {
+                    continue;
+                };
+                for &path in paths {
+                    let bound_names = crate::scope::collect_bound_path_names(arena, path)?;
+                    for name in &bound_names {
+                        if scope_names.contains(name) {
+                            retained.entry(path).or_default().insert(name.clone());
+                        }
+                        occurrences.push((path, name.clone()));
+                    }
+                    scope_names.extend(bound_names);
+                }
+            }
+            QueryClause::Mutation(mut_h) => match arena.get(*mut_h)? {
+                AstNode::CreateClause { paths } => {
+                    for &path in paths {
+                        scope_names.extend(crate::scope::collect_bound_path_names(arena, path)?);
+                    }
+                }
+                AstNode::MergeClause { path, .. } => {
+                    scope_names.extend(crate::scope::collect_bound_path_names(arena, *path)?);
+                }
+                _ => {}
+            },
+            QueryClause::ProcedureCall(call_h) => {
+                let AstNode::ProcedureCall { yield_items, .. } = arena.get(*call_h)? else {
+                    continue;
+                };
+                scope_names.extend(crate::emitters::yield_item_output_names(yield_items));
+            }
+            QueryClause::CallSubquery(call_h) => {
+                let AstNode::CallSubquery { subquery, .. } = arena.get(*call_h)? else {
+                    continue;
+                };
+                let return_clause = match arena.get(*subquery)? {
+                    AstNode::QueryStatement { .. } => arena.get(*subquery)?.query_return_clause(),
+                    AstNode::UnionStatement { queries, .. } => queries
+                        .first()
+                        .and_then(|&branch| arena.get(branch).ok())
+                        .and_then(|node| node.query_return_clause()),
+                    _ => None,
+                };
+                if let Some(return_clause) = return_clause
+                    && let AstNode::ReturnClause { projections, .. } = arena.get(return_clause)?
+                {
+                    for projection in projections {
+                        if let Some(name) = crate::scope::projection_output_name(arena, projection)
+                        {
+                            scope_names.insert(name);
+                        }
+                    }
+                }
+            }
+            QueryClause::Return(_) => {}
+        }
+    }
+    flush_pattern_scope(&mut occurrences, retained);
     Ok(())
 }
 

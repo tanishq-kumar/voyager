@@ -21,7 +21,10 @@
 //!    node pattern inside eligible `EXISTS`/`COUNT` subquery bodies, for inline
 //!    non-null scalar literals and bodies whose every bound or mentioned name is
 //!    fresh for the whole statement.
-//! 7. [`dead_var_pruning`] removes unreferenced internal aliases in aggressive mode.
+//! 7. [`dead_var_pruning`] anonymises fresh internal `_`-prefixed node and path
+//!    aliases that occur once in `MATCH` patterns within their clause scope
+//!    (occurrence counts reset at `WITH`), are not already bound in scope, and
+//!    are never used elsewhere in aggressive mode.
 //!
 //! Every pass implements [`RewriteRule`] and the ordered list returned by
 //! [`default_rules`] is the single place that decides their sequence. A rule that is

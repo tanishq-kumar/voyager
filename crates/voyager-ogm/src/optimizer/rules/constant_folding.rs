@@ -1,9 +1,16 @@
 //! Constant folding and expression simplification.
 //!
-//! This pass folds literals, boolean identities, arithmetic identities and nested
-//! reassociation, and walks subquery bodies and pattern-comprehension paths. It uses
-//! [`super::walk::rewrite_expression`] so an unchanged expression keeps its original
-//! arena handle instead of allocating a copy.
+//! This pass folds literals (excluding `Int64 / Int64`, whose truncation vs.
+//! float semantics differ between Cypher/PostgreSQL/AGE and DuckPGQ, and float
+//! modulo, which PostgreSQL SQL/PGQ rejects for `double precision`), boolean
+//! identities, literal-only numeric identities (`+ 0`/`0 +` only for known
+//! integers because IEEE `-0.0 + 0.0` is `+0.0`), and associative integer
+//! reassociation (only for non-folding literal-only integer arithmetic subtrees;
+//! identifiers, properties, parameters, and function calls have unknown type),
+//! and walks subquery bodies and pattern-comprehension paths. Ordered float
+//! comparisons involving NaN or signed zero are left to the engine. It uses
+//! [`super::walk::rewrite_expression`] so an unchanged expression keeps its
+//! original arena handle instead of allocating a copy.
 
 use crate::ast::{
     AstNode, BinaryOp, LiteralValue, NodeHandle, QueryAstArena, QueryClause, UnaryOp,
@@ -128,9 +135,16 @@ impl ExpressionRewriter for OptimizerContext<'_> {
             if folded_operand.is_none() {
                 let when_node = arena.get(folded_when)?.clone();
                 if let AstNode::Literal(LiteralValue::Bool(true)) = when_node {
-                    self.record(|| {
-                        "constant_folding: folded CASE constant `WHEN true` branch".to_string()
-                    });
+                    if folded_branches.is_empty() {
+                        self.record(|| {
+                            "constant_folding: folded CASE constant `WHEN true` branch".to_string()
+                        });
+                    } else {
+                        self.record(|| {
+                            "constant_folding: folded CASE constant `WHEN true` branch into ELSE"
+                                .to_string()
+                        });
+                    }
                     constant_hit = Some(folded_then);
                     break;
                 } else if let AstNode::Literal(LiteralValue::Bool(false)) = when_node {
@@ -145,7 +159,14 @@ impl ExpressionRewriter for OptimizerContext<'_> {
         }
 
         if let Some(hit) = constant_hit {
-            return Ok(hit);
+            if folded_branches.is_empty() {
+                return Ok(hit);
+            }
+            return Ok(arena.alloc(AstNode::CaseExpression {
+                operand: folded_operand,
+                when_then_branches: folded_branches,
+                else_branch: Some(hit),
+            }));
         }
 
         let folded_else = else_branch
@@ -684,28 +705,44 @@ fn fold_binary_op(
             }
         }
         // 3. Arithmetic identities
+        // `+ 0`, `- 0` and `* 1` are only identities on numeric operands (for example,
+        // Cypher `string + 0` concatenates `'0'` and `string * 1` fails at runtime);
+        // `/ 1` also changes `int` to `float` on DuckPGQ, so only fold when the
+        // operand is already known to be a float. `+ 0`/`0 +` additionally only fold
+        // for known integer operands: IEEE-754 `-0.0 + 0.0` normalizes to `+0.0`,
+        // so returning the float operand would drop the sign change.
         BinaryOp::Add => {
-            if let AstNode::Literal(LiteralValue::Int64(0)) = right_node {
+            if let AstNode::Literal(LiteralValue::Int64(0)) = right_node
+                && known_numeric_kind(arena, left)? == Some(NumericKind::Int)
+            {
                 ctx.record(|| "constant_folding: simplified `expr + 0` -> `expr`".to_string());
                 return Ok(left); // x + 0 -> x
             }
-            if let AstNode::Literal(LiteralValue::Int64(0)) = left_node {
+            if let AstNode::Literal(LiteralValue::Int64(0)) = left_node
+                && known_numeric_kind(arena, right)? == Some(NumericKind::Int)
+            {
                 ctx.record(|| "constant_folding: simplified `0 + expr` -> `expr`".to_string());
                 return Ok(right); // 0 + x -> x
             }
         }
         BinaryOp::Sub => {
-            if let AstNode::Literal(LiteralValue::Int64(0)) = right_node {
+            if let AstNode::Literal(LiteralValue::Int64(0)) = right_node
+                && known_numeric_kind(arena, left)?.is_some()
+            {
                 ctx.record(|| "constant_folding: simplified `expr - 0` -> `expr`".to_string());
                 return Ok(left); // x - 0 -> x
             }
         }
         BinaryOp::Mul => {
-            if let AstNode::Literal(LiteralValue::Int64(1)) = right_node {
+            if let AstNode::Literal(LiteralValue::Int64(1)) = right_node
+                && known_numeric_kind(arena, left)?.is_some()
+            {
                 ctx.record(|| "constant_folding: simplified `expr * 1` -> `expr`".to_string());
                 return Ok(left); // x * 1 -> x
             }
-            if let AstNode::Literal(LiteralValue::Int64(1)) = left_node {
+            if let AstNode::Literal(LiteralValue::Int64(1)) = left_node
+                && known_numeric_kind(arena, right)?.is_some()
+            {
                 ctx.record(|| "constant_folding: simplified `1 * expr` -> `expr`".to_string());
                 return Ok(right); // 1 * x -> x
             }
@@ -714,7 +751,9 @@ fn fold_binary_op(
             // incorrectly include nodes/rows with NULL values in WHERE filters.
         }
         BinaryOp::Div => {
-            if let AstNode::Literal(LiteralValue::Int64(1)) = right_node {
+            if let AstNode::Literal(LiteralValue::Int64(1)) = right_node
+                && known_numeric_kind(arena, left)? == Some(NumericKind::Float)
+            {
                 ctx.record(|| "constant_folding: simplified `expr / 1` -> `expr`".to_string());
                 return Ok(left); // x / 1 -> x
             }
@@ -736,7 +775,13 @@ fn fold_binary_op(
         | BinaryOp::Mod => {}
     }
 
-    // 4. Associative reassociation for nested expressions (e.g. (x + 10) + 20 -> x + 30)
+    // 4. Associative reassociation for nested integer expressions.
+    // Only reassociate when `is_known_non_literal_int` holds (currently non-folding
+    // literal-only integer arithmetic subtrees such as overflow-guarded additions;
+    // identifiers, properties, parameters, and function calls return `false`):
+    // string `+` is non-associative with ints, float addition/multiplication is
+    // non-associative due to rounding, and overflowed literal inner nodes must keep
+    // their runtime evaluation order.
     if let AstNode::Literal(LiteralValue::Int64(r_const)) = right_node {
         match op {
             BinaryOp::Add => {
@@ -748,6 +793,7 @@ fn fold_binary_op(
                 {
                     let inner_r_node = arena.get(inner_r)?.clone();
                     if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node
+                        && is_known_non_literal_int(arena, inner_l)?
                         && let Some(sum) = inner_c.checked_add(r_const)
                     {
                         ctx.record(|| {
@@ -764,6 +810,7 @@ fn fold_binary_op(
                     }
                     let inner_l_node = arena.get(inner_l)?.clone();
                     if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_l_node
+                        && is_known_non_literal_int(arena, inner_r)?
                         && let Some(sum) = inner_c.checked_add(r_const)
                     {
                         ctx.record(|| {
@@ -789,6 +836,7 @@ fn fold_binary_op(
                 {
                     let inner_r_node = arena.get(inner_r)?.clone();
                     if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node
+                        && is_known_non_literal_int(arena, inner_l)?
                         && let Some(sum) = inner_c.checked_add(r_const)
                     {
                         ctx.record(|| {
@@ -814,6 +862,7 @@ fn fold_binary_op(
                 {
                     let inner_r_node = arena.get(inner_r)?.clone();
                     if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node
+                        && is_known_non_literal_int(arena, inner_l)?
                         && let Some(prod) = inner_c.checked_mul(r_const)
                     {
                         ctx.record(|| {
@@ -854,6 +903,135 @@ fn fold_binary_op(
     Ok(handle)
 }
 
+/// Known numeric type of an AST expression when dialect-independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumericKind {
+    Int,
+    Float,
+}
+
+/// Returns `true` when `handle` is a non-literal expression whose type is
+/// guaranteed to be integer across all dialects.
+///
+/// Currently [`known_numeric_kind`] inspects only literal-only arithmetic and
+/// unary-negation subtrees (identifiers, properties, parameters, and function
+/// calls return `None`), and top-level literals are excluded so an overflowed
+/// inner literal expression (for example `(i64::MAX + 10) + (-20)`) is not
+/// reassociated past its overflow. In practice this means reassociation fires
+/// only on non-folding literal-only integer subtrees.
+fn is_known_non_literal_int(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
+    if handle.is_null() || matches!(arena.get(handle)?, AstNode::Literal(_)) {
+        return Ok(false);
+    }
+    Ok(known_numeric_kind(arena, handle)? == Some(NumericKind::Int))
+}
+
+/// Returns `Some(NumericKind)` only when the expression is guaranteed to evaluate
+/// to a numeric value of that kind across all dialects.
+///
+/// Because the optimizer has no schema/type environment, this inspects only
+/// numeric literals, unary `-`, and arithmetic binary nodes; identifiers,
+/// property accesses, parameters, and function calls always return `None`.
+fn known_numeric_kind(arena: &QueryAstArena, handle: NodeHandle) -> Result<Option<NumericKind>> {
+    if handle.is_null() {
+        return Ok(None);
+    }
+    match arena.get(handle)? {
+        AstNode::Literal(LiteralValue::Int64(_)) => Ok(Some(NumericKind::Int)),
+        AstNode::Literal(LiteralValue::Float64(_)) => Ok(Some(NumericKind::Float)),
+        AstNode::UnaryExpression {
+            op: UnaryOp::Neg,
+            operand,
+        } => known_numeric_kind(arena, *operand),
+        AstNode::BinaryExpression { left, op, right } => {
+            let (Some(l_kind), Some(r_kind)) = (
+                known_numeric_kind(arena, *left)?,
+                known_numeric_kind(arena, *right)?,
+            ) else {
+                return Ok(None);
+            };
+            match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod => {
+                    if l_kind == NumericKind::Float || r_kind == NumericKind::Float {
+                        Ok(Some(NumericKind::Float))
+                    } else {
+                        Ok(Some(NumericKind::Int))
+                    }
+                }
+                BinaryOp::Div => {
+                    // `Int / Int` yields integer on Cypher/PostgreSQL/AGE and float on
+                    // DuckPGQ, so only divisions with a float operand have one kind.
+                    if l_kind == NumericKind::Float || r_kind == NumericKind::Float {
+                        Ok(Some(NumericKind::Float))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::Lte
+                | BinaryOp::Gt
+                | BinaryOp::Gte
+                | BinaryOp::In
+                | BinaryOp::NotIn
+                | BinaryOp::Contains
+                | BinaryOp::StartsWith
+                | BinaryOp::EndsWith
+                | BinaryOp::RegexMatch
+                | BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Xor
+                | BinaryOp::Concat => Ok(None),
+            }
+        }
+        AstNode::NodePattern { .. }
+        | AstNode::EdgePattern { .. }
+        | AstNode::PathChain { .. }
+        | AstNode::UnaryExpression { .. }
+        | AstNode::FunctionCall { .. }
+        | AstNode::CaseExpression { .. }
+        | AstNode::ListComprehension { .. }
+        | AstNode::PatternComprehension { .. }
+        | AstNode::ExistsSubquery { .. }
+        | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
+        | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
+        | AstNode::PropertyAccess { .. }
+        | AstNode::LabelPredicate { .. }
+        | AstNode::Literal(_)
+        | AstNode::Identifier(_)
+        | AstNode::Parameter(_)
+        | AstNode::UnwindClause { .. }
+        | AstNode::WhereClause { .. }
+        | AstNode::MatchClause { .. }
+        | AstNode::ReturnClause { .. }
+        | AstNode::ProcedureCall { .. }
+        | AstNode::CreateClause { .. }
+        | AstNode::MergeClause { .. }
+        | AstNode::SetClause { .. }
+        | AstNode::SetItem { .. }
+        | AstNode::SetLabels { .. }
+        | AstNode::DeleteClause { .. }
+        | AstNode::RemoveClause { .. }
+        | AstNode::LoadCsvClause { .. }
+        | AstNode::WithClause { .. }
+        | AstNode::LetClause { .. }
+        | AstNode::FilterClause { .. }
+        | AstNode::QueryStatement { .. }
+        | AstNode::UnionStatement { .. } => Ok(None),
+    }
+}
+
+/// Returns `true` for IEEE negative zero (`-0.0`), whose ordered comparison
+/// against positive zero differs on engines that order floats as total orders.
+fn is_negative_zero(value: f64) -> bool {
+    value == 0.0 && value.is_sign_negative()
+}
+
 fn eval_binary_literals(
     left: &LiteralValue,
     op: BinaryOp,
@@ -870,13 +1048,9 @@ fn eval_binary_literals(
         (LiteralValue::Int64(a), BinaryOp::Mul, LiteralValue::Int64(b)) => {
             a.checked_mul(*b).map(LiteralValue::Int64)
         }
-        (LiteralValue::Int64(a), BinaryOp::Div, LiteralValue::Int64(b)) => {
-            if *b != 0 {
-                a.checked_div(*b).map(LiteralValue::Int64)
-            } else {
-                None // Do not divide by zero!
-            }
-        }
+        // Do not fold Int64 / Int64: Cypher, PostgreSQL and Apache AGE perform
+        // integer division whereas DuckPGQ performs floating-point division.
+        (LiteralValue::Int64(_), BinaryOp::Div, LiteralValue::Int64(_)) => None,
         (LiteralValue::Int64(a), BinaryOp::Mod, LiteralValue::Int64(b)) => {
             if *b != 0 {
                 a.checked_rem(*b).map(LiteralValue::Int64)
@@ -942,36 +1116,45 @@ fn eval_binary_literals(
                 None
             }
         }
-        (LiteralValue::Float64(a), BinaryOp::Mod, LiteralValue::Float64(b)) => {
-            if *b != 0.0 {
-                let res = a % b;
-                if res.is_finite() {
-                    Some(LiteralValue::Float64(res))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
+        // Do not fold Float64 % Float64 (or mixed int/float promotion to it):
+        // PostgreSQL SQL/PGQ rejects `%` for `double precision`, so leaving the
+        // expression to run keeps PostgreSQL's runtime error and other engines'
+        // float remainder behavior consistent at every optimization level.
 
         // --- Float Relational ---
-        (LiteralValue::Float64(a), BinaryOp::Eq, LiteralValue::Float64(b)) => {
+        // Do not fold comparisons involving NaN: PostgreSQL, DuckDB and Apache AGE
+        // order NaN as greatest and evaluate `NaN = NaN` as true, unlike IEEE-754.
+        // Ordered comparisons are also left to the engine when either operand is
+        // negative zero: Neo4j orders `-0.0 < 0.0` (and `0.0 > -0.0`) even though
+        // equality treats them as equal, while IEEE-754 returns false for both.
+        (LiteralValue::Float64(a), BinaryOp::Eq, LiteralValue::Float64(b))
+            if !a.is_nan() && !b.is_nan() =>
+        {
             Some(LiteralValue::Bool(a == b))
         }
-        (LiteralValue::Float64(a), BinaryOp::Neq, LiteralValue::Float64(b)) => {
+        (LiteralValue::Float64(a), BinaryOp::Neq, LiteralValue::Float64(b))
+            if !a.is_nan() && !b.is_nan() =>
+        {
             Some(LiteralValue::Bool(a != b))
         }
-        (LiteralValue::Float64(a), BinaryOp::Lt, LiteralValue::Float64(b)) => {
+        (LiteralValue::Float64(a), BinaryOp::Lt, LiteralValue::Float64(b))
+            if !a.is_nan() && !b.is_nan() && !is_negative_zero(*a) && !is_negative_zero(*b) =>
+        {
             Some(LiteralValue::Bool(a < b))
         }
-        (LiteralValue::Float64(a), BinaryOp::Lte, LiteralValue::Float64(b)) => {
+        (LiteralValue::Float64(a), BinaryOp::Lte, LiteralValue::Float64(b))
+            if !a.is_nan() && !b.is_nan() && !is_negative_zero(*a) && !is_negative_zero(*b) =>
+        {
             Some(LiteralValue::Bool(a <= b))
         }
-        (LiteralValue::Float64(a), BinaryOp::Gt, LiteralValue::Float64(b)) => {
+        (LiteralValue::Float64(a), BinaryOp::Gt, LiteralValue::Float64(b))
+            if !a.is_nan() && !b.is_nan() && !is_negative_zero(*a) && !is_negative_zero(*b) =>
+        {
             Some(LiteralValue::Bool(a > b))
         }
-        (LiteralValue::Float64(a), BinaryOp::Gte, LiteralValue::Float64(b)) => {
+        (LiteralValue::Float64(a), BinaryOp::Gte, LiteralValue::Float64(b))
+            if !a.is_nan() && !b.is_nan() && !is_negative_zero(*a) && !is_negative_zero(*b) =>
+        {
             Some(LiteralValue::Bool(a >= b))
         }
 

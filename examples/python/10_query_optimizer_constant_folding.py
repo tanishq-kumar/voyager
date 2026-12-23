@@ -2,7 +2,7 @@
 
 Teaches:
     - Compile-time arithmetic reduction across nested AST sub-expressions in Rust
-    - Associative reassociation: `((u.age + 10) + 20) -> (u.age + 30)`
+    - Safe constant folding boundaries: untyped property expressions like `((u.age + 10) + 20)` stay intact (reassociation only runs on non-folding literal-only integer subtrees), and `+ 0` identity folding is limited to known integer subtrees so IEEE signed-zero addition stays with the engine
     - Index seek predicate pushdown hoisting: `u.age == (10 + 15)` folded to `{age: 25}`
     - Pruning redundant AST binary operators and lowering parameter counts
     - Cross-dialect emission across openCypher, ISO GQL, and SQL:2023 PGQ
@@ -76,19 +76,22 @@ def main():
     print("  -> (7 * 24 * 60 * 60) was pre-computed into 604,800 at compile time.\n")
 
     # -------------------------------------------------------------------------
-    # 2. Associative Arithmetic Reassociation
+    # 2. Literal-Only Associative Reassociation Boundary
     # -------------------------------------------------------------------------
-    # Reassociates ((u.age + 10) + 20) into (u.age + 30)
+    # Untyped properties like `u.age` might be strings or floats at runtime,
+    # so `((u.age + 10) + 20)` is NOT reassociated. Type inference inspects only
+    # literal-only numeric subtrees, so identifiers, properties, and parameters
+    # keep their original runtime evaluation order.
     q2 = Query.match(u).where(((u.age + 10) + 20) > 50).return_(u.name)
     unopt2 = q2.compile("cypher", optimize=False)
     opt2 = q2.compile("cypher", optimize=True)
 
-    print("[2] Associative Arithmetic Reassociation:")
+    print("[2] Literal-Only Associative Reassociation Boundary:")
     print(f"  Unoptimized Cypher :\n    {unopt2.statement}")
     print(f"  Optimized Cypher   :\n    {opt2.statement}")
     print(f"  Unoptimized Params : {unopt2.parameters}")
     print(f"  Optimized Params   : {opt2.parameters}")
-    print("  -> Pruned 1 binary AST node and reduced parameter count from 3 to 2.\n")
+    print("  -> Untyped property expression preserved safely (no string/float rounding change).\n")
 
     # -------------------------------------------------------------------------
     # 3. Predicate Pushdown Enabled via Constant Folding
