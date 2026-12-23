@@ -1558,6 +1558,7 @@ class _SessionBase:
             validate_graph_name(resolved_graph)
 
         self._graph_name = resolved_graph
+        self._closed: bool = False
 
     @property
     def _active_transaction(self) -> Any:
@@ -7152,7 +7153,13 @@ class Session(_SessionBase):
     text_search = fulltext_search
 
     def close(self) -> None:
-        """Closes open streams, the underlying database bridge and native pool, clearing the identity map."""
+        """Closes open streams, the underlying database bridge and native pool, clearing the identity map.
+
+        Idempotent: a second call is a no-op.
+        """
+        if self._closed:
+            return
+        self._closed = True
         for open_stream in self._drain_open_streams_snapshot():
             try:
                 close_from_session = getattr(open_stream, "_close_from_session", None)
@@ -9523,7 +9530,13 @@ class AsyncSession(_SessionBase):
         return GraphViewer(nodes=[], edges=[], records=[], **kwargs)
 
     async def close(self) -> None:
-        """Asynchronously closes open streams, the bridge and native pool, clearing the identity map."""
+        """Asynchronously closes open streams, the bridge and native pool, clearing the identity map.
+
+        Idempotent: a second call is a no-op.
+        """
+        if self._closed:
+            return
+        self._closed = True
         for open_stream in self._drain_open_streams_snapshot():
             try:
                 close_async = getattr(open_stream, "_close_from_session_async", None)
@@ -9559,6 +9572,14 @@ class AsyncSession(_SessionBase):
                 self._native_client.close()
         if self._bridge is not None:
             await self._bridge.close()
+
+    async def aclose(self) -> None:
+        """Closes the session. Supported alias for :meth:`close`.
+
+        Kept as a first-class spelling so ``contextlib.aclosing(session)`` works
+        without emitting a deprecation warning (``aclosing`` calls ``aclose``).
+        """
+        await self.close()
 
     async def __aenter__(self) -> AsyncSession:
         return self

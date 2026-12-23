@@ -333,6 +333,25 @@ def test_compile_defaults_standard_and_spec_opt_out():
     assert "{city:" not in compiled_opt_out["statement"]
 
 
+def test_query_to_spec_returns_query_spec_v1_document():
+    """Query.to_spec() returns a Query Spec v1 dict and keeps the native builder private."""
+    from voyager_ogm._voyager_rs import NativeQueryBuilder, compile_query_from_spec
+
+    p = Person.alias("p")
+    query = Query.match(p).where(p.city == "Paris").return_(p.name)
+
+    spec = query.to_spec()
+    assert isinstance(spec, dict)
+    assert spec == query.to_spec_dict()
+    assert spec["spec_version"] == 1
+    assert isinstance(query._to_native_builder(), NativeQueryBuilder)
+
+    compiled = compile_query_from_spec(spec, "cypher", optimize=False)
+    unoptimized = query.compile("cypher", optimize=False)
+    assert compiled["statement"] == unoptimized.statement
+    assert compiled["parameters"] == unoptimized.parameters
+
+
 def test_invalid_optimization_level_raises_coded_error():
     """Verify an unknown optimiser level fails instead of silently falling back to standard."""
     from voyager_ogm import compile_query_from_spec

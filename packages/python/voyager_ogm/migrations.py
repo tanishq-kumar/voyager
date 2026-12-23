@@ -302,11 +302,11 @@ class MigrationRunner:
         self._dialect = dialect
 
     @classmethod
-    def from_project(
+    def from_profile(
         cls,
-        path: str | os.PathLike[str] | None = None,
-        *,
         profile: str | None = None,
+        *,
+        path: str | os.PathLike[str] | None = None,
         env_file: str | os.PathLike[str] | None = None,
         source: Any | None = None,
         migrations_dir: str | os.PathLike[str] | None = None,
@@ -322,8 +322,10 @@ class MigrationRunner:
         database: str | None = None,
         dialect: str | None = None,
     ) -> MigrationRunner:
-        """Constructs a ``MigrationRunner`` from ``voyager.toml`` / ``pyproject.toml [tool.voyager]``.
+        """Constructs a ``MigrationRunner`` from a named profile in ``voyager.toml`` / ``pyproject.toml [tool.voyager]``.
 
+        The signature matches ``Session.from_profile`` and ``AsyncSession.from_profile``:
+        the optional positional argument is the profile name and ``path`` is keyword-only.
         Explicit keyword arguments always override values from the project config or profile.
         """
         start_dir = os.fspath(path) if path is not None else None

@@ -1169,7 +1169,13 @@ class PatternCompExpr(Expression):
 
     def to_spec(self) -> tuple[str, Any, Any, Any]:
         """Converts this pattern comprehension into an AST spec descriptor tuple."""
-        path_spec = self.path.to_spec() if hasattr(self.path, "to_spec") else self.path
+        to_native = getattr(self.path, "_to_native_builder", None)
+        if callable(to_native):
+            path_spec = to_native()
+        elif hasattr(self.path, "to_spec"):
+            path_spec = self.path.to_spec()
+        else:
+            path_spec = self.path
         where_spec = self.where.to_spec() if self.where is not None else None
         return ("pattern_comp", path_spec, where_spec, self.proj.to_spec())
 
@@ -1204,7 +1210,13 @@ class SubqueryExpr(Expression):
         """Converts this subquery into an AST spec descriptor tuple."""
         if _has_mutations(self.subquery):
             raise ValueError("Subqueries do not support mutating clauses (CREATE/MERGE/SET/DELETE)")
-        sub_spec = self.subquery.to_spec() if hasattr(self.subquery, "to_spec") else self.subquery
+        to_native = getattr(self.subquery, "_to_native_builder", None)
+        if callable(to_native):
+            sub_spec = to_native()
+        elif hasattr(self.subquery, "to_spec"):
+            sub_spec = self.subquery.to_spec()
+        else:
+            sub_spec = self.subquery
         return (self.kind, sub_spec)
 
     def __repr__(self) -> str:

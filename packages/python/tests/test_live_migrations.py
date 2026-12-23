@@ -646,12 +646,12 @@ def test_live_neo4j_project_config_guardrails_and_session_from_profile(
 
     client = NativeClient(cleanup_uri, min_idle=1, max_size=2)
     try:
-        ro_runner = Migrator.from_project(tmp_path, profile="ro")
+        ro_runner = Migrator.from_profile("ro", path=tmp_path)
         with pytest.raises(VoyagerError) as exc_ro:
             ro_runner.upgrade()
         assert exc_ro.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
 
-        prod_runner = Migrator.from_project(tmp_path, profile="prod")
+        prod_runner = Migrator.from_profile("prod", path=tmp_path)
         up = prod_runner.upgrade()
         assert up["applied_revisions"] == [rev_id]
 

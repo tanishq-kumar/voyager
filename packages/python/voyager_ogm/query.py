@@ -1894,11 +1894,7 @@ class Query:
             self._native.where_expr(spec)
         return self
 
-    def to_spec(self) -> Any:
-        """Returns the underlying native query builder handle for subquery embedding."""
-        return self._native
-
-    def to_spec_dict(self) -> dict[str, Any]:
+    def to_spec(self) -> dict[str, Any]:
         """Serialises this query into a Query Spec v1 document.
 
         The returned dictionary is JSON-serialisable (arrays are Python lists)
@@ -1925,6 +1921,14 @@ class Query:
         """
         return self._native.to_spec_dict()
 
+    def _to_native_builder(self) -> NativeQueryBuilder:
+        """Returns the internal native query builder handle for subquery embedding."""
+        return self._native
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Alias for :meth:`to_spec` returning a Query Spec v1 document."""
+        return self.to_spec()
+
     def to_json(self, **json_kwargs: Any) -> str:
         """Serialises this query into a Query Spec v1 JSON string.
 
@@ -1932,11 +1936,11 @@ class Query:
             **json_kwargs: Keyword arguments forwarded to :func:`json.dumps`.
 
         Returns:
-            The JSON text of :meth:`to_spec_dict`.
+            The JSON text of :meth:`to_spec`.
         """
         import json
 
-        return json.dumps(self.to_spec_dict(), **json_kwargs)
+        return json.dumps(self.to_spec(), **json_kwargs)
 
     def where_not(self, *predicates: Any) -> Query:
         """Applies negated filter predicates `NOT (pred)` to the current query path.

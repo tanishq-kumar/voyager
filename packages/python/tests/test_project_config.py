@@ -149,7 +149,19 @@ def test_pyproject_fallback_conflict_and_plaintext_password_rejection(
     assert exc_pw.value.code == "CONFIG_ERROR"
 
 
-def test_migrator_from_project_and_session_from_profile_opt_in_only(
+def test_from_profile_signatures_are_unified_and_from_project_removed() -> None:
+    import inspect
+
+    for cls in (Session, AsyncSession, MigrationRunner):
+        assert not hasattr(cls, "from_project")
+        params = list(inspect.signature(cls.from_profile).parameters.values())
+        assert [param.name for param in params[:3]] == ["profile", "path", "env_file"]
+        assert params[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert params[1].kind is inspect.Parameter.KEYWORD_ONLY
+        assert params[2].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_migrator_from_profile_and_session_from_profile_opt_in_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
@@ -199,10 +211,10 @@ def test_migrator_from_project_and_session_from_profile_opt_in_only(
     assert async_prof_session.graph_name == "zz_cfg492_graph"
     assert async_prof_session.protected is True
 
-    # Opt-in Migrator.from_project wires directory, custom sum_file, and profile guardrails.
-    runner = Migrator.from_project(
-        tmp_path,
-        profile="local",
+    # Opt-in Migrator.from_profile wires directory, custom sum_file, and profile guardrails.
+    runner = Migrator.from_profile(
+        "local",
+        path=tmp_path,
         env_file=env_file,
         source="bolt://127.0.0.1:7687",
     )
@@ -215,7 +227,7 @@ def test_migrator_from_project_and_session_from_profile_opt_in_only(
     assert runner._allow_destructive is False
 
 
-def test_from_project_with_source_skips_missing_credentials_and_session_enforces_read_only(
+def test_from_profile_with_source_skips_missing_credentials_and_session_enforces_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
@@ -234,9 +246,9 @@ def test_from_project_with_source_skips_missing_credentials_and_session_enforces
     )
 
     # Finding #12: supplying `source=` must NOT fail on unset profile `password_env`.
-    runner = Migrator.from_project(
-        tmp_path,
-        profile="ro",
+    runner = Migrator.from_profile(
+        "ro",
+        path=tmp_path,
         source="bolt://127.0.0.1:7687",
     )
     assert runner._read_only is True
