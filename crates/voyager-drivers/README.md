@@ -4,7 +4,7 @@
 [![docs.rs](https://img.shields.io/docsrs/voyager-drivers.svg)](https://docs.rs/voyager-drivers)
 [![CI](https://github.com/tanishq-kumar/voyager/actions/workflows/ci.yml/badge.svg)](https://github.com/tanishq-kumar/voyager/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/LICENSE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.87-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/Cargo.toml)
 
 **Native asynchronous driver layer for Voyager OGM: connection pooling, wire protocols, and Arrow results.**
 
@@ -193,7 +193,7 @@ postgresql://app:secret@pg.example.com/graph?sslmode=verify-full&sslrootcert=/et
 
 ## MSRV
 
-Rust **1.87.0** (the workspace `rust-version`).
+Rust **1.98.0** (the workspace `rust-version`).
 
 ## License
 

@@ -18,8 +18,8 @@ ignore = [
     # replacement yet. Pulled in by arrow (shipped) and neo4rs (bench-only). Not a vulnerability.
     # Re-evaluate when arrow moves off chrono. Tracked in the security-hardening issue.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained: via arrow, no alternative yet" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained: via neo4rs, bench-only" },
-    { id = "RUSTSEC-2026-0559", reason = "chrono-tz-build unmaintained: build dep of chrono-tz, bench-only" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained: shipped via arrow-array chrono-tz feature; also via neo4rs, bench-only" },
+    { id = "RUSTSEC-2026-0559", reason = "chrono-tz-build unmaintained: build dep of chrono-tz, shipped via arrow-array chrono-tz feature; also via neo4rs, bench-only" },
 ]
 
 # Every dependency must use a license compatible with MIT OR Apache-2.0

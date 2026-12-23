@@ -103,7 +103,7 @@ The Rust crates publish pre-releases to crates.io. Cargo never selects them for 
 
 ### Rust
 
-All three crates require **Rust 1.87.0** or newer (the workspace `rust-version`).
+All three crates require **Rust 1.98.0** or newer (the workspace `rust-version`).
 
 #### `voyager-ogm`: query compiler
 

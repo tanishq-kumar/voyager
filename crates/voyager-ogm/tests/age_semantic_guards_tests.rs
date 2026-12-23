@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Apache AGE semantic rewrites and conformance tests.
 
 use std::collections::HashMap;

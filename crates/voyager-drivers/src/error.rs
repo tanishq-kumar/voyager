@@ -299,15 +299,15 @@ pub fn position_from_error_message(message: &str) -> Option<crate::engine::Notif
         return Some(position);
     }
     let tail = message.rsplit('\n').next().unwrap_or(message).trim_end();
-    if let Some(start) = tail.rfind("line ") {
-        if let Some(position) = parse_line_position(&tail[start..]) {
-            return Some(position);
-        }
+    if let Some(start) = tail.rfind("line ")
+        && let Some(position) = parse_line_position(&tail[start..])
+    {
+        return Some(position);
     }
-    if let Some(start) = tail.rfind("pos ") {
-        if let Some(position) = parse_falkordb_position(&tail[start..]) {
-            return Some(position);
-        }
+    if let Some(start) = tail.rfind("pos ")
+        && let Some(position) = parse_falkordb_position(&tail[start..])
+    {
+        return Some(position);
     }
     let first_line = message.split('\n').next().unwrap_or(message);
     if let Some((_, rest)) = first_line.split_once("Error on line ") {

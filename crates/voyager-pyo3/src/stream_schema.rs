@@ -176,10 +176,10 @@ fn arrow_cell_to_json(
         }
         DataType::Utf8 => {
             let s = array.as_string::<i32>().value(row);
-            if is_json_encoded_utf8_field(field) {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
-                    return Ok(parsed);
-                }
+            if is_json_encoded_utf8_field(field)
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s)
+            {
+                return Ok(parsed);
             }
             Ok(serde_json::Value::String(s.to_string()))
         }

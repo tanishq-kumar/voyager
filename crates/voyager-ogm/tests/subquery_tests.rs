@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! `COLLECT { ... }` expressions and anonymous `CALL { ... }` subquery clauses.
 
 use voyager_ogm::ErrorCode;

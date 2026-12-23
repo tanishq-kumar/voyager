@@ -3110,13 +3110,13 @@ pub(crate) fn decode_cypher_unicode_escapes(statement: &str) -> Option<String> {
     while index < chars.len() {
         let ch = chars[index];
         if ch == '\\' {
-            if chars.get(index + 1) == Some(&'u') {
-                if let Some(decoded_ch) = decode_cypher_unicode_escape_at(&chars, index) {
-                    decoded.push(decoded_ch);
-                    index += decoded_ch.len_utf16() * 6;
-                    changed = true;
-                    continue;
-                }
+            if chars.get(index + 1) == Some(&'u')
+                && let Some(decoded_ch) = decode_cypher_unicode_escape_at(&chars, index)
+            {
+                decoded.push(decoded_ch);
+                index += decoded_ch.len_utf16() * 6;
+                changed = true;
+                continue;
             }
             decoded.push(ch);
             index += 1;

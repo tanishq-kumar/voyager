@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live rule-on/rule-off equivalence checks for `SubqueryPredicatePushdown` and
 //! `EdgePredicatePushdown`.
 //!

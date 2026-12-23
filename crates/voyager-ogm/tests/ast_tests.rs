@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 use std::mem::size_of;
 use voyager_ogm::Error;
 use voyager_ogm::ast::*;

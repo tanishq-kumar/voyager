@@ -74,6 +74,11 @@ check-features:
     cargo clippy -p voyager-ogm --no-default-features --features serde -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --features arrow -- -D warnings
     cargo clippy -p voyager-ogm -- -D warnings
+    cargo clippy -p voyager-ogm --no-default-features --all-targets -- -D warnings
+    cargo clippy -p voyager-ogm --no-default-features --features serde --all-targets -- -D warnings
+    cargo clippy -p voyager-ogm --no-default-features --features arrow --all-targets -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features --features testkit -- -D warnings
     cargo clippy -p voyager-drivers --no-default-features --features bolt -- -D warnings
     cargo clippy -p voyager-drivers --no-default-features --features postgres -- -D warnings
     cargo clippy -p voyager-drivers --no-default-features --features redis -- -D warnings
@@ -81,9 +86,19 @@ check-features:
     cargo clippy -p voyager-drivers --no-default-features --features tls -- -D warnings
     cargo clippy -p voyager-drivers --no-default-features --features bolt,tls -- -D warnings
     cargo clippy -p voyager-drivers --no-default-features --features bolt,postgres,redis,arrow -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features --all-targets -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features --features bolt --all-targets -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features --features postgres --all-targets -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features --features redis --all-targets -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features --features tls --all-targets -- -D warnings
+    cargo clippy -p voyager-drivers --no-default-features --features testkit --all-targets -- -D warnings
     cargo clippy -p voyager-cli --no-default-features --features bolt,postgres,redis -- -D warnings
+    cargo clippy -p voyager-cli --no-default-features --all-targets -- -D warnings
+    cargo clippy -p voyager-cli --no-default-features --features shell --all-targets -- -D warnings
+    cargo clippy -p voyager-cli --no-default-features --features bolt,postgres,redis --all-targets -- -D warnings
     cargo clippy -p voyager-drivers -- -D warnings
     cargo clippy -p voyager-drivers --all-features -- -D warnings
+    cargo test -p voyager-drivers --no-default-features --features bolt,postgres,redis,arrow --test tls_tests
 
 # Rebuild only the Python native extension into the venv (inner dev loop)
 dev:
@@ -216,7 +231,7 @@ machete:
 # Lockfiles are listed explicitly so the scan never depends on .gitignore; bun.lock is scanned only when present.
 # Accepted findings live in osv-scanner.toml.
 audit:
-    osv-scanner scan source -L Cargo.lock -L uv.lock {{ if path_exists("bun.lock") == "true" { "-L bun.lock" } else { "" } }}
+    osv-scanner scan source --config=osv-scanner.toml -L Cargo.lock -L uv.lock {{ if path_exists("bun.lock") == "true" { "-L bun.lock" } else { "" } }}
 
 # Live clippy while YOU edit (bacon). Uses its own target dir so it never fights agents or `just` for the cargo build lock.
 watch job="clippy":

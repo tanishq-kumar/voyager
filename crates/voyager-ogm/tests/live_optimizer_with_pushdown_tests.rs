@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live result-equivalence checks for pass-through `WITH` predicate pushdown.
 //!
 //! Every checked statement is built with [`QueryBuilder`] and compiled by Voyager

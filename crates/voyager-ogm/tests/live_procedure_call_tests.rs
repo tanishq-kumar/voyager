@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live procedure-call semantics on every engine that supports `CALL`.
 //!
 //! Every statement under test is built with [`QueryBuilder`] and compiled by

@@ -1338,16 +1338,17 @@ mod legacy_origin_main {
             if next < chars.len() && chars[next] == '{' {
                 continue;
             }
-            if next < chars.len() && chars[next] == '(' {
-                if let Some(after_paren) = skip_balanced_delimiters(&chars, next, '(', ')') {
-                    let mut brace = after_paren;
-                    while brace < chars.len() && chars[brace].is_whitespace() {
-                        brace += 1;
-                    }
-                    if brace < chars.len() && chars[brace] == '{' {
-                        index = brace + 1;
-                        continue;
-                    }
+            if next < chars.len()
+                && chars[next] == '('
+                && let Some(after_paren) = skip_balanced_delimiters(&chars, next, '(', ')')
+            {
+                let mut brace = after_paren;
+                while brace < chars.len() && chars[brace].is_whitespace() {
+                    brace += 1;
+                }
+                if brace < chars.len() && chars[brace] == '{' {
+                    index = brace + 1;
+                    continue;
                 }
             }
             let (procedure, after) = parse_statement_procedure(&chars, index);

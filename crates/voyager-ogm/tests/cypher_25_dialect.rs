@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Cypher 25 target coverage for the shared query dialect.
 
 use serde_json::json;

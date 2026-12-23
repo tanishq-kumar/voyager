@@ -1115,10 +1115,8 @@ pub(crate) fn sql_guard_violation(
     if let Some(reason) = copy_streaming_reason(&scanned, query) {
         return Some(SqlGuardViolation::CopyStreaming(reason));
     }
-    if check_read_only {
-        if let Some(reason) = read_only_unsafe_reason(&scanned, query) {
-            return Some(SqlGuardViolation::ReadOnly(reason));
-        }
+    if check_read_only && let Some(reason) = read_only_unsafe_reason(&scanned, query) {
+        return Some(SqlGuardViolation::ReadOnly(reason));
     }
     None
 }

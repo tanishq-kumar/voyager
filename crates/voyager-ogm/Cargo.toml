@@ -7,9 +7,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/voyager-ogm"
 keywords = ["graph", "ogm", "cypher", "sql-pgq", "query-builder"]
 categories = ["database", "compilers"]
 readme = "README.md"
+exclude = ["tests/"]
 
 [lints]
 workspace = true
@@ -49,6 +52,7 @@ harness = false
 [[bench]]
 name = "migrations_bench"
 harness = false
+required-features = ["serde"]
 
 [[bench]]
 name = "governance_bench"

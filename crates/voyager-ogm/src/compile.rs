@@ -100,19 +100,18 @@ impl Dialect {
                     self.canonical_name()
                 ));
             }
-            Self::Cypher25 => {
-                // Cypher 25 supports `acyclic`, `trail`, and bounded `walk`; only
-                // `simple` (and unknown modes) lack a Cypher 25 keyword. Unbounded
-                // `walk` is checked against the AST in `warnings_for_query_path_modes`.
+            // Cypher 25 supports `acyclic`, `trail`, and bounded `walk`; only
+            // `simple` (and unknown modes) lack a Cypher 25 keyword. Unbounded
+            // `walk` is checked against the AST in `warnings_for_query_path_modes`.
+            Self::Cypher25
                 if !mode.eq_ignore_ascii_case("acyclic")
                     && !mode.eq_ignore_ascii_case("trail")
-                    && !mode.eq_ignore_ascii_case("walk")
-                {
-                    warnings.push(format!(
-                        "Dialect '{}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted.",
-                        self.canonical_name()
-                    ));
-                }
+                    && !mode.eq_ignore_ascii_case("walk") =>
+            {
+                warnings.push(format!(
+                    "Dialect '{}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted.",
+                    self.canonical_name()
+                ));
             }
             _ => {}
         }

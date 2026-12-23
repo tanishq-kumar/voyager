@@ -620,13 +620,13 @@ fn fold_binary_op(
     let right_node = arena.get(right)?.clone();
 
     // 1. Both are literals -> direct evaluation
-    if let (AstNode::Literal(l_val), AstNode::Literal(r_val)) = (&left_node, &right_node) {
-        if let Some(folded) = eval_binary_literals(l_val, op, r_val) {
-            ctx.record(|| {
-                format!("constant_folding: folded `{op:?}` literal expression -> `{folded:?}`")
-            });
-            return Ok(arena.alloc(AstNode::Literal(folded)));
-        }
+    if let (AstNode::Literal(l_val), AstNode::Literal(r_val)) = (&left_node, &right_node)
+        && let Some(folded) = eval_binary_literals(l_val, op, r_val)
+    {
+        ctx.record(|| {
+            format!("constant_folding: folded `{op:?}` literal expression -> `{folded:?}`")
+        });
+        return Ok(arena.alloc(AstNode::Literal(folded)));
     }
 
     // 2. Boolean identity and short-circuit laws
@@ -747,36 +747,36 @@ fn fold_binary_op(
                 } = left_node
                 {
                     let inner_r_node = arena.get(inner_r)?.clone();
-                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node {
-                        if let Some(sum) = inner_c.checked_add(r_const) {
-                            ctx.record(|| {
-                                format!(
-                                    "constant_folding: reassociated `(... + {inner_c}) + {r_const}` -> `... + {sum}`"
-                                )
-                            });
-                            let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(sum)));
-                            return Ok(arena.alloc(AstNode::BinaryExpression {
-                                left: inner_l,
-                                op: BinaryOp::Add,
-                                right: new_lit,
-                            }));
-                        }
+                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node
+                        && let Some(sum) = inner_c.checked_add(r_const)
+                    {
+                        ctx.record(|| {
+                            format!(
+                                "constant_folding: reassociated `(... + {inner_c}) + {r_const}` -> `... + {sum}`"
+                            )
+                        });
+                        let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(sum)));
+                        return Ok(arena.alloc(AstNode::BinaryExpression {
+                            left: inner_l,
+                            op: BinaryOp::Add,
+                            right: new_lit,
+                        }));
                     }
                     let inner_l_node = arena.get(inner_l)?.clone();
-                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_l_node {
-                        if let Some(sum) = inner_c.checked_add(r_const) {
-                            ctx.record(|| {
-                                format!(
-                                    "constant_folding: reassociated `({inner_c} + ...) + {r_const}` -> `... + {sum}`"
-                                )
-                            });
-                            let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(sum)));
-                            return Ok(arena.alloc(AstNode::BinaryExpression {
-                                left: inner_r,
-                                op: BinaryOp::Add,
-                                right: new_lit,
-                            }));
-                        }
+                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_l_node
+                        && let Some(sum) = inner_c.checked_add(r_const)
+                    {
+                        ctx.record(|| {
+                            format!(
+                                "constant_folding: reassociated `({inner_c} + ...) + {r_const}` -> `... + {sum}`"
+                            )
+                        });
+                        let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(sum)));
+                        return Ok(arena.alloc(AstNode::BinaryExpression {
+                            left: inner_r,
+                            op: BinaryOp::Add,
+                            right: new_lit,
+                        }));
                     }
                 }
             }
@@ -788,20 +788,20 @@ fn fold_binary_op(
                 } = left_node
                 {
                     let inner_r_node = arena.get(inner_r)?.clone();
-                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node {
-                        if let Some(sum) = inner_c.checked_add(r_const) {
-                            ctx.record(|| {
-                                format!(
-                                    "constant_folding: reassociated `(... - {inner_c}) - {r_const}` -> `... - {sum}`"
-                                )
-                            });
-                            let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(sum)));
-                            return Ok(arena.alloc(AstNode::BinaryExpression {
-                                left: inner_l,
-                                op: BinaryOp::Sub,
-                                right: new_lit,
-                            }));
-                        }
+                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node
+                        && let Some(sum) = inner_c.checked_add(r_const)
+                    {
+                        ctx.record(|| {
+                            format!(
+                                "constant_folding: reassociated `(... - {inner_c}) - {r_const}` -> `... - {sum}`"
+                            )
+                        });
+                        let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(sum)));
+                        return Ok(arena.alloc(AstNode::BinaryExpression {
+                            left: inner_l,
+                            op: BinaryOp::Sub,
+                            right: new_lit,
+                        }));
                     }
                 }
             }
@@ -813,20 +813,20 @@ fn fold_binary_op(
                 } = left_node
                 {
                     let inner_r_node = arena.get(inner_r)?.clone();
-                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node {
-                        if let Some(prod) = inner_c.checked_mul(r_const) {
-                            ctx.record(|| {
-                                format!(
-                                    "constant_folding: reassociated `(... * {inner_c}) * {r_const}` -> `... * {prod}`"
-                                )
-                            });
-                            let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(prod)));
-                            return Ok(arena.alloc(AstNode::BinaryExpression {
-                                left: inner_l,
-                                op: BinaryOp::Mul,
-                                right: new_lit,
-                            }));
-                        }
+                    if let AstNode::Literal(LiteralValue::Int64(inner_c)) = inner_r_node
+                        && let Some(prod) = inner_c.checked_mul(r_const)
+                    {
+                        ctx.record(|| {
+                            format!(
+                                "constant_folding: reassociated `(... * {inner_c}) * {r_const}` -> `... * {prod}`"
+                            )
+                        });
+                        let new_lit = arena.alloc(AstNode::Literal(LiteralValue::Int64(prod)));
+                        return Ok(arena.alloc(AstNode::BinaryExpression {
+                            left: inner_l,
+                            op: BinaryOp::Mul,
+                            right: new_lit,
+                        }));
                     }
                 }
             }

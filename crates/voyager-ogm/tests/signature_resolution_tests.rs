@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Label-set signature resolution tests for `SchemaRegistry` and `SchemaDocument`.
 
 use std::collections::BTreeMap;

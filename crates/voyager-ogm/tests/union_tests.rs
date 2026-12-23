@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! `UNION` / `UNION ALL` builder, validation, and dialect lowering tests.
 
 use voyager_ogm::ast::{

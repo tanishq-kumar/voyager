@@ -83,7 +83,7 @@ voyager --version
 
 ### The `voy` alias
 
-`voy` is a short alias for `voyager`. The release archives include it: a symlink on Linux and macOS, and a `voy.cmd` shim on Windows. `cargo install`, `cargo binstall` and `pip` install only `voyager`; add the alias yourself if you want it:
+`voy` is a short alias for `voyager`. The release archives include it: a symlink on Linux and macOS, and a `voy.cmd` shim on Windows. `cargo install`, `cargo binstall` and `pip` install only `voyager`: the PyPI wheel is built with maturin `bindings = "bin"`, which maps the single compiled Cargo binary to one console script and has no alias/shim entry, while a second Cargo binary would duplicate the executable in every wheel. Add the alias yourself if you want it:
 
 ```bash
 alias voy=voyager                # bash / zsh
@@ -1026,7 +1026,7 @@ In `--format json`, a failing command leaves stdout empty and writes exactly one
 
 ## MSRV
 
-Rust **1.87.0** (the workspace `rust-version`).
+Rust **1.98.0** (the workspace `rust-version`).
 
 ## License
 

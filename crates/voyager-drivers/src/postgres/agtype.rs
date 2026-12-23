@@ -1195,7 +1195,7 @@ fn decode_pg_bytea(raw: &str) -> Option<Vec<u8>> {
         };
         let bytes = hex.as_bytes();
         let mut out = Vec::with_capacity(bytes.len() / 2);
-        for chunk in bytes.chunks_exact(2) {
+        for chunk in bytes.as_chunks::<2>().0 {
             out.push((hex_val(chunk[0])? << 4) | hex_val(chunk[1])?);
         }
         return Some(out);

@@ -518,16 +518,16 @@ impl SchemaBuilder {
         }
 
         for ((kind, declared_owner, name), type_name) in &self.declared_types {
-            if *kind == entity && declared_owner == owner {
-                if let Some(property) = properties.get_mut(name) {
-                    property.type_name = Some(type_name.clone());
-                    if let Some(ft) = self.declared_field_types.get(&(
-                        entity,
-                        declared_owner.clone(),
-                        name.clone(),
-                    )) {
-                        property.element_type = ft.list_element_type();
-                    }
+            if *kind == entity
+                && declared_owner == owner
+                && let Some(property) = properties.get_mut(name)
+            {
+                property.type_name = Some(type_name.clone());
+                if let Some(ft) =
+                    self.declared_field_types
+                        .get(&(entity, declared_owner.clone(), name.clone()))
+                {
+                    property.element_type = ft.list_element_type();
                 }
             }
         }

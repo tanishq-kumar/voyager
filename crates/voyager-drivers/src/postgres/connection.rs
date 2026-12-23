@@ -431,13 +431,13 @@ fn reject_multiple_statements(
             statements += 1;
         }
     }
-    if has_error {
-        if let Some(message) = crate::postgres::params::unterminated_query_text_message(
+    if has_error
+        && let Some(message) = crate::postgres::params::unterminated_query_text_message(
             query,
             standard_conforming_strings,
-        ) {
-            return Err(NetError::UnterminatedQueryText(message));
-        }
+        )
+    {
+        return Err(NetError::UnterminatedQueryText(message));
     }
     if statements <= 1 {
         return Ok(());
@@ -2383,14 +2383,13 @@ impl PostgresConnection {
         lookup.commit(&mut self.pg_type_names, lookup_names);
         cursor.decoder.apply_type_names(&self.pg_type_names);
         cursor.refresh_metadata();
-        if savepoint {
-            if let Err(error) = self
+        if savepoint
+            && let Err(error) = self
                 .internal_simple_query("RELEASE SAVEPOINT voyager_ty")
                 .await
-            {
-                debug!("PostgreSQL type-name savepoint release failed: {error}");
-                return Err(error);
-            }
+        {
+            debug!("PostgreSQL type-name savepoint release failed: {error}");
+            return Err(error);
         }
         self.finish_resolved_stream(cursor, command_complete, wrap_read_only)
             .await

@@ -448,17 +448,16 @@ impl QueryBuilder {
 
     /// Checks if a variable has already been declared in a pattern in this query.
     pub fn is_variable_declared(&self, var: &str) -> bool {
-        if let Some(ref pending) = self.pending_edge {
-            if let Some(ref v) = pending.variable {
-                if v == var {
-                    return true;
-                }
-            }
+        if let Some(ref pending) = self.pending_edge
+            && let Some(ref v) = pending.variable
+            && v == var
+        {
+            return true;
         }
-        if let Some(ref v) = self.current_path_variable {
-            if v == var {
-                return true;
-            }
+        if let Some(ref v) = self.current_path_variable
+            && v == var
+        {
+            return true;
         }
         for node in self.arena.nodes() {
             match node {
@@ -499,12 +498,12 @@ impl QueryBuilder {
                 _ => {}
             }
         }
-        if let Some(ref pending) = self.pending_edge {
-            if let (Some(var), Some(expr)) = (&pending.variable, &pending.label_expression) {
-                if labels.iter().any(|lbl| expr.contains_label(lbl)) && !vars.contains(var) {
-                    vars.push(var.clone());
-                }
-            }
+        if let Some(ref pending) = self.pending_edge
+            && let (Some(var), Some(expr)) = (&pending.variable, &pending.label_expression)
+            && labels.iter().any(|lbl| expr.contains_label(lbl))
+            && !vars.contains(var)
+        {
+            vars.push(var.clone());
         }
         vars
     }
@@ -1895,10 +1894,10 @@ impl QueryBuilder {
             self.flush_call_where_predicates();
             self.call_clause_active = false;
         }
-        if self.clause_mode == Some(ClauseMode::Merge) {
-            if let Some(ref v) = variable {
-                self.last_merged_variable = Some(v.clone());
-            }
+        if self.clause_mode == Some(ClauseMode::Merge)
+            && let Some(ref v) = variable
+        {
+            self.last_merged_variable = Some(v.clone());
         }
         let node_handle = self.arena.alloc(AstNode::NodePattern {
             variable,
@@ -2609,20 +2608,19 @@ impl QueryBuilder {
     /// Folds an equality predicate `var.prop = val` into the inline properties of the active MERGE pattern.
     pub fn fold_merge_eq(&mut self, var: &str, prop: &str, val: LiteralValue) -> Result<()> {
         let mut target_handle: Option<NodeHandle> = None;
-        if let Some(start_handle) = self.current_path_start {
-            if let Ok(AstNode::NodePattern { variable, .. }) = self.arena.get(start_handle) {
-                if variable.as_deref() == Some(var) || (variable.is_none() && var.is_empty()) {
-                    target_handle = Some(start_handle);
-                }
-            }
+        if let Some(start_handle) = self.current_path_start
+            && let Ok(AstNode::NodePattern { variable, .. }) = self.arena.get(start_handle)
+            && (variable.as_deref() == Some(var) || (variable.is_none() && var.is_empty()))
+        {
+            target_handle = Some(start_handle);
         }
         if target_handle.is_none() {
             for &edge_handle in &self.current_edges {
-                if let Ok(AstNode::EdgePattern { variable, .. }) = self.arena.get(edge_handle) {
-                    if variable.as_deref() == Some(var) {
-                        target_handle = Some(edge_handle);
-                        break;
-                    }
+                if let Ok(AstNode::EdgePattern { variable, .. }) = self.arena.get(edge_handle)
+                    && variable.as_deref() == Some(var)
+                {
+                    target_handle = Some(edge_handle);
+                    break;
                 }
             }
         }

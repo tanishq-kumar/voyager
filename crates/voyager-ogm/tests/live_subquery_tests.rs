@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live `COLLECT { ... }` and anonymous `CALL { ... }` subqueries.
 //!
 //! Every statement under test is built with [`QueryBuilder`] and compiled by

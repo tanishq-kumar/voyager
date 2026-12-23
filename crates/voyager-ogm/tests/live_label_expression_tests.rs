@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live label-expression semantics on every reachable engine.
 //!
 //! Every statement under test is built with [`QueryBuilder`] and compiled by Voyager;

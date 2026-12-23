@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Query Spec `LabelExpr` forms, label-expression export, and dialect guards.
 
 use serde_json::{Value, json};

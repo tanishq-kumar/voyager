@@ -4,7 +4,7 @@
 [![crates.io downloads](https://img.shields.io/crates/d/voyager-cli.svg)](https://crates.io/crates/voyager-cli)
 [![CI](https://github.com/tanishq-kumar/voyager/actions/workflows/ci.yml/badge.svg)](https://github.com/tanishq-kumar/voyager/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/LICENSE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.87-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/Cargo.toml)
 
 `voyager` is the command-line interface for Voyager OGM. One binary runs queries and an interactive shell against Neo4j, Memgraph, FalkorDB, Apache AGE and PostgreSQL SQL/PGQ, compiles Query Spec documents to each engine's dialect, inspects live schemas and manages migrations.
 
@@ -17,7 +17,7 @@
 - Cargo: `cargo install voyager-cli`
 - Python: `pip install "voyager-ogm[cli]"` or `pip install voyager-cli` (with `uv`, use `uv add` or `uv pip install`)
 
-Check the installed version with `voyager --version`. Release archives include the `voy` alias; `cargo install`, `cargo binstall` and `pip` install only `voyager`, so add `alias voy=voyager` (bash/zsh) or `Set-Alias voy voyager` (PowerShell) if you want the short name. The Linux `-gnu` archives need glibc 2.28 or newer and the static `musl` archive runs on any x86_64 Linux.
+Check the installed version with `voyager --version`. Release archives include the `voy` alias; `cargo install`, `cargo binstall` and `pip` install only `voyager`. The PyPI wheel ships only `voyager` because maturin's `bindings = "bin"` packaging maps the single compiled Cargo binary to one console script and has no alias/shim entry, while a second Cargo binary would duplicate the full executable in every wheel; add `alias voy=voyager` (bash/zsh) or `Set-Alias voy voyager` (PowerShell) if you want the short name. The Linux `-gnu` archives need glibc 2.28 or newer and the static `musl` archive runs on any x86_64 Linux.
 
 ## Quick start
 

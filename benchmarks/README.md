@@ -37,7 +37,7 @@ No memory/RSS chart is committed in this file. The result-path harness does meas
 
 Versions come from `containers/compose.yaml` and the workspace manifests:
 
-- Rust workspace: edition 2024, MSRV **1.87.0**; PyO3 **0.29** (`abi3-py311`).
+- Rust workspace: edition 2024, MSRV **1.98.0**; PyO3 **0.29** (`abi3-py311`).
 - Python: **>= 3.11**.
 - Neo4j: `neo4j:5.26-community` by default (Enterprise is opt-in and needs a licence).
 - Memgraph: `memgraph-mage:3.14.0`.

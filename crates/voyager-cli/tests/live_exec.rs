@@ -1268,19 +1268,19 @@ fn live_exec_positional_dash_runs_the_piped_statement() {
         );
         eprintln!("[live] {} exec - took {elapsed:?}", engine.name);
 
-        if engine.dialect == "falkordb" {
-            if let Ok(parsed) = voyager_drivers::ParsedUri::parse(&engine.raw_uri) {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("runtime");
-                runtime.block_on(async move {
-                    if let Ok(mut conn) = voyager_drivers::RedisConnection::connect(&parsed).await {
-                        let _ = conn.execute_raw(&["GRAPH.DELETE", &graph]).await;
-                        let _ = conn.close().await;
-                    }
-                });
-            }
+        if engine.dialect == "falkordb"
+            && let Ok(parsed) = voyager_drivers::ParsedUri::parse(&engine.raw_uri)
+        {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                if let Ok(mut conn) = voyager_drivers::RedisConnection::connect(&parsed).await {
+                    let _ = conn.execute_raw(&["GRAPH.DELETE", &graph]).await;
+                    let _ = conn.close().await;
+                }
+            });
         }
         checked += 1;
     }

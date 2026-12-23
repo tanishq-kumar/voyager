@@ -32,6 +32,12 @@ dependencies = [
     "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
+[project.urls]
+Homepage = "https://github.com/tanishq-kumar/voyager"
+Repository = "https://github.com/tanishq-kumar/voyager"
+Changelog = "https://github.com/tanishq-kumar/voyager/blob/main/CHANGELOG.md"
+Issues = "https://github.com/tanishq-kumar/voyager/issues"
+
 [project.optional-dependencies]
 duckdb = [
     "duckdb>=2.0.1",
@@ -53,24 +59,6 @@ analytics = [
 ]
 cli = [
     "voyager-cli==0.6.0a1",
-]
-dev = [
-    "pytest>=8.0.0",
-    "pytest-benchmark>=4.0.0",
-    "pytest-asyncio>=0.23.0",
-    "pytest-xdist>=3.5.0",
-    "duckdb>=2.0.1",
-    "neo4j>=5.0.0",
-    "psycopg[binary]>=3.1.0",
-    "sqlalchemy>=2.0.0",
-    "tzdata>=2024.1; sys_platform == 'win32'",
-    "marimo>=0.10.0",
-    "anywidget>=0.9.0",
-    "traitlets>=5.0.0",
-    "networkx>=3.0.0",
-    "ruff>=0.8.0",
-    "mypy>=1.13.0",
-    "maturin>=1.7.0",
 ]
 notebook = [
     "marimo>=0.10.0",
@@ -129,16 +117,28 @@ filterwarnings = [
 
 [dependency-groups]
 dev = [
+    "anywidget>=0.9.0",
     "duckdb==2.0.1",
     "falkordb>=1.7.1",
-    "neomodel>=7.0.0",
-    "pydantic>=2.10.0",
+    "hypothesis>=6.170.17",
+    "jsonschema>=4.26.0",
     "marimo>=0.10.0",
-    "anywidget>=0.9.0",
+    "maturin>=1.7.0",
+    "mypy>=1.13.0",
+    "neo4j>=5.0.0",
+    "neomodel>=7.0.0",
+    "networkx>=3.0.0",
+    "psycopg[binary]>=3.1.0",
+    "pydantic>=2.10.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-benchmark>=4.0.0",
+    "pytest-xdist>=3.5.0",
+    "ruff>=0.8.0",
+    "sqlalchemy>=2.0.0",
     "traitlets>=5.0.0",
     "ty>=1.0.0",
-    "jsonschema>=4.26.0",
-    "hypothesis>=6.170.17",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [tool.ty.environment]

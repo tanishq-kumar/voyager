@@ -728,13 +728,13 @@ fn comparison_atom_variable(
         }
         return Ok(None);
     }
-    if let Some(variable) = property_access_variable(arena, right)? {
-        if scalar_literal(arena, left)? {
-            return Ok(Some(PushableAtom {
-                variable,
-                node_label_only: false,
-            }));
-        }
+    if let Some(variable) = property_access_variable(arena, right)?
+        && scalar_literal(arena, left)?
+    {
+        return Ok(Some(PushableAtom {
+            variable,
+            node_label_only: false,
+        }));
     }
     Ok(None)
 }

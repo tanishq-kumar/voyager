@@ -525,8 +525,7 @@ async fn query_server_version(connection: &mut PostgresConnection) -> Option<Str
     if let Ok(result) = connection
         .execute("SHOW server_version", &HashMap::new())
         .await
-    {
-        if let Some(version) = result
+        && let Some(version) = result
             .batches
             .iter()
             .find(|b| b.num_rows() > 0)
@@ -534,10 +533,9 @@ async fn query_server_version(connection: &mut PostgresConnection) -> Option<Str
                 let col = b.column(0).as_any().downcast_ref::<StringArray>()?;
                 (!col.is_null(0)).then(|| col.value(0).trim().to_string())
             })
-            && !version.is_empty()
-        {
-            return Some(version);
-        }
+        && !version.is_empty()
+    {
+        return Some(version);
     }
     None
 }

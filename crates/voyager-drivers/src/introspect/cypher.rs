@@ -343,20 +343,19 @@ pub(crate) async fn introspect_bolt(
             if let Ok(rows) = source
                 .rows("CALL dbms.components() YIELD versions, edition RETURN versions, edition")
                 .await
+                && let Some(row) = rows.first()
             {
-                if let Some(row) = rows.first() {
-                    edition = parse::string(row, "edition");
-                    if let Some(version) = parse::string_list(row, "versions").into_iter().next() {
-                        server_version = Some(version);
-                    }
+                edition = parse::string(row, "edition");
+                if let Some(version) = parse::string_list(row, "versions").into_iter().next() {
+                    server_version = Some(version);
                 }
             }
         }
         Flavor::Memgraph => {
-            if let Ok(rows) = source.rows("SHOW VERSION").await {
-                if let Some(version) = rows.first().and_then(parse::first_string) {
-                    server_version = Some(version);
-                }
+            if let Ok(rows) = source.rows("SHOW VERSION").await
+                && let Some(version) = rows.first().and_then(parse::first_string)
+            {
+                server_version = Some(version);
             }
         }
         Flavor::FalkorDb => {}

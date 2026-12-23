@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live checks for aggressive pruning of subquery and pattern-comprehension variables.
 //!
 //! The checked statements are built with [`QueryBuilder`] and compiled by Voyager at

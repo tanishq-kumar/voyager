@@ -2625,16 +2625,15 @@ fn parse_shell_command_words(command: &str) -> Result<Vec<ShellToken>> {
                     closed = true;
                     break;
                 }
-                if next == '\\' {
-                    if let Some(&escaped) = chars.peek() {
-                        if matches!(escaped, '"' | '\\' | '$' | '`' | '\n') {
-                            chars.next();
-                            if escaped != '\n' {
-                                current.push(escaped);
-                            }
-                            continue;
-                        }
+                if next == '\\'
+                    && let Some(&escaped) = chars.peek()
+                    && matches!(escaped, '"' | '\\' | '$' | '`' | '\n')
+                {
+                    chars.next();
+                    if escaped != '\n' {
+                        current.push(escaped);
                     }
+                    continue;
                 }
                 current.push(next);
             }
@@ -2913,15 +2912,15 @@ fn collect_glob_matches(
             };
             let rel_norm = rel_from_proj.to_string_lossy().replace('\\', "/");
             let cand_parts: Vec<&str> = rel_norm.split('/').filter(|p| !p.is_empty()).collect();
-            if glob_components_match(&parts, &cand_parts) {
-                if let Some((rel, bytes)) = read_trusted_file_bytes(
+            if glob_components_match(&parts, &cand_parts)
+                && let Some((rel, bytes)) = read_trusted_file_bytes(
                     project_root,
                     canonical_root,
                     &entry_path,
                     "glob match",
-                )? {
-                    inputs.insert(rel, sha256_prefixed(&bytes));
-                }
+                )?
+            {
+                inputs.insert(rel, sha256_prefixed(&bytes));
             }
         }
     }
@@ -3101,15 +3100,10 @@ fn collect_command_tokens_inputs(
             if runner_idx < words.len() {
                 runner_name = command_basename(&words[runner_idx].text);
                 // `uv run -m mod` has `-m` directly without `python`.
-                if words[runner_idx].text == "-m" {
-                    if let Some(mod_tok) = words.get(runner_idx + 1) {
-                        add_python_module_inputs(
-                            project_root,
-                            canonical_root,
-                            &mod_tok.text,
-                            inputs,
-                        )?;
-                    }
+                if words[runner_idx].text == "-m"
+                    && let Some(mod_tok) = words.get(runner_idx + 1)
+                {
+                    add_python_module_inputs(project_root, canonical_root, &mod_tok.text, inputs)?;
                 }
             }
         }

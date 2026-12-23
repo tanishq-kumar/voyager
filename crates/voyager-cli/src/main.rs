@@ -2497,7 +2497,9 @@ fn render_json(value: &Value) -> String {
 mod tests {
     use super::connection::apply_credentials;
     use super::*;
-    use crate::error::{EXIT_DATA_OR_CHECK, EXIT_RUNTIME, EXIT_USAGE};
+    #[cfg(any(feature = "bolt", feature = "postgres", feature = "redis"))]
+    use crate::error::EXIT_RUNTIME;
+    use crate::error::{EXIT_DATA_OR_CHECK, EXIT_USAGE};
     use serde_json::json;
     use voyager_drivers::Auth;
 

@@ -19,19 +19,20 @@ id = "RUSTSEC-2025-0134"
 reason = "rustls-pemfile: via neo4rs, bench-only"
 
 # chrono family declared unmaintained (chronotope/chrono#1768); all versions affected, no replacement.
-# chrono comes in via arrow (shipped); chrono-tz(-build) via neo4rs (bench-only). Expires to force a re-check.
+# chrono and chrono-tz(-build) ship via arrow-array's chrono-tz feature (chrono-tz also comes in via neo4rs,
+# bench-only). Expires to force a re-check.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"
-ignoreUntil = 2027-02-17
+effectiveUntil = 2027-02-17
 reason = "chrono unmaintained: via arrow, no alternative yet"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0555"
-ignoreUntil = 2027-02-17
-reason = "chrono-tz unmaintained: via neo4rs, bench-only"
+effectiveUntil = 2027-02-17
+reason = "chrono-tz unmaintained: shipped via arrow-array chrono-tz feature; also via neo4rs, bench-only"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0559"
-ignoreUntil = 2027-02-17
-reason = "chrono-tz-build unmaintained: build dep of chrono-tz, bench-only"
+effectiveUntil = 2027-02-17
+reason = "chrono-tz-build unmaintained: build dep of chrono-tz, shipped via arrow-array chrono-tz feature; also via neo4rs, bench-only"

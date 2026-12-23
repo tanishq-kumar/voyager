@@ -2,7 +2,9 @@ use super::*;
 use crate::OutputFormat;
 use crate::output::{ColorChoice, OutputSettings};
 use reedline::{HistoryItem, SearchDirection, SearchQuery, ValidationResult};
-use voyager_drivers::{AsyncConnection as _, ResultValue};
+#[cfg(feature = "redis")]
+use voyager_drivers::AsyncConnection as _;
+use voyager_drivers::ResultValue;
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::builder::QueryBuilder;
 
@@ -6005,6 +6007,7 @@ async fn live_shell_banner_reports_postgres_and_age_server_versions() {
     }
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn live_shell_falkordb_query_explain_and_transaction_error() {
     if !reachable(6379) {
@@ -6419,6 +6422,7 @@ async fn live_shell_bare_bolt_falkordb_uses_the_handshake_product_preset() {
     session.shutdown().await;
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn live_shell_compile_uses_connected_falkordb_module_version() {
     if !reachable(6379) {
@@ -7059,6 +7063,7 @@ async fn live_shell_property_completion_on_memgraph() {
     );
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn live_shell_property_completion_on_falkordb() {
     let host = live_host();
@@ -7610,6 +7615,7 @@ async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
     );
 }
 
+#[cfg(feature = "redis")]
 fn footer_server_ms(footer: &str) -> Option<u64> {
     let start = footer.find("(server: ")? + "(server: ".len();
     let rest = &footer[start..];
@@ -7617,10 +7623,12 @@ fn footer_server_ms(footer: &str) -> Option<u64> {
     rest[..end].parse().ok()
 }
 
+#[cfg(feature = "redis")]
 fn footer_has_server_time(footer: &str) -> bool {
     footer.contains("(server: <1 ms)") || footer_server_ms(footer).is_some_and(|server| server > 0)
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn live_shell_server_timing_on_all_engines() {
     let host = live_host();

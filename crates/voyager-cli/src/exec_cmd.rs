@@ -3957,6 +3957,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "shell")]
     #[test]
     fn shell_json_output_stays_without_column_types() {
         use voyager_drivers::ResultValue;

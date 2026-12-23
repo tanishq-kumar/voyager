@@ -255,7 +255,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -289,7 +289,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
-          version: "latest"
+          version: "0.13.8"
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -681,7 +681,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "latest"
+          version: "0.13.8"
 
       - name: Install voyager-ogm[cli] from Local Wheels and Smoke Test
         env:
@@ -782,17 +782,17 @@ jobs:
           path: dist/cli
           merge-multiple: true
 
-      - name: Publish voyager-ogm to TestPyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: dist/ogm/
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-
       - name: Publish voyager-cli to TestPyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/cli/
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+      - name: Publish voyager-ogm to TestPyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/ogm/
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
 
@@ -824,17 +824,17 @@ jobs:
           path: dist/cli
           merge-multiple: true
 
-      - name: Publish voyager-ogm to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: dist/ogm/
-          # Keep re-runs safe: an existing filename is skipped instead of failing.
-          skip-existing: true
-
       - name: Publish voyager-cli to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/cli/
+          # Keep re-runs safe: an existing filename is skipped instead of failing.
+          skip-existing: true
+
+      - name: Publish voyager-ogm to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/ogm/
           # Keep re-runs safe: an existing filename is skipped instead of failing.
           skip-existing: true
 

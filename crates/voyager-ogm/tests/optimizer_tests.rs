@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Comprehensive integration test suite for `AstOptimizer`.
 
 use voyager_ogm::ast::{AstNode, BinaryOp, ExecutionMode, LiteralValue, QueryAstArena};

@@ -264,7 +264,21 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__version__ = version()
+def _package_version() -> str:
+    """Returns the installed PEP 440 distribution version, falling back to the Rust build version."""
+    build_version = version()
+    if "-" not in build_version:
+        return build_version
+    try:
+        from importlib.metadata import PackageNotFoundError
+        from importlib.metadata import version as distribution_version
+
+        return distribution_version("voyager-ogm")
+    except PackageNotFoundError:
+        return build_version
+
+
+__version__ = _package_version()
 
 # Ergonomic Aliases
 func = fn
