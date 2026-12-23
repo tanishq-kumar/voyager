@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Procedure calls in the ordered pipeline: builder, scope, optimizer, emitters
 //! and Query Spec round-trips.
 //!

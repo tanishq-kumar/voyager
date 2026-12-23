@@ -8766,20 +8766,20 @@ fn extract_node_schema(obj: &Bound<'_, PyAny>) -> PyResult<NodeSchema> {
         }
         if obj.hasattr("_schema_relationships")? {
             let decl_obj = obj.getattr("_schema_relationships")?;
-            if let Ok(values) = decl_obj.call_method0("values") {
-                if let Ok(iterator) = values.try_iter() {
-                    for item in iterator.flatten() {
-                        // Relationship descriptors expose ``to_declaration()``;
-                        // plain schema dicts are parsed directly.
-                        let declaration = if item.hasattr("to_declaration")? {
-                            item.call_method0("to_declaration")?
-                        } else {
-                            item
-                        };
-                        node = node.with_relationship_declaration(parse_relationship_declaration(
-                            &declaration,
-                        )?);
-                    }
+            if let Ok(values) = decl_obj.call_method0("values")
+                && let Ok(iterator) = values.try_iter()
+            {
+                for item in iterator.flatten() {
+                    // Relationship descriptors expose ``to_declaration()``;
+                    // plain schema dicts are parsed directly.
+                    let declaration = if item.hasattr("to_declaration")? {
+                        item.call_method0("to_declaration")?
+                    } else {
+                        item
+                    };
+                    node = node.with_relationship_declaration(parse_relationship_declaration(
+                        &declaration,
+                    )?);
                 }
             }
         }

@@ -7,9 +7,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/voyager-lex"
 keywords = ["lexer", "sql", "cypher", "pgq", "no-std"]
 categories = ["compilers", "database", "no-std", "parsing"]
 readme = "README.md"
+exclude = ["tests/"]
 
 [lints]
 workspace = true

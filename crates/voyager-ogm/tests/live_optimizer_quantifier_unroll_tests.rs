@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live equivalence checks for anonymous `*1..1` unrolling.
 //!
 //! Every statement under test is built with [`QueryBuilder`] and compiled by Voyager

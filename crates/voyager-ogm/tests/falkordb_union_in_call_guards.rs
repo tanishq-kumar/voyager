@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! FalkorDB compile guard for a UNION nested inside a CALL subquery.
 
 use serde_json::{Value, json};

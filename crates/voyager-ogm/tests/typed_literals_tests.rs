@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Typed temporal and spatial literal tests: validation, lowering, and Query
 //! Spec round trip.
 

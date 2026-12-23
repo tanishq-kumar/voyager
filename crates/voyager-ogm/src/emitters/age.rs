@@ -231,13 +231,13 @@ fn validate_age_node(
             predicates,
             ..
         } => {
-            if let Some(expr) = label_expression {
-                if !matches!(expr, LabelExpression::Label(_)) {
-                    return Err(Error::UnsupportedFeature {
-                        dialect: "age".to_string(),
-                        feature: "Node pattern with multiple labels - Apache AGE does not support multiple labels per node pattern".to_string(),
-                    });
-                }
+            if let Some(expr) = label_expression
+                && !matches!(expr, LabelExpression::Label(_))
+            {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "age".to_string(),
+                    feature: "Node pattern with multiple labels - Apache AGE does not support multiple labels per node pattern".to_string(),
+                });
             }
             for &p in predicates {
                 validate_age_node(arena, p, visited)?;
@@ -249,13 +249,13 @@ fn validate_age_node(
             target_node,
             ..
         } => {
-            if let Some(expr) = label_expression {
-                if !matches!(expr, LabelExpression::Label(_)) {
-                    return Err(Error::UnsupportedFeature {
-                        dialect: "age".to_string(),
-                        feature: "Relationship pattern with alternative types - Apache AGE does not support relationship type alternation ('|')".to_string(),
-                    });
-                }
+            if let Some(expr) = label_expression
+                && !matches!(expr, LabelExpression::Label(_))
+            {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "age".to_string(),
+                    feature: "Relationship pattern with alternative types - Apache AGE does not support relationship type alternation ('|')".to_string(),
+                });
             }
             for &p in predicates {
                 validate_age_node(arena, p, visited)?;

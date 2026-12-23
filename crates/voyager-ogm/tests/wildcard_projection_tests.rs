@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! First-class wildcard projections: `WITH *` and `RETURN *`.
 
 use voyager_ogm::ast::{AggregationFunc, AstNode, BinaryOp, ProjectionItem};

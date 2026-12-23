@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 use insta::{assert_snapshot, assert_yaml_snapshot};
 use voyager_ogm::ast::*;
 use voyager_ogm::builder::QueryBuilder;

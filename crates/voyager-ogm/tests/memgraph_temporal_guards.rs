@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Memgraph temporal compile guards: zoned time and year/month duration literals.
 
 use voyager_ogm::ast::{BinaryOp, LiteralValue, MapProjectionElement, NodeHandle};

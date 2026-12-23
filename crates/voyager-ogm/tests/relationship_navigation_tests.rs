@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Tests for declarative relationship navigation builders and schema metadata.
 
 use voyager_ogm::ast::{BinaryOp, Direction, LiteralValue};

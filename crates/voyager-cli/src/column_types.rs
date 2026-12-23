@@ -149,7 +149,7 @@ impl ColumnType {
     }
 
     /// Resolves one column's datatype from a protocol hint or its non-null cells.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shell"))]
     pub(crate) fn for_column(
         hint: Option<&ColumnHint>,
         rows: &[Vec<ResultValue>],
@@ -325,7 +325,7 @@ impl ColumnTypeTracker {
 }
 
 /// Derives one column type per result column from hints and rows.
-#[cfg(any(feature = "shell", test))]
+#[cfg(feature = "shell")]
 pub(crate) fn derive_column_types(
     columns: usize,
     rows: &[Vec<ResultValue>],

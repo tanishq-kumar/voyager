@@ -3684,121 +3684,121 @@ async fn execute_under_lock(
         in_progress = None;
     }
 
-    if let Some(ref prog) = in_progress {
-        if prog.status == "bookkeeping_pending" {
-            if !options.resume {
-                return Err(NetError::CoreError(Error::MigrationInProgress(format!(
-                    "Revision '{}' completed DDL execution but bookkeeping failed ({}); run with --resume to finalize bookkeeping without replaying DDL",
-                    prog.revision_id,
-                    prog.last_error.as_deref().unwrap_or("unknown error")
-                ))));
-            }
-            if prog.direction != direction {
-                return Err(NetError::CoreError(Error::MigrationError(format!(
-                    "Cannot resume {} run: recorded bookkeeping-pending run for '{}' has direction '{}'",
-                    direction, prog.revision_id, prog.direction
-                ))));
-            }
-            if prog.checksum.is_empty() || prog.plan_hash.is_empty() {
-                return Err(NetError::CoreError(Error::MigrationError(format!(
-                    "Cannot resume revision '{}': progress record has an empty checksum or plan hash (legacy/incomplete record); clear progress and re-run",
-                    prog.revision_id
-                ))));
-            }
-            let disk_rev = chain.get(&prog.revision_id).ok_or_else(|| {
-                NetError::CoreError(Error::MigrationError(format!(
-                    "Cannot resume bookkeeping for revision '{}': revision missing from disk",
-                    prog.revision_id
-                )))
-            })?;
-            if prog.checksum != disk_rev.checksum {
-                return Err(NetError::CoreError(Error::MigrationChecksumMismatch(
-                    format!(
-                        "Cannot resume revision '{}': migration file was edited after execution (recorded {}, disk {})",
-                        prog.revision_id, prog.checksum, disk_rev.checksum
-                    ),
-                )));
-            }
-            let from_rev_now = resolve_current_head(chain, &applied)?;
-            if prog.from_revision != from_rev_now {
-                return Err(NetError::CoreError(Error::MigrationError(format!(
-                    "Cannot resume revision '{}': database head changed from {:?} to {:?}",
-                    prog.revision_id, prog.from_revision, from_rev_now
-                ))));
-            }
-            if let Some(ref requested_to) = options.to {
-                let norm_req = normalize_target_sentinel(direction, Some(requested_to.as_str()));
-                let norm_rec = normalize_target_sentinel(direction, prog.to_revision.as_deref());
-                if norm_rec != norm_req {
-                    return Err(NetError::CoreError(Error::MigrationError(format!(
-                        "Cannot resume revision '{}': target {:?} differs from original target {:?}",
-                        prog.revision_id, requested_to, prog.to_revision
-                    ))));
-                }
-            }
-            let effective_prog_to = default_downgrade_target(
-                direction,
-                chain,
-                from_rev_now.as_deref(),
-                options.to.as_deref().or(prog.to_revision.as_deref()),
-            );
-            let prog_compile_opts = CompileMigrationOptions {
-                graph_name: ctx.effective_graph.map(str::to_string),
-                database: ctx.effective_database.map(str::to_string),
-                allow_unsupported: options.allow_unsupported,
-                read_only: options.read_only,
-                protected: options.protected,
-                allow_destructive: options.allow_destructive,
-                expected_plan_hash: options.plan_hash.clone(),
-            };
-            let prog_plan = compile_plan(
-                chain,
-                direction,
-                from_rev_now.as_deref(),
-                effective_prog_to.as_deref(),
-                ctx.target,
-                &prog_compile_opts,
-            )?;
-            if prog_plan.plan_hash != prog.plan_hash {
-                return Err(NetError::CoreError(Error::MigrationError(format!(
-                    "Cannot resume revision '{}': compiled plan hash '{}' differs from recorded plan hash '{}'",
-                    prog.revision_id, prog_plan.plan_hash, prog.plan_hash
-                ))));
-            }
-
-            let next_seq = applied
-                .iter()
-                .filter_map(|a| a.seq)
-                .max()
-                .unwrap_or(applied.len() as i64)
-                + 1;
-            let t0 = Instant::now();
-            tracing::info!(
-                revision = %prog.revision_id,
-                direction = %prog.direction,
-                "Resuming bookkeeping_pending checkpoint without replaying DDL"
-            );
-            finalize_revision_bookkeeping(
-                ctx,
-                fence,
-                &RevisionBookkeeping {
-                    direction: prog.direction,
-                    rev_id: &prog.revision_id,
-                    rev_parent: disk_rev.revision.parent.as_deref(),
-                    rev_checksum: &disk_rev.checksum,
-                    seq: next_seq,
-                },
-            )
-            .await?;
-            resumed_from_finalized = Some(prog.completed_steps);
-            finalized_revs.push(prog.revision_id.clone());
-            finalized_timings.push(AppliedRevisionTiming {
-                id: prog.revision_id.clone(),
-                duration_ms: t0.elapsed().as_millis() as u64,
-            });
-            applied = read_applied_migrations(ctx.conn, ctx.backend, ctx.exec_opts).await?;
-            in_progress = None;
+    if let Some(ref prog) = in_progress
+        && prog.status == "bookkeeping_pending"
+    {
+        if !options.resume {
+            return Err(NetError::CoreError(Error::MigrationInProgress(format!(
+                "Revision '{}' completed DDL execution but bookkeeping failed ({}); run with --resume to finalize bookkeeping without replaying DDL",
+                prog.revision_id,
+                prog.last_error.as_deref().unwrap_or("unknown error")
+            ))));
         }
+        if prog.direction != direction {
+            return Err(NetError::CoreError(Error::MigrationError(format!(
+                "Cannot resume {} run: recorded bookkeeping-pending run for '{}' has direction '{}'",
+                direction, prog.revision_id, prog.direction
+            ))));
+        }
+        if prog.checksum.is_empty() || prog.plan_hash.is_empty() {
+            return Err(NetError::CoreError(Error::MigrationError(format!(
+                "Cannot resume revision '{}': progress record has an empty checksum or plan hash (legacy/incomplete record); clear progress and re-run",
+                prog.revision_id
+            ))));
+        }
+        let disk_rev = chain.get(&prog.revision_id).ok_or_else(|| {
+            NetError::CoreError(Error::MigrationError(format!(
+                "Cannot resume bookkeeping for revision '{}': revision missing from disk",
+                prog.revision_id
+            )))
+        })?;
+        if prog.checksum != disk_rev.checksum {
+            return Err(NetError::CoreError(Error::MigrationChecksumMismatch(
+                format!(
+                    "Cannot resume revision '{}': migration file was edited after execution (recorded {}, disk {})",
+                    prog.revision_id, prog.checksum, disk_rev.checksum
+                ),
+            )));
+        }
+        let from_rev_now = resolve_current_head(chain, &applied)?;
+        if prog.from_revision != from_rev_now {
+            return Err(NetError::CoreError(Error::MigrationError(format!(
+                "Cannot resume revision '{}': database head changed from {:?} to {:?}",
+                prog.revision_id, prog.from_revision, from_rev_now
+            ))));
+        }
+        if let Some(ref requested_to) = options.to {
+            let norm_req = normalize_target_sentinel(direction, Some(requested_to.as_str()));
+            let norm_rec = normalize_target_sentinel(direction, prog.to_revision.as_deref());
+            if norm_rec != norm_req {
+                return Err(NetError::CoreError(Error::MigrationError(format!(
+                    "Cannot resume revision '{}': target {:?} differs from original target {:?}",
+                    prog.revision_id, requested_to, prog.to_revision
+                ))));
+            }
+        }
+        let effective_prog_to = default_downgrade_target(
+            direction,
+            chain,
+            from_rev_now.as_deref(),
+            options.to.as_deref().or(prog.to_revision.as_deref()),
+        );
+        let prog_compile_opts = CompileMigrationOptions {
+            graph_name: ctx.effective_graph.map(str::to_string),
+            database: ctx.effective_database.map(str::to_string),
+            allow_unsupported: options.allow_unsupported,
+            read_only: options.read_only,
+            protected: options.protected,
+            allow_destructive: options.allow_destructive,
+            expected_plan_hash: options.plan_hash.clone(),
+        };
+        let prog_plan = compile_plan(
+            chain,
+            direction,
+            from_rev_now.as_deref(),
+            effective_prog_to.as_deref(),
+            ctx.target,
+            &prog_compile_opts,
+        )?;
+        if prog_plan.plan_hash != prog.plan_hash {
+            return Err(NetError::CoreError(Error::MigrationError(format!(
+                "Cannot resume revision '{}': compiled plan hash '{}' differs from recorded plan hash '{}'",
+                prog.revision_id, prog_plan.plan_hash, prog.plan_hash
+            ))));
+        }
+
+        let next_seq = applied
+            .iter()
+            .filter_map(|a| a.seq)
+            .max()
+            .unwrap_or(applied.len() as i64)
+            + 1;
+        let t0 = Instant::now();
+        tracing::info!(
+            revision = %prog.revision_id,
+            direction = %prog.direction,
+            "Resuming bookkeeping_pending checkpoint without replaying DDL"
+        );
+        finalize_revision_bookkeeping(
+            ctx,
+            fence,
+            &RevisionBookkeeping {
+                direction: prog.direction,
+                rev_id: &prog.revision_id,
+                rev_parent: disk_rev.revision.parent.as_deref(),
+                rev_checksum: &disk_rev.checksum,
+                seq: next_seq,
+            },
+        )
+        .await?;
+        resumed_from_finalized = Some(prog.completed_steps);
+        finalized_revs.push(prog.revision_id.clone());
+        finalized_timings.push(AppliedRevisionTiming {
+            id: prog.revision_id.clone(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        });
+        applied = read_applied_migrations(ctx.conn, ctx.backend, ctx.exec_opts).await?;
+        in_progress = None;
     }
 
     let from_rev = resolve_current_head(chain, &applied)?;

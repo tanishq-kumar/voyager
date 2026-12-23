@@ -46,6 +46,8 @@ To work on Voyager locally, make sure you have the following installed:
 4. **just**: Command runner (`cargo install just` or `winget install Casey.Just`)
 5. **Docker or Podman** (optional): Needed for running live database integration tests
 
+**MSRV policy**: the minimum supported Rust version is declared in the workspace `Cargo.toml` (`rust-version`) and checked by the CI MSRV job. It trails the current stable Rust release and is raised only in minor releases, never in a patch release; update the README badges and MSRV sections in the same change.
+
 ---
 
 ## 5. Quick Setup

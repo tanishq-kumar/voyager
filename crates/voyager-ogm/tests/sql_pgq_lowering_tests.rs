@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! SQL/PGQ lowering of list literals, projection-only queries, multi-path MATCH
 //! and integer AVG, plus pattern comprehension validation across dialects.
 //!

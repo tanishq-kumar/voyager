@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Golden checks for Apache AGE inline pattern property maps.
 //!
 //! AGE evaluates `{prop: value}` inside a `MATCH` pattern as agtype containment

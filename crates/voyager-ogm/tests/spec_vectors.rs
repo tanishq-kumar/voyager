@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Runs every Query Spec v1 reference vector through the Rust consumer.
 //!
 //! The same documents are used by `just spec-check` through the Python

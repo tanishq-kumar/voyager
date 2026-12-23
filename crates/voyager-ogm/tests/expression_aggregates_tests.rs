@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Expression-level aggregates and `COLLECT(DISTINCT)`.
 
 use voyager_ogm::ast::AggregationFunc;

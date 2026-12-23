@@ -987,12 +987,12 @@ impl SqlPgqEmitter {
                 ("TIMESTAMP", LiteralValue::String(value.clone()))
             }
             LiteralValue::Time(value) => {
-                if let Some(offset) = crate::ast::iso_time_offset_seconds(value) {
-                    if offset % 60 != 0 || offset.abs() > 15 * 3_600 + 59 * 60 {
-                        return Err(Error::InvalidClause(format!(
-                            "Time literal '{value}' uses a UTC offset PostgreSQL and DuckDB TIMETZ cannot represent; the limit is +/-15:59 with whole minutes. Bind a local time or normalise the value to UTC first."
-                        )));
-                    }
+                if let Some(offset) = crate::ast::iso_time_offset_seconds(value)
+                    && (offset % 60 != 0 || offset.abs() > 15 * 3_600 + 59 * 60)
+                {
+                    return Err(Error::InvalidClause(format!(
+                        "Time literal '{value}' uses a UTC offset PostgreSQL and DuckDB TIMETZ cannot represent; the limit is +/-15:59 with whole minutes. Bind a local time or normalise the value to UTC first."
+                    )));
                 }
                 ("TIMETZ", LiteralValue::String(value.clone()))
             }
@@ -1883,24 +1883,24 @@ impl SqlPgqEmitter {
             }
         }
         for (idx, proj) in projections.iter().enumerate() {
-            if let Some(func) = proj.aggregation {
-                if let Ok(AstNode::FunctionCall { name, arguments }) = arena.get(expr_handle) {
-                    let func_name_matches = match func {
-                        AggregationFunc::Count => name.eq_ignore_ascii_case("count"),
-                        AggregationFunc::CountDistinct => name.eq_ignore_ascii_case("count"),
-                        AggregationFunc::Sum => name.eq_ignore_ascii_case("sum"),
-                        AggregationFunc::Avg => name.eq_ignore_ascii_case("avg"),
-                        AggregationFunc::Min => name.eq_ignore_ascii_case("min"),
-                        AggregationFunc::Max => name.eq_ignore_ascii_case("max"),
-                        AggregationFunc::Collect => name.eq_ignore_ascii_case("collect"),
-                        AggregationFunc::CollectDistinct => false,
-                    };
-                    if arguments.len() == 1
-                        && func_name_matches
-                        && self.expressions_match(arena, proj.expression, arguments[0])
-                    {
-                        return Some(disambiguated[idx].name.clone());
-                    }
+            if let Some(func) = proj.aggregation
+                && let Ok(AstNode::FunctionCall { name, arguments }) = arena.get(expr_handle)
+            {
+                let func_name_matches = match func {
+                    AggregationFunc::Count => name.eq_ignore_ascii_case("count"),
+                    AggregationFunc::CountDistinct => name.eq_ignore_ascii_case("count"),
+                    AggregationFunc::Sum => name.eq_ignore_ascii_case("sum"),
+                    AggregationFunc::Avg => name.eq_ignore_ascii_case("avg"),
+                    AggregationFunc::Min => name.eq_ignore_ascii_case("min"),
+                    AggregationFunc::Max => name.eq_ignore_ascii_case("max"),
+                    AggregationFunc::Collect => name.eq_ignore_ascii_case("collect"),
+                    AggregationFunc::CollectDistinct => false,
+                };
+                if arguments.len() == 1
+                    && func_name_matches
+                    && self.expressions_match(arena, proj.expression, arguments[0])
+                {
+                    return Some(disambiguated[idx].name.clone());
                 }
             }
         }
@@ -1919,19 +1919,19 @@ impl SqlPgqEmitter {
                     if property == id {
                         return Some(disambiguated[idx].name.clone());
                     }
-                } else if let Ok(AstNode::Identifier(proj_id)) = arena.get(proj.expression) {
-                    if proj_id == id {
-                        return Some(disambiguated[idx].name.clone());
-                    }
+                } else if let Ok(AstNode::Identifier(proj_id)) = arena.get(proj.expression)
+                    && proj_id == id
+                {
+                    return Some(disambiguated[idx].name.clone());
                 }
             }
         }
         if let Ok(AstNode::PropertyAccess { property, .. }) = arena.get(expr_handle) {
             for (idx, proj) in projections.iter().enumerate() {
-                if let Some(alias) = &proj.alias {
-                    if alias == property {
-                        return Some(disambiguated[idx].name.clone());
-                    }
+                if let Some(alias) = &proj.alias
+                    && alias == property
+                {
+                    return Some(disambiguated[idx].name.clone());
                 }
             }
         }
