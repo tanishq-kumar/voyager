@@ -233,7 +233,7 @@ fn distinct_after_union_is_rejected() {
 fn spec_export_round_trips_a_union() {
     for all in [false, true] {
         let (arena, root) = combined(all).build();
-        let exported = voyager_ogm::spec_export::spec_from_ast(&arena, root)
+        let exported = voyager_ogm::spec::export::spec_from_ast(&arena, root)
             .expect("union spec export should succeed");
         let document = exported.to_json_value();
         let key = if all { "union_all" } else { "union" };
@@ -246,7 +246,7 @@ fn spec_export_round_trips_a_union() {
         let builder = voyager_ogm::spec::build_query(&document).expect("exported union builds");
         let re_exported = {
             let (arena, root) = builder.try_build().expect("exported union builds an AST");
-            voyager_ogm::spec_export::spec_from_ast(&arena, root).expect("re-export")
+            voyager_ogm::spec::export::spec_from_ast(&arena, root).expect("re-export")
         };
         let compiled = voyager_ogm::spec::compile(
             &re_exported.to_json_value(),
@@ -267,7 +267,7 @@ fn spec_export_round_trips_an_ordered_union_with_root_execution_mode() {
     let expected = compile(query.clone(), Dialect::Cypher25, &CompileOptions::default())
         .expect("ordered union should compile");
     let (arena, root) = query.build();
-    let exported = voyager_ogm::spec_export::spec_from_ast(&arena, root)
+    let exported = voyager_ogm::spec::export::spec_from_ast(&arena, root)
         .expect("ordered union export should succeed");
     let document = exported.to_json_value();
     assert_eq!(
@@ -311,7 +311,7 @@ fn order_by_property_with_empty_property_builds_an_identifier() {
         compiled.statement
     );
     let (arena, root) = query.build();
-    let exported = voyager_ogm::spec_export::spec_from_ast(&arena, root)
+    let exported = voyager_ogm::spec::export::spec_from_ast(&arena, root)
         .expect("ordered union export should succeed");
     assert_eq!(
         exported.to_json_value()["order_by"],

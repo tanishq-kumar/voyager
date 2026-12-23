@@ -5,7 +5,7 @@
 use serde_json::json;
 use voyager_ogm::ast::{BinaryOp, LiteralValue};
 use voyager_ogm::builder::QueryBuilder;
-use voyager_ogm::spec_export::spec_from_ast;
+use voyager_ogm::spec::export::spec_from_ast;
 use voyager_ogm::{CompileOptions, Dialect, ErrorCode, compile};
 
 #[test]

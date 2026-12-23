@@ -114,17 +114,19 @@ All three crates require **Rust 1.98.0** or newer (the workspace `rust-version`)
 cargo add voyager-ogm
 ```
 
-The default features are `serde` and `arrow`:
+The default feature is `serde`:
 
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
-| `serde` | yes | `serde` / `serde_json` derives for AST and compiled-query types |
-| `arrow` | yes | Apache Arrow bridge (`arrow-array`, `arrow-schema`) |
+| `serde` | yes | `serde` / `serde_json` derives, Query Spec (`spec`), Schema IR (`schema_ir`), and AST serialization |
+| `migrations` | no | Versioned schema migrations engine, `voyager.sum` checksums (`sha2`), and drift/lint helpers |
+| `config` | no | Project configuration discovery and serialization (`voyager.toml`, `.voyager.local.toml`, `pyproject.toml`), `.env` parsing, and `schema_command` trust |
+| `arrow` | no | Apache Arrow bridge (`arrow-array`, `arrow-schema`) |
 
-For a slim build without Arrow:
+For a minimal core build without `serde`:
 
 ```bash
-cargo add voyager-ogm --no-default-features --features serde
+cargo add voyager-ogm --no-default-features
 ```
 
 #### `voyager-drivers`: native drivers

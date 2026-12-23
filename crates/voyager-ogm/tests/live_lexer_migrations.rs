@@ -1,4 +1,4 @@
-#![cfg(feature = "serde")]
+#![cfg(feature = "migrations")]
 
 //! Live database checks for migration and governance lexical fixes.
 //!

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use voyager_drivers::postgres::{AgeValue, PostgresConnection, PostgresTransaction, parse_agtype};
-use voyager_drivers::{AsyncConnection, ParsedUri};
+use voyager_drivers::config::PoolConfig;
+use voyager_drivers::pool::ConnectionPool;
+use voyager_drivers::postgres::{AgeValue, PostgresConnection, parse_agtype};
+use voyager_drivers::{AsyncConnection, NativeTransaction, ParsedUri};
 
 const AGE_URI: &str = "age://postgres:voyagerpass123@127.0.0.1:5455/voyager_graph";
 
@@ -218,8 +220,15 @@ async fn test_live_age_transaction_rollback() {
         .await;
 
     // Start transaction, create vertex, and roll back
+    let pool: ConnectionPool<PostgresConnection> =
+        ConnectionPool::from_fn(PoolConfig::default(), || async {
+            let parsed = ParsedUri::parse(AGE_URI)?;
+            PostgresConnection::connect(&parsed).await
+        });
     {
-        let mut tx = PostgresTransaction::begin(&mut conn).await.unwrap();
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .unwrap();
         let create_sql = format!(
             "SELECT * FROM cypher('{}', $$ CREATE (:Person {{name: 'Ghost'}}) $$) as (v agtype);",
             graph_name

@@ -6,11 +6,10 @@ pub mod codec;
 pub mod connection;
 pub mod message;
 pub mod params;
-pub mod transaction;
 
 pub use agtype::{
-    AgeEdge, AgePath, AgeValue, AgeVertex, age_value_to_arrow_json, age_value_to_canonical_json,
-    clean_agtype_string, parse_agtype, rows_to_record_batch, rows_to_record_batch_with_age_columns,
+    AgeEdge, AgePath, AgeValue, AgeVertex, age_value_to_canonical_json, clean_agtype_string,
+    parse_agtype, rows_to_record_batch, rows_to_record_batch_with_age_columns,
 };
 pub use auth::{ScramClient, compute_md5_password, generate_client_nonce};
 pub use codec::{
@@ -26,4 +25,3 @@ pub use params::{
     ParameterPlaceholderStyle, PreparedPostgresStatement, prepare_postgres_statement,
     prepare_postgres_statement_with_scs,
 };
-pub use transaction::PostgresTransaction;

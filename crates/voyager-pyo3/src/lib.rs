@@ -279,7 +279,7 @@ use voyager_ogm::schema::{
 };
 use voyager_ogm::schema_diff::{EngineTarget, SchemaDiff};
 use voyager_ogm::schema_ir::{DeclaredModelExtras, SchemaDocument};
-use voyager_ogm::spec_export::{SpecValue, spec_from_ast};
+use voyager_ogm::spec::export::{SpecValue, spec_from_ast};
 use voyager_ogm::topology::GraphTopology;
 use voyager_ogm::visitor::CompiledQuery;
 

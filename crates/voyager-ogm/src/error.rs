@@ -994,3 +994,133 @@ impl Error {
         }
     }
 }
+
+#[cfg(feature = "serde")]
+impl From<crate::spec::SpecError> for Error {
+    fn from(err: crate::spec::SpecError) -> Self {
+        let message = err.to_string();
+        match err.code() {
+            ErrorCode::InvalidSpec => Self::InvalidSpec(message),
+            ErrorCode::InvalidClause => Self::InvalidClause(message),
+            ErrorCode::UnsupportedDialect => {
+                if message.starts_with("Unsupported query dialect:") {
+                    Self::UnsupportedDialect {
+                        dialect: String::new(),
+                        feature: message,
+                    }
+                } else if let Some((dialect, feature)) = message.split_once(" does not support ") {
+                    Self::UnsupportedDialect {
+                        dialect: dialect.to_string(),
+                        feature: feature.to_string(),
+                    }
+                } else {
+                    Self::UnsupportedDialect {
+                        dialect: "query_spec".to_string(),
+                        feature: message,
+                    }
+                }
+            }
+            ErrorCode::UnsupportedFeature => {
+                if let Some(rest) = message.strip_prefix("Dialect '")
+                    && let Some((dialect, feature)) =
+                        rest.split_once("' does not support feature: ")
+                {
+                    Self::UnsupportedFeature {
+                        dialect: dialect.to_string(),
+                        feature: feature.to_string(),
+                    }
+                } else {
+                    Self::UnsupportedFeature {
+                        dialect: "query_spec".to_string(),
+                        feature: message,
+                    }
+                }
+            }
+            ErrorCode::MissingField => Self::MissingField(message),
+            ErrorCode::InvalidInput => Self::InvalidInput(message),
+            ErrorCode::EmissionError => Self::EmissionError(message),
+            ErrorCode::AstInvariantViolation => Self::AstInvariantViolation(message),
+            ErrorCode::SchemaError => Self::SchemaError(message),
+            ErrorCode::UnknownNodeLabel => Self::UnknownNodeLabel(message),
+            ErrorCode::UnknownRelationshipType => Self::UnknownRelationshipType(message),
+            ErrorCode::PropertyTypeMismatch => Self::PropertyTypeMismatch(message),
+            ErrorCode::MissingCoordinates => Self::MissingCoordinates(message),
+            _ => Self::InvalidSpec(message),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<crate::spec::export::SpecExportError> for Error {
+    fn from(err: crate::spec::export::SpecExportError) -> Self {
+        match err {
+            crate::spec::export::SpecExportError::Unsupported { construct } => {
+                Self::UnsupportedFeature {
+                    dialect: "query_spec".to_string(),
+                    feature: construct,
+                }
+            }
+            crate::spec::export::SpecExportError::Invalid(message) => Self::InvalidClause(message),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod spec_conversion_tests {
+    use super::*;
+    use crate::spec::SpecError;
+    use crate::spec::export::SpecExportError;
+
+    #[test]
+    fn spec_export_error_maps_code_and_converts_to_error() {
+        let unsupported = SpecExportError::Unsupported {
+            construct: "custom call".to_string(),
+        };
+        assert_eq!(unsupported.code(), ErrorCode::UnsupportedFeature);
+        let converted: Error = unsupported.into();
+        assert_eq!(converted.code(), ErrorCode::UnsupportedFeature);
+        assert!(converted.to_string().contains("custom call"), "{converted}");
+
+        let invalid = SpecExportError::Invalid("bad ast".to_string());
+        assert_eq!(invalid.code(), ErrorCode::InvalidClause);
+        let converted_invalid: Error = invalid.into();
+        assert_eq!(converted_invalid.code(), ErrorCode::InvalidClause);
+        assert!(
+            converted_invalid.to_string().contains("bad ast"),
+            "{converted_invalid}"
+        );
+    }
+
+    #[test]
+    fn spec_error_converts_to_error_preserving_code() {
+        let invalid_spec = SpecError::new(
+            ErrorCode::InvalidSpec,
+            Some("/matches".to_string()),
+            "invalid spec field",
+        );
+        let err: Error = invalid_spec.into();
+        assert_eq!(err.code(), ErrorCode::InvalidSpec);
+        assert!(err.to_string().contains("invalid spec field"), "{err}");
+
+        let unsupported = SpecError::new(
+            ErrorCode::UnsupportedFeature,
+            Some(String::new()),
+            "Dialect 'cypher' does not support feature: foo",
+        );
+        let err: Error = unsupported.into();
+        assert_eq!(err.code(), ErrorCode::UnsupportedFeature);
+        assert_eq!(
+            err.to_string(),
+            "Dialect 'cypher' does not support feature: foo"
+        );
+
+        let bad_dialect = SpecError::new(
+            ErrorCode::UnsupportedDialect,
+            None,
+            "Unsupported query dialect: 'nope'",
+        );
+        let err: Error = bad_dialect.into();
+        assert_eq!(err.code(), ErrorCode::UnsupportedDialect);
+        assert_eq!(err.to_string(), "Unsupported query dialect: 'nope'");
+    }
+}

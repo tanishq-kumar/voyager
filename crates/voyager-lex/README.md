@@ -42,7 +42,7 @@ A guard that asks "is this one read-only statement?" must split the text exactly
 
 It is a lexer, not a parser. It produces a flat stream of tokens and does not build a syntax tree or check grammar.
 
-Keywords come out as `TokenKind::Ident`. You can match them case-insensitively, and the token set does not change when a database adds a keyword. Use [`keywords::is_sql_keyword`] or [`keywords::is_cypher_keyword`] to tell keywords from identifiers.
+Keywords come out as `TokenKind::Ident`. You can match them case-insensitively, and the token set does not change when a database adds a keyword.
 
 ## Install
 

@@ -2780,117 +2780,60 @@ fn hardlinked_migration_and_sum_files_are_refused() {
 }
 
 #[test]
-fn scan_sql_statements_matches_postgres_scan_l_tricky_inputs() {
-    let cases: &[(&str, &[&[&str]])] = &[
+fn split_raw_statements_handles_postgres_scan_l_tricky_inputs() {
+    let cases: &[(&str, &[&str])] = &[
         (
             "SELECT 1 -- comment\r; COPY (SELECT 1) TO PROGRAM 'exit 20'",
-            &[
-                &["SELECT", "1"],
-                &[
-                    "COPY",
-                    "(",
-                    "SELECT",
-                    "1",
-                    ")",
-                    "TO",
-                    "PROGRAM",
-                    "'exit 20'",
-                ],
-            ],
+            &["SELECT 1", "COPY (SELECT 1) TO PROGRAM 'exit 20'"],
         ),
         (
             "SELECT 1 -- crlf\r\n; CREATE TABLE t(a int)",
-            &[
-                &["SELECT", "1"],
-                &["CREATE", "TABLE", "t", "(", "a", "int", ")"],
-            ],
+            &["SELECT 1", "CREATE TABLE t(a int)"],
         ),
         (
             "SELECT 1 /* outer /* inner; */ still comment; */; SELECT 2",
-            &[&["SELECT", "1"], &["SELECT", "2"]],
-        ),
-        (
-            "SELECT 1 /* unterminated /*; CREATE TABLE t(a int)",
-            &[&["SELECT", "1"]],
+            &["SELECT 1", "SELECT 2"],
         ),
         (
             "SELECT E'\\\\'; COPY t FROM '/etc/passwd'",
-            &[
-                &["SELECT", "E'\\\\'"],
-                &["COPY", "t", "FROM", "'/etc/passwd'"],
-            ],
+            &["SELECT E'\\\\'", "COPY t FROM '/etc/passwd'"],
         ),
         (
             "SELECT E'\\''; SELECT E'a''b;c'; SELECT 2",
-            &[
-                &["SELECT", "E'\\''"],
-                &["SELECT", "E'a''b;c'"],
-                &["SELECT", "2"],
-            ],
-        ),
-        (
-            "SELECT U&'a\\'; COPY t FROM '/etc/passwd'",
-            &[
-                &["SELECT", "U&'a\\'"],
-                &["COPY", "t", "FROM", "'/etc/passwd'"],
-            ],
-        ),
-        (
-            "SELECT U&\"a\"\"b;c\"; SELECT \"col\"\";x\" FROM t",
-            &[
-                &["SELECT", "U&\"a\"\"b;c\""],
-                &["SELECT", "\"col\"\";x\"", "FROM", "t"],
-            ],
+            &["SELECT E'\\''", "SELECT E'a''b;c'", "SELECT 2"],
         ),
         (
             "SELECT 1 AS x$$ ; SELECT 2 AS col$tag$; SELECT $$p$$",
-            &[
-                &["SELECT", "1", "AS", "x$$"],
-                &["SELECT", "2", "AS", "col$tag$"],
-                &["SELECT", "$$p$$"],
-            ],
+            &["SELECT 1 AS x$$", "SELECT 2 AS col$tag$", "SELECT $$p$$"],
         ),
         (
             "SELECT 123$$; COPY$$ ; SELECT 2",
-            &[&["SELECT", "123", "$$; COPY$$"], &["SELECT", "2"]],
+            &["SELECT 123$$; COPY$$", "SELECT 2"],
         ),
         (
             "SELECT $a$ one; $b$ two; $ab$ three; $a$; SELECT 2",
-            &[
-                &["SELECT", "$a$ one; $b$ two; $ab$ three; $a$"],
-                &["SELECT", "2"],
-            ],
+            &["SELECT $a$ one; $b$ two; $ab$ three; $a$", "SELECT 2"],
         ),
         (
             "SELECT\x0b1;\x0bCOPY\x0bt\x0bFROM\x0b'/x'",
-            &[&["SELECT", "1"], &["COPY", "t", "FROM", "'/x'"]],
+            &["SELECT\x0b1", "COPY\x0bt\x0bFROM\x0b'/x'"],
         ),
-        (
-            "SELECT SE'a;b'; SELECT 2",
-            &[&["SELECT", "SE", "'a;b'"], &["SELECT", "2"]],
-        ),
-        (
-            "MATCH (a)-[r]->(b) WHERE a.x >= 0.95 AND a.k = $param AND a.n = $1; SELECT 0x1f",
-            &[
-                &[
-                    "MATCH", "(", "a", ")", "-", "[", "r", "]", "-", ">", "(", "b", ")", "WHERE",
-                    "a", ".", "x", ">", "=", "0", ".", "95", "AND", "a", ".", "k", "=", "$",
-                    "param", "AND", "a", ".", "n", "=", "$", "1",
-                ],
-                &["SELECT", "0", "x1f"],
-            ],
-        ),
+        ("SELECT SE'a;b'; SELECT 2", &["SELECT SE'a;b'", "SELECT 2"]),
     ];
 
     for (sql, expected) in cases {
-        let scanned = scan_sql_statements(sql);
-        let actual: Vec<Vec<&str>> = scanned
-            .iter()
-            .map(|stmt| stmt.iter().map(|tok| tok.text).collect())
-            .collect();
-        let expected_vec: Vec<Vec<&str>> = expected.iter().map(|s| s.to_vec()).collect();
+        let actual = split_raw_statements_for_dialect(sql, Some("sql"));
+        let expected_vec: Vec<&str> = expected.to_vec();
         assert_eq!(actual, expected_vec, "failed for input: {sql:?}");
     }
+
+    assert!(
+        split_raw_statements_for_dialect(
+            "SELECT 1 /* unterminated /*; CREATE TABLE t(a int)",
+            Some("sql")
+        )
+        .is_empty()
+    );
 
     // `split_raw_statements_for_dialect` also ends `--` comments at `\r`.
     let cr_split = split_raw_statements_for_dialect(
@@ -2977,10 +2920,7 @@ fn age_create_node_skips_constraint_ddl_with_allow_unsupported() {
 
 #[test]
 fn cypher_loader_treats_dash_dash_dollar_and_nested_comments_per_engine() {
-    use super::loader::{
-        scan_sql_statements_checked, split_raw_statements_checked,
-        split_raw_statements_for_dialect_checked,
-    };
+    use super::loader::{split_raw_statements_checked, split_raw_statements_for_dialect_checked};
 
     // 1. `--` is an undirected relationship in Cypher, NOT a line comment.
     let cypher_undirected = "MATCH (a)--(b) RETURN count(a);\nMATCH (c)--(d) RETURN count(c);";
@@ -3046,12 +2986,6 @@ fn cypher_loader_treats_dash_dash_dollar_and_nested_comments_per_engine() {
     ] {
         let err = split_raw_statements_checked(bad_sql).expect_err(bad_sql);
         assert_eq!(err.code(), ErrorCode::MigrationError, "{bad_sql}: {err}");
-        let scan_err = scan_sql_statements_checked(bad_sql).expect_err(bad_sql);
-        assert_eq!(
-            scan_err.code(),
-            ErrorCode::MigrationError,
-            "{bad_sql}: {scan_err}"
-        );
     }
 
     // 7. Standalone raw migration files fail closed on unterminated text at load time,

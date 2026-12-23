@@ -2,36 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use sha2::{Digest, Sha256};
-
 use crate::error::{Error, Result};
-
-/// Computes the 32-byte SHA-256 digest of `data`.
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let result = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
-}
-
-/// Computes lowercase hex SHA-256 of `data`.
-pub fn sha256_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = sha256_bytes(data);
-    let mut s = String::with_capacity(64);
-    for byte in digest {
-        s.push(HEX[(byte >> 4) as usize] as char);
-        s.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    s
-}
-
-/// Computes `sha256:<hex>` digest of `data`.
-pub fn sha256_prefixed(data: &[u8]) -> String {
-    format!("sha256:{}", sha256_hex(data))
-}
+pub use crate::fs_digest::{sha256_bytes, sha256_hex, sha256_prefixed};
 
 /// Normalizes `sha256:<hex>` or `<64-hex>` into canonical `sha256:<lowercase-hex>`.
 pub fn normalize_checksum(raw: &str) -> Result<String> {

@@ -18,10 +18,12 @@ cargo add voyager-ogm
 
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
-| `serde` | yes | `serde` and `serde_json` derives for AST and compiled-query types |
-| `arrow` | yes | Apache Arrow bridge (`arrow-array`, `arrow-schema`) for columnar results |
+| `serde` | yes | `serde` and `serde_json` derives, Query Spec (`spec`), Schema IR (`schema_ir`), and AST serialization |
+| `migrations` | no | Versioned schema migrations engine, `voyager.sum` checksums (`sha2`), and drift/lint helpers |
+| `config` | no | Project configuration discovery and serialization (`voyager.toml`, `.voyager.local.toml`, `pyproject.toml`), `.env` parsing, and `schema_command` trust |
+| `arrow` | no | Apache Arrow bridge (`arrow-array`, `arrow-schema`) for columnar results |
 
-For a slim build without Arrow, use `cargo add voyager-ogm --no-default-features --features serde`.
+For a minimal core build without `serde`, use `cargo add voyager-ogm --no-default-features`; opt in to extras with `--features migrations,config,arrow`.
 
 ## Examples
 

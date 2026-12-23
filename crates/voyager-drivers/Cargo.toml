@@ -16,7 +16,7 @@ autobenches = false
 exclude = ["tests/"]
 
 [dependencies]
-voyager-ogm = { workspace = true, features = ["serde"] }
+voyager-ogm = { workspace = true, features = ["serde", "migrations"] }
 voyager-lex = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
@@ -51,7 +51,7 @@ default = ["bolt", "postgres", "redis", "arrow", "tls"]
 bolt = []
 postgres = ["dep:md-5", "dep:sha2", "dep:hmac", "dep:base64", "dep:hex", "dep:getrandom"]
 redis = ["dep:tokio-util"]
-arrow = ["voyager-ogm/arrow", "dep:arrow-select"]
+arrow = ["dep:arrow-select"]
 # TLS for every network protocol (bolt+s, rediss, PostgreSQL sslmode) via rustls.
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
 testkit = ["bolt"]

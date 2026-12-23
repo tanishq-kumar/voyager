@@ -68,15 +68,15 @@ pub use pool::{ConnectionPool, PoolMetricsSnapshot, PooledConnection};
 #[cfg(feature = "postgres")]
 pub use postgres::{
     AgeEdge, AgePath, AgeValue, AgeVertex, AuthenticationRequest, BackendMessage, FieldDescription,
-    FrontendMessage, PgDiagnostic, PostgresConnection, PostgresStreamCursor, PostgresTransaction,
-    ScramClient, StartupMessage, TransactionStatus, age_value_to_arrow_json,
-    age_value_to_canonical_json, clean_agtype_string, compute_md5_password, parse_agtype,
-    rows_to_record_batch, rows_to_record_batch_with_age_columns,
+    FrontendMessage, PgDiagnostic, PostgresConnection, PostgresStreamCursor, ScramClient,
+    StartupMessage, TransactionStatus, age_value_to_canonical_json, clean_agtype_string,
+    compute_md5_password, parse_agtype, rows_to_record_batch,
+    rows_to_record_batch_with_age_columns,
 };
 #[cfg(feature = "redis")]
 pub use redis::{
     FalkorNode, FalkorQueryResult, FalkorRelationship, FalkorStatistics, RedisConnection,
-    RedisTransaction, RespCodec, RespValue,
+    RespCodec, RespValue,
 };
 pub use stream::{
     BufferedStreamCursor, DEFAULT_STREAM_FETCH_SIZE, MAX_STREAM_FETCH_SIZE, ResultChunk,
@@ -84,4 +84,4 @@ pub use stream::{
 };
 pub use tls::{NetStream, SslMode, SslNegotiation, TLS_AVAILABLE, TlsOptions, TlsVerification};
 pub use uri::{DatabaseProtocol, ParsedUri, inject_uri_credentials};
-pub use value::{GraphValue, ResultValue, values_to_record_batch};
+pub use value::{ResultValue, values_to_record_batch};

@@ -423,7 +423,9 @@ fn reject_unencoded_password(raw: &str) -> Result<()> {
 
 /// Redacts a URI that failed to parse. `redact_uri` masks only the password and keeps the
 /// user name, but when a password contains unencoded delimiters that split the authority,
-/// the whole userinfo is masked instead.
+/// everything from the scheme separator (or the start) through the last `@` is masked.
+/// Known-scheme URIs nested in the remaining text are then masked as well, so the result
+/// never shows more than that baseline masking does.
 fn redact_malformed_uri(uri: &str) -> String {
     let userinfo_redacted = redact_userinfo(uri);
     let after_scheme = uri.find("://").map(|pos| &uri[pos + 3..]);
@@ -439,16 +441,25 @@ fn redact_malformed_uri(uri: &str) -> String {
     if (userinfo_redacted == uri && !after_scheme.is_some_and(|rest| rest.starts_with('[')))
         || has_split_at_before_query
     {
-        redact_uri(&redact_credentials(uri))
+        let base_masked = redact_uri(&redact_credentials(uri));
+        crate::redact::redact_uri_credentials(&base_masked)
     } else {
-        redact_uri(&userinfo_redacted)
+        let mut redacted = redact_uri(&userinfo_redacted);
+        if let Some(pos) = redacted.find("://") {
+            let (head, tail) = redacted.split_at(pos + 3);
+            let tail_redacted = crate::redact::redact_uri_credentials(tail);
+            if tail_redacted != tail {
+                redacted = format!("{head}{tail_redacted}");
+            }
+        }
+        redacted
     }
 }
 
-/// Replaces the user information (user name and password) of a URI with `***`, so the URI
-/// can appear in errors and logs. Everything between `://` and the last `@` is replaced,
-/// which also covers malformed URIs whose password contains `/`, `?`, `#` or `@`.
-pub fn redact_credentials(uri: &str) -> String {
+/// Replaces the user information (user name and password) of a URI with `***` so a
+/// malformed URI can appear in errors without exposing credentials. Everything between
+/// the first `://` (or the start of the string) and the last `@` is replaced.
+fn redact_credentials(uri: &str) -> String {
     let Some(at) = uri.rfind('@') else {
         return uri.to_string();
     };
@@ -605,17 +616,145 @@ mod tests {
     }
 
     #[test]
-    fn redact_credentials_hides_user_information() {
+    fn redact_malformed_uri_hides_user_information() {
         assert_eq!(
-            redact_credentials("postgresql://user:SECRET@h:5432/db"),
-            "postgresql://***@h:5432/db"
+            redact_malformed_uri("postgresql://user:SECRET@h:5432/db"),
+            "postgresql://user:***@h:5432/db"
         );
         assert_eq!(
-            redact_credentials("vn:bolt://neo4j:pa/ss@word@h:7687?x=1"),
+            redact_malformed_uri("vn:bolt://neo4j:pa/ss@word@h:7687?x=1"),
             "vn:bolt://***@h:7687?x=1"
         );
-        assert_eq!(redact_credentials("bolt://h:7687"), "bolt://h:7687");
-        assert_eq!(redact_credentials("bolt:user:pw@h"), "***@h");
+        assert_eq!(redact_malformed_uri("bolt://h:7687"), "bolt://h:7687");
+        assert_eq!(redact_malformed_uri("bolt:user:pw@h"), "***@h");
+    }
+
+    #[test]
+    fn redact_malformed_uri_preserves_baseline_masking() {
+        fn base_redact_malformed_uri(uri: &str) -> String {
+            let userinfo_redacted = redact_userinfo(uri);
+            let after_scheme = uri.find("://").map(|pos| &uri[pos + 3..]);
+            let has_split_at_before_query = after_scheme
+                .filter(|rest| !rest.starts_with('['))
+                .map(|rest| {
+                    let before_query = rest.split(['?', '#']).next().unwrap_or(rest);
+                    let auth_end = before_query.find('/').unwrap_or(before_query.len());
+                    before_query[auth_end..].contains('@')
+                })
+                .unwrap_or(false);
+
+            if (userinfo_redacted == uri && !after_scheme.is_some_and(|rest| rest.starts_with('[')))
+                || has_split_at_before_query
+            {
+                redact_uri(&redact_credentials(uri))
+            } else {
+                redact_uri(&userinfo_redacted)
+            }
+        }
+
+        const OUTER: &str = "OUTERSECRET";
+        const INNER: &str = "INNERSECRET";
+
+        let mut cases: Vec<String> = vec![
+            // Representative inputs from review
+            "bolt://localhost:99999/db?token=x&redirect=postgresql://u:INNERSECRET@h".to_string(),
+            "bolt://u:OUTERSECRET@localhost:99999/db/path@example.com?token=x&next=postgresql://u:INNERSECRET@h".to_string(),
+            "bolt://localhost:99999/#cb=postgresql://u:INNERSECRET@h&token=x".to_string(),
+            "bolt://localhost:99999/db/OUTERSECRET@example.com?token=x".to_string(),
+            // Multiple '@', '@' in password, percent-encoding, IPv6, empty user, unicode, missing scheme
+            "mysql://u:OUTERSECRET@host:99999/db?token=x&next=postgresql://u:INNERSECRET@h".to_string(),
+            "bolt://user:pa@ss@127.0.0.1:99999/db?token=x".to_string(),
+            "bolt://user:pa%40ssOUTERSECRET@127.0.0.1:99999/db?token=x".to_string(),
+            "bolt://user%40name:OUTERSECRET%2Fpw@127.0.0.1:99999/db?token=x".to_string(),
+            "bolt://user:@127.0.0.1:99999/db?token=x".to_string(),
+            "bolt://:OUTERSECRET@127.0.0.1:99999/db?token=x".to_string(),
+            "bolt://üser:pässwördOUTERSECRET@127.0.0.1:99999/db?token=x".to_string(),
+            "bolt://üser:pässOUTERSECRET@127.0.0.1:99999/db?token=x&next=postgresql://u:INNERSECRET@h".to_string(),
+            "bolt:user:OUTERSECRET@h?token=x".to_string(),
+            "user:OUTERSECRET@h?token=x".to_string(),
+            "bolt://[::1]:99999/db?token=x&next=postgresql://u:INNERSECRET@h".to_string(),
+            "bolt://u:OUTERSECRET@[::1]:99999/db?token=x".to_string(),
+            format!("vn:bolt://localhost:99999/db?token=x&next=postgresql://u:{INNER}@h"),
+            format!("voyager+bridge:bolt://localhost:99999/db?token=x&next=postgresql://u:{INNER}@h"),
+            format!("bolt://user:pa/ss{OUTER}@db:99999?token=x"),
+            format!("bolt://user:pa?ss{OUTER}@db:99999?token=x"),
+            format!("bolt://user:pa#ss{OUTER}@db:99999?token=x"),
+            format!("bolt://user:99999/x@db?token=x&next=bolt://u:{INNER}@h"),
+        ];
+
+        let outer_schemes = [
+            "bolt",
+            "neo4j",
+            "postgresql",
+            "age",
+            "redis",
+            "falkordb",
+            "duckdb",
+            "http",
+            "bolt+s",
+            "mysql",
+            "custom",
+        ];
+        let inner_uris = [
+            format!("postgresql://u:{INNER}@h"),
+            format!("bolt://u:{INNER}@h"),
+            format!("age://u:{INNER}@h"),
+            format!("redis://u:{INNER}@h"),
+            format!("mysql://u:{INNER}@h"),
+        ];
+        for scheme in outer_schemes {
+            for inner in &inner_uris {
+                cases.push(format!(
+                    "{scheme}://localhost:99999/db?token=x&redirect={inner}"
+                ));
+                cases.push(format!("{scheme}://localhost:99999/#cb={inner}&token=x"));
+                cases.push(format!("{scheme}://localhost:99999/db/{inner}?token=x"));
+                cases.push(format!(
+                    "{scheme}://u:{OUTER}@localhost:99999/db/path@example.com?token=x&next={inner}"
+                ));
+                cases.push(format!(
+                    "{scheme}://u:{OUTER}@localhost:99999/db?token=x&next={inner}"
+                ));
+                cases.push(format!("{scheme}://[::1]:99999/db?token=x&next={inner}"));
+                cases.push(format!(
+                    "{scheme}://:{OUTER}@localhost:99999/db?token=x&next={inner}"
+                ));
+            }
+        }
+
+        let markers = [
+            INNER,
+            OUTER,
+            "pa@ss",
+            "pa%40ss",
+            "pässwörd",
+            "päss",
+            "OUTERSECRET%2Fpw",
+        ];
+        for uri in &cases {
+            let baseline = base_redact_malformed_uri(uri);
+            let actual = redact_malformed_uri(uri);
+            for marker in markers {
+                if !baseline.contains(marker) {
+                    assert!(
+                        !actual.contains(marker),
+                        "malformed masking showed '{marker}' for {uri:?}: base={baseline:?}, actual={actual:?}"
+                    );
+                }
+            }
+
+            if let Err(err) = ParsedUri::parse(uri) {
+                let msg = err.to_string();
+                for marker in markers {
+                    if !baseline.contains(marker) {
+                        assert!(
+                            !msg.contains(marker),
+                            "ParsedUri::parse error showed '{marker}' for {uri:?}: {msg:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "bolt")]

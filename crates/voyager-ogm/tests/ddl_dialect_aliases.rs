@@ -6,7 +6,7 @@
 
 use voyager_ogm::DdlDialect;
 use voyager_ogm::ErrorCode;
-use voyager_ogm::emitters::ddl::{DdlOp, ensure_ddl_supported, parse_table_ddl_dialect};
+use voyager_ogm::emitters::ddl::parse_table_ddl_dialect;
 use voyager_ogm::emitters::{emit_node_index_ddl, emit_pgq_property_graph_ddl_with_dialect};
 use voyager_ogm::schema::{FieldDescriptor, FieldType, NodeSchema, VectorSimilarity};
 
@@ -74,62 +74,27 @@ fn parse_str_accepts_every_query_dialect_alias() {
 }
 
 #[test]
-fn ensure_ddl_supported_routes_aliases_to_the_same_family() {
-    for alias in ["cypher", "cypher_25", "opencypher", "neo4j"] {
-        assert_eq!(
-            ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
-            DdlDialect::Cypher
-        );
+fn ddl_dialect_from_str_and_display_round_trip() {
+    for (alias, expected, canonical) in [
+        ("cypher", DdlDialect::Cypher, "cypher"),
+        ("sql_pgq", DdlDialect::Sql, "sql"),
+        ("memgraph", DdlDialect::Memgraph, "memgraph"),
+        ("falkordb", DdlDialect::FalkorDb, "falkordb"),
+        ("age", DdlDialect::Age, "age"),
+        ("duck_pgq", DdlDialect::DuckDb, "duckdb"),
+    ] {
+        let parsed: DdlDialect = alias.parse().expect("valid DDL dialect");
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.as_str(), canonical);
+        assert_eq!(parsed.to_string(), canonical);
+        assert_eq!(canonical.parse::<DdlDialect>().unwrap(), expected);
     }
-    for alias in ["sql", "postgres", "postgresql", "sql_pgq", "pgq"] {
-        assert_eq!(
-            ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
-            DdlDialect::Sql
-        );
-    }
-    for alias in ["duckdb", "duckpgq", "duck_pgq"] {
-        assert_eq!(
-            ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
-            DdlDialect::DuckDb
-        );
-    }
-    assert_eq!(
-        ensure_ddl_supported("memgraph", DdlOp::CreateConstraint).unwrap(),
-        DdlDialect::Memgraph
-    );
-    for alias in ["falkordb", "falkor"] {
-        assert_eq!(
-            ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
-            DdlDialect::FalkorDb
-        );
-        assert_eq!(
-            ensure_ddl_supported(alias, DdlOp::CreateConstraint).unwrap(),
-            DdlDialect::FalkorDb
-        );
-        assert_eq!(
-            ensure_ddl_supported(alias, DdlOp::DropConstraint).unwrap(),
-            DdlDialect::FalkorDb
-        );
-    }
-    for alias in ["age", "apache_age", "postgres_age"] {
-        assert_eq!(
-            ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
-            DdlDialect::Age
-        );
-        assert!(ensure_ddl_supported(alias, DdlOp::CreateConstraint).is_err());
-    }
-}
-
-#[test]
-fn ensure_ddl_supported_rejects_unknown_dialects() {
-    for dialect in ["bogus", "gql", "iso_gql", ""] {
-        let err = ensure_ddl_supported(dialect, DdlOp::CreateIndex)
-            .expect_err("unknown DDL dialects must not fall back to Cypher");
-        let message = err.to_string();
-        assert!(
-            message.contains("DDL generation"),
-            "unexpected message for {dialect:?}: {message}"
-        );
+    for bad in ["bogus", "gql", "iso_gql", ""] {
+        let err = bad
+            .parse::<DdlDialect>()
+            .expect_err("unknown DDL dialects must fail FromStr");
+        assert_eq!(err.code(), ErrorCode::UnsupportedDialect);
+        assert!(err.to_string().contains("DDL generation"), "{err}");
     }
 }
 

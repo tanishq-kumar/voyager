@@ -5,8 +5,8 @@ use voyager_ogm::ast::AggregationFunc;
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::compile::{CompileOptions, Dialect, compile};
 use voyager_ogm::error::{Error, ErrorCode};
+use voyager_ogm::spec::export::spec_from_ast;
 use voyager_ogm::spec::{SpecCompileOptions, build_query, compile as compile_spec};
-use voyager_ogm::spec_export::spec_from_ast;
 
 fn arithmetic_query() -> QueryBuilder {
     let mut builder = QueryBuilder::new();

@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use voyager_lex::{
     DialectConfig, LexErrorKind, Lexer, Token, TokenKind, byte_offset_to_line_col,
-    is_pg_dollar_tag, keywords, split_statements,
+    is_pg_dollar_tag, split_statements,
 };
 
 #[derive(Debug, Deserialize)]
@@ -336,11 +336,4 @@ fn line_col_and_helpers() {
     assert!(is_pg_dollar_tag("$é$"));
     assert!(!is_pg_dollar_tag("$1$"));
     assert!(!is_pg_dollar_tag("tag"));
-
-    assert!(keywords::is_sql_keyword("select"));
-    assert!(keywords::is_sql_keyword("GRAPH_TABLE"));
-    assert!(!keywords::is_sql_keyword("MATCH_NOT_A_KW"));
-    assert!(keywords::is_cypher_keyword("labeled"));
-    assert!(keywords::is_cypher_keyword("ACYCLIC"));
-    assert!(!keywords::is_cypher_keyword("SELECT_NOT_CYPHER"));
 }

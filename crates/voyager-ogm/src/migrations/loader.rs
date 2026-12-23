@@ -284,32 +284,6 @@ fn parse_raw_header(content: &str, bom_bytes: usize, path: &Path) -> Result<Opti
     }))
 }
 
-/// Lexical category of a token returned by [`scan_sql_statements`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SqlTokenKind {
-    /// Unquoted identifier or keyword.
-    Ident,
-    /// Double-quoted identifier (`"..."` or `U&"..."`).
-    QuotedIdent,
-    /// Single-quoted or dollar-quoted string literal (`'...'`, `E'...'`, `U&'...'`, `$$...$$`, ...).
-    StringLiteral,
-    /// Opening parenthesis `(`.
-    LParen,
-    /// Closing parenthesis `)`.
-    RParen,
-    /// Any other non-whitespace, non-comment token.
-    Other,
-}
-
-/// One lexical token within a scanned statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SqlToken<'a> {
-    /// Lexical category of the token.
-    pub kind: SqlTokenKind,
-    /// Slice of the original input text for this token.
-    pub text: &'a str,
-}
-
 fn unterminated_construct_label(kind: LexErrorKind) -> &'static str {
     match kind {
         LexErrorKind::UnterminatedString => "string literal",
@@ -345,169 +319,6 @@ pub(super) fn dialect_config_for_raw(dialect: Option<&str>) -> DialectConfig {
         Some(EngineTarget::DuckPgq) => DialectConfig::SQL_DUCKDB,
         Some(EngineTarget::Postgres19 | EngineTarget::Age) | None => DialectConfig::SQL_POSTGRES,
     }
-}
-
-fn push_legacy_sql_tokens<'a>(text: &'a str, tok: voyager_lex::Token, out: &mut Vec<SqlToken<'a>>) {
-    let slice = tok.text(text);
-    match tok.kind {
-        TokenKind::Ident => out.push(SqlToken {
-            kind: SqlTokenKind::Ident,
-            text: slice,
-        }),
-        TokenKind::QuotedIdent => out.push(SqlToken {
-            kind: SqlTokenKind::QuotedIdent,
-            text: slice,
-        }),
-        TokenKind::StringLit
-        | TokenKind::EscapeStringLit
-        | TokenKind::UnicodeStringLit
-        | TokenKind::BitStringLit
-        | TokenKind::HexStringLit
-        | TokenKind::NationalStringLit
-        | TokenKind::DollarStringLit { .. } => out.push(SqlToken {
-            kind: SqlTokenKind::StringLiteral,
-            text: slice,
-        }),
-        TokenKind::LParen => out.push(SqlToken {
-            kind: SqlTokenKind::LParen,
-            text: slice,
-        }),
-        TokenKind::RParen => out.push(SqlToken {
-            kind: SqlTokenKind::RParen,
-            text: slice,
-        }),
-        // Keep the historical `SqlToken` stream boundaries exact: `$` outside a
-        // dollar-quoted literal is its own `Other` token, followed by an `Ident`
-        // (`$__v0` -> `"$"` + `"__v0"`) or `Other` digit run (`$1` -> `"$"` + `"1"`).
-        TokenKind::NamedParam => {
-            out.push(SqlToken {
-                kind: SqlTokenKind::Other,
-                text: &slice[..1],
-            });
-            if slice.len() > 1 {
-                out.push(SqlToken {
-                    kind: SqlTokenKind::Ident,
-                    text: &slice[1..],
-                });
-            }
-        }
-        TokenKind::PositionalParam => {
-            out.push(SqlToken {
-                kind: SqlTokenKind::Other,
-                text: &slice[..1],
-            });
-            if slice.len() > 1 {
-                out.push(SqlToken {
-                    kind: SqlTokenKind::Other,
-                    text: &slice[1..],
-                });
-            }
-        }
-        // Historical SQL token stream coalesced ASCII digit runs into `Other`,
-        // emitted `.` / `+` / `-` as 1-byte `Other`, and emitted alphabetic tails
-        // (`0x1f`, `1e5`) as `Ident`.
-        TokenKind::IntLit | TokenKind::FloatLit => {
-            let mut chars = slice.char_indices().peekable();
-            while let Some(&(start, ch)) = chars.peek() {
-                if ch.is_ascii_digit() {
-                    let mut end = start + ch.len_utf8();
-                    chars.next();
-                    while let Some(&(idx, next_ch)) = chars.peek() {
-                        if !next_ch.is_ascii_digit() {
-                            break;
-                        }
-                        end = idx + next_ch.len_utf8();
-                        chars.next();
-                    }
-                    out.push(SqlToken {
-                        kind: SqlTokenKind::Other,
-                        text: &slice[start..end],
-                    });
-                } else if ch.is_ascii_alphabetic() {
-                    let mut end = start + ch.len_utf8();
-                    chars.next();
-                    while let Some(&(idx, next_ch)) = chars.peek() {
-                        if !next_ch.is_ascii_alphanumeric() {
-                            break;
-                        }
-                        end = idx + next_ch.len_utf8();
-                        chars.next();
-                    }
-                    out.push(SqlToken {
-                        kind: SqlTokenKind::Ident,
-                        text: &slice[start..end],
-                    });
-                } else {
-                    let end = start + ch.len_utf8();
-                    chars.next();
-                    out.push(SqlToken {
-                        kind: SqlTokenKind::Other,
-                        text: &slice[start..end],
-                    });
-                }
-            }
-        }
-        // Multi-character operators/punctuation (`->`, `<-`, `>=`, `..`, etc.)
-        // are emitted as 1-character `Other` tokens so callers observe no new coalescing.
-        _ => {
-            for (idx, ch) in slice.char_indices() {
-                out.push(SqlToken {
-                    kind: SqlTokenKind::Other,
-                    text: &slice[idx..idx + ch.len_utf8()],
-                });
-            }
-        }
-    }
-}
-
-fn scan_sql_statements_inner<'a>(
-    text: &'a str,
-    fail_on_error: bool,
-) -> Result<Vec<Vec<SqlToken<'a>>>> {
-    let mut stmts_tokens: Vec<Vec<SqlToken<'a>>> = Vec::new();
-    let mut current_tokens: Vec<SqlToken<'a>> = Vec::new();
-
-    for tok in Lexer::new(text, DialectConfig::SQL_POSTGRES) {
-        match tok.kind {
-            TokenKind::Whitespace
-            | TokenKind::Newline
-            | TokenKind::LineComment
-            | TokenKind::BlockComment { .. } => {}
-            TokenKind::Error(kind) => {
-                if fail_on_error {
-                    return Err(unterminated_migration_error(text, kind, tok.span.start));
-                }
-            }
-            TokenKind::Semicolon => {
-                if !current_tokens.is_empty() {
-                    stmts_tokens.push(std::mem::take(&mut current_tokens));
-                }
-            }
-            _ => push_legacy_sql_tokens(text, tok, &mut current_tokens),
-        }
-    }
-
-    if !current_tokens.is_empty() {
-        stmts_tokens.push(current_tokens);
-    }
-
-    Ok(stmts_tokens)
-}
-
-/// Scans SQL text into per-statement token vectors using PostgreSQL lexical rules
-/// (`standard_conforming_strings = on`), failing closed on unterminated strings,
-/// quoted identifiers, dollar quotes, or comments.
-pub fn scan_sql_statements_checked(text: &str) -> Result<Vec<Vec<SqlToken<'_>>>> {
-    scan_sql_statements_inner(text, true)
-}
-
-/// Best-effort SQL tokenizer using PostgreSQL lexical rules (`standard_conforming_strings = on`).
-///
-/// Fails open by dropping any unterminated tail on lexical error and returning a
-/// truncated statement list. Callers that must refuse malformed or unterminated
-/// SQL should use [`scan_sql_statements_checked`] instead.
-pub fn scan_sql_statements(text: &str) -> Vec<Vec<SqlToken<'_>>> {
-    scan_sql_statements_inner(text, false).unwrap_or_default()
 }
 
 enum FileOffsetOrigin<'a> {
@@ -1126,7 +937,7 @@ pub fn write_voyager_sum_at(sum_path: &Path, chain: &MigrationChain) -> Result<P
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    crate::config::write_file_atomic(sum_path, manifest.render().as_bytes(), None)
+    crate::fs_digest::write_file_atomic(sum_path, manifest.render().as_bytes(), None)
         .map_err(Error::IoError)?;
     Ok(sum_path.to_path_buf())
 }

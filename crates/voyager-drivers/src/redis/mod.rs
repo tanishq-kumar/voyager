@@ -4,7 +4,6 @@
 //! - [`RespValue`]: Full RESP2 and RESP3 wire data types, slice parser, and serializer.
 //! - [`RespCodec`]: Asynchronous Tokio codec with 128 MB safety protection and chunk pipelining.
 //! - [`RedisConnection`]: Asynchronous physical connection implementing [`crate::engine::AsyncConnection`].
-//! - [`RedisTransaction`]: Transaction boundary utilizing Redis `MULTI`, `EXEC`, and `DISCARD`.
 //! - [`FalkorQueryResult`]: Tabular Cypher result parser with direct Apache Arrow [`arrow_array::RecordBatch`] builder.
 //! - [`FalkorNode`], [`FalkorRelationship`], [`FalkorStatistics`]: Unified graph models compatible with Bolt.
 
@@ -23,4 +22,4 @@ pub use graph::{
     FalkorStatistics, decode_compact_cell, resp_to_bolt_value,
 };
 pub use resp::{MAX_RESP_DEPTH, RespValue};
-pub use transaction::{RedisTransaction, format_cypher_with_params};
+pub use transaction::format_cypher_with_params;

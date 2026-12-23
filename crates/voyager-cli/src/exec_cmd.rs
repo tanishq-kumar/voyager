@@ -2333,16 +2333,16 @@ async fn explain_plan_inner(
             // Keep the client splitter as an early, friendlier error before sending the
             // statement through PostgreSQL's extended query protocol (`Parse`/`Bind`/`Execute`),
             // where the server itself also rejects more than one command.
-            let scanned = voyager_ogm::migrations::scan_sql_statements(&input.statement);
-            if scanned.len() > 1 {
+            let scan = scan_explain_sql(&input.statement);
+            if scan.statement_count > 1 {
                 let message = "PostgreSQL input must contain exactly one statement; refusing to run a second statement";
                 return Err(
                     Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
                         .with_command("explain")
-                        .with_context("statement_count", Value::from(scanned.len())),
+                        .with_context("statement_count", Value::from(scan.statement_count)),
                 );
             }
-            if scanned.iter().any(|stmt| is_explain_tx_control(stmt)) {
+            if scan.has_tx_control {
                 let message = "transaction-control statements are refused in explain input";
                 return Err(
                     Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
@@ -2395,27 +2395,98 @@ async fn explain_plan_inner(
     }
 }
 
-fn is_explain_tx_control(tokens: &[voyager_ogm::migrations::SqlToken<'_>]) -> bool {
-    use voyager_ogm::migrations::SqlTokenKind;
-    let Some(first) = tokens.first() else {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExplainSqlScan {
+    statement_count: usize,
+    has_tx_control: bool,
+}
+
+fn is_explain_tx_control_tokens(first_ident: Option<&str>, second_is_transaction: bool) -> bool {
+    let Some(first) = first_ident else {
         return false;
     };
-    if first.kind != SqlTokenKind::Ident {
-        return false;
-    }
-    let upper = first.text.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
-    ) {
+    if first.eq_ignore_ascii_case("BEGIN")
+        || first.eq_ignore_ascii_case("START")
+        || first.eq_ignore_ascii_case("COMMIT")
+        || first.eq_ignore_ascii_case("END")
+        || first.eq_ignore_ascii_case("ABORT")
+        || first.eq_ignore_ascii_case("ROLLBACK")
+        || first.eq_ignore_ascii_case("SAVEPOINT")
+        || first.eq_ignore_ascii_case("RELEASE")
+    {
         return true;
     }
-    if matches!(upper.as_str(), "SET" | "PREPARE") {
-        return tokens.get(1).is_some_and(|second| {
-            second.kind == SqlTokenKind::Ident && second.text.eq_ignore_ascii_case("TRANSACTION")
-        });
+    if first.eq_ignore_ascii_case("SET") || first.eq_ignore_ascii_case("PREPARE") {
+        return second_is_transaction;
     }
     false
+}
+
+fn scan_explain_sql(sql: &str) -> ExplainSqlScan {
+    let mut statement_count = 0usize;
+    let mut has_tx_control = false;
+    let mut first_ident: Option<&str> = None;
+    let mut second_is_transaction = false;
+    let mut token_count = 0usize;
+
+    let finish_stmt = |statement_count: &mut usize,
+                       has_tx_control: &mut bool,
+                       first_ident: &mut Option<&str>,
+                       second_is_transaction: &mut bool,
+                       token_count: &mut usize| {
+        if *token_count > 0 {
+            *statement_count += 1;
+            if is_explain_tx_control_tokens(*first_ident, *second_is_transaction) {
+                *has_tx_control = true;
+            }
+            *first_ident = None;
+            *second_is_transaction = false;
+            *token_count = 0;
+        }
+    };
+
+    for tok in voyager_lex::Lexer::new(sql, voyager_lex::DialectConfig::SQL_POSTGRES) {
+        match tok.kind {
+            voyager_lex::TokenKind::Whitespace
+            | voyager_lex::TokenKind::Newline
+            | voyager_lex::TokenKind::LineComment
+            | voyager_lex::TokenKind::BlockComment { .. }
+            | voyager_lex::TokenKind::Error(_) => {}
+            voyager_lex::TokenKind::Semicolon => {
+                finish_stmt(
+                    &mut statement_count,
+                    &mut has_tx_control,
+                    &mut first_ident,
+                    &mut second_is_transaction,
+                    &mut token_count,
+                );
+            }
+            kind => {
+                let text = tok.text(sql);
+                if token_count == 0 && kind == voyager_lex::TokenKind::Ident {
+                    first_ident = Some(text);
+                } else if token_count == 1
+                    && kind == voyager_lex::TokenKind::Ident
+                    && text.eq_ignore_ascii_case("TRANSACTION")
+                {
+                    second_is_transaction = true;
+                }
+                token_count += 1;
+            }
+        }
+    }
+    finish_stmt(
+        &mut statement_count,
+        &mut has_tx_control,
+        &mut first_ident,
+        &mut second_is_transaction,
+        &mut token_count,
+    );
+
+    ExplainSqlScan {
+        statement_count,
+        has_tx_control,
+    }
 }
 
 fn explicit_falkordb_dialect(connection: &ResolvedConnection) -> bool {
@@ -4383,5 +4454,104 @@ mod tests {
             engine_product(DatabaseProtocol::Bolt, false, Some(&unknown)),
             "neo4j"
         );
+    }
+
+    #[test]
+    fn explain_tx_control_has_expected_verdicts() {
+        let cases: &[(&str, usize, bool)] = &[
+            // Basic transaction-control statements and case variants
+            ("BEGIN", 1, true),
+            ("begin;", 1, true),
+            ("BeGiN WORK", 1, true),
+            ("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE", 1, true),
+            ("START TRANSACTION", 1, true),
+            ("start transaction read only", 1, true),
+            ("START", 1, true),
+            ("COMMIT", 1, true),
+            ("commit and chain", 1, true),
+            ("END", 1, true),
+            ("END WORK", 1, true),
+            ("ABORT", 1, true),
+            ("ROLLBACK", 1, true),
+            ("rollback to savepoint sp1", 1, true),
+            ("SAVEPOINT sp1", 1, true),
+            ("RELEASE SAVEPOINT sp1", 1, true),
+            ("RELEASE sp1", 1, true),
+            ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", 1, true),
+            ("set transaction read only", 1, true),
+            ("PREPARE TRANSACTION 'tx1'", 1, true),
+            ("prepare transaction 't1'", 1, true),
+            // Non-transaction-control SET / PREPARE / similar identifiers
+            ("SET statement_timeout = 100", 1, false),
+            ("SET LOCAL lock_timeout = '1s'", 1, false),
+            ("PREPARE p1 AS SELECT 1", 1, false),
+            ("BEGIN_TX", 1, false),
+            ("COMMITMENT", 1, false),
+            ("SET $TRANSACTION", 1, false),
+            ("SET 0TRANSACTION", 1, false),
+            ("$BEGIN", 1, false),
+            ("$1 BEGIN", 1, false),
+            ("0x1f BEGIN", 1, false),
+            ("SELECT 1", 1, false),
+            // Comments before, between, and after tokens
+            ("-- leading comment\nBEGIN", 1, true),
+            ("-- cr comment\rBEGIN", 1, true),
+            ("// slash-slash is not a SQL comment\nBEGIN", 1, false),
+            ("/* block */ COMMIT", 1, true),
+            ("/* outer /* inner; */ still comment */ ROLLBACK", 1, true),
+            ("SET /* mid */ TRANSACTION READ ONLY", 1, true),
+            ("/* BEGIN */ SELECT 1", 1, false),
+            ("-- COMMIT\nSELECT 1", 1, false),
+            ("-- only a comment", 0, false),
+            ("/* nested /* comment */ */", 0, false),
+            // Quoting and literals
+            ("\"BEGIN\"", 1, false),
+            ("\"SET\" TRANSACTION", 1, false),
+            ("SET \"TRANSACTION\"", 1, false),
+            ("'BEGIN'", 1, false),
+            ("$$BEGIN$$", 1, false),
+            ("$tag$COMMIT; ROLLBACK$tag$", 1, false),
+            ("SELECT 'a; BEGIN';", 1, false),
+            ("SELECT E'\\\\'; BEGIN", 2, true),
+            ("SELECT E'a''b; COMMIT'; SELECT 2", 2, false),
+            ("SELECT U&'a\\'; ROLLBACK", 2, true),
+            // Whitespace (ASCII and Unicode)
+            ("   \t\r\n\x0b\x0c  BEGIN  \x0b", 1, true),
+            ("SET\x0bTRANSACTION\x0cREAD ONLY", 1, true),
+            ("\u{00A0}BEGIN", 1, false),
+            ("\u{FEFF}BEGIN", 1, false),
+            ("BEGIN\u{00A0}", 1, false),
+            ("\u{3000}COMMIT", 1, false),
+            ("SET\u{00A0}TRANSACTION", 1, false),
+            // Multi-statement and empty/semicolon edge cases
+            ("", 0, false),
+            ("   ;  ;; ", 0, false),
+            ("; BEGIN ;", 1, true),
+            ("SELECT 1; BEGIN", 2, true),
+            ("SELECT 1;; COMMIT", 2, true),
+            ("SELECT 1; /* comment */", 1, false),
+            // EXPLAIN forms
+            ("EXPLAIN SELECT 1", 1, false),
+            ("EXPLAIN ANALYZE SELECT 1", 1, false),
+            ("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", 1, false),
+            ("EXPLAIN BEGIN", 1, false),
+            ("EXPLAIN (FORMAT JSON) COMMIT", 1, false),
+            ("EXPLAIN SELECT 1; BEGIN", 2, true),
+            // Unterminated constructs (fail-open parity with legacy scan_sql_statements)
+            ("SELECT 'unterminated", 1, false),
+            ("BEGIN 'unterminated", 1, true),
+        ];
+
+        for &(sql, expected_count, expected_tx) in cases {
+            let scan = scan_explain_sql(sql);
+            assert_eq!(
+                scan.statement_count, expected_count,
+                "unexpected statement_count for {sql:?}"
+            );
+            assert_eq!(
+                scan.has_tx_control, expected_tx,
+                "unexpected has_tx_control for {sql:?}"
+            );
+        }
     }
 }

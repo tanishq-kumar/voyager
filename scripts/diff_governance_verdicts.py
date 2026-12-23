@@ -328,7 +328,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-voyager-ogm = {{ path = "{REPO_ROOT / "crates" / "voyager-ogm"}", features = ["serde"] }}
+voyager-ogm = {{ path = "{REPO_ROOT / "crates" / "voyager-ogm"}", features = ["serde", "migrations"] }}
 voyager-lex = {{ path = "{REPO_ROOT / "crates" / "voyager-lex"}" }}
 serde = {{ version = "1.0", features = ["derive"] }}
 serde_json = "1.0"

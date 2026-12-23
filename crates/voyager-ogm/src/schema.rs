@@ -236,21 +236,51 @@ pub enum DdlDialect {
 }
 
 impl DdlDialect {
+    /// Returns the canonical lowercase identifier for this DDL dialect.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cypher => "cypher",
+            Self::Sql => "sql",
+            Self::FalkorDb => "falkordb",
+            Self::Age => "age",
+            Self::Memgraph => "memgraph",
+            Self::DuckDb => "duckdb",
+        }
+    }
+
     /// Parses a dialect name string into the corresponding `DdlDialect` variant.
     ///
     /// Shares query-dialect spelling resolution with [`crate::Dialect`] while
     /// preserving DDL-only targets (`Memgraph`, `"postgres"`, `"postgresql"`,
     /// `"duckdb"`) and rejecting query-only `iso_gql` / `gql`.
     pub fn parse_str(s: &str) -> Option<Self> {
-        let norm = s.trim().to_ascii_lowercase();
+        s.parse().ok()
+    }
+}
+
+impl fmt::Display for DdlDialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DdlDialect {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        let norm = trimmed.to_ascii_lowercase();
         match norm.as_str() {
-            "memgraph" => Some(Self::Memgraph),
-            "postgres" | "postgresql" => Some(Self::Sql),
-            "duckdb" => Some(Self::DuckDb),
+            "memgraph" => Ok(Self::Memgraph),
+            "postgres" | "postgresql" => Ok(Self::Sql),
+            "duckdb" => Ok(Self::DuckDb),
             _ => norm
                 .parse::<crate::Dialect>()
-                .ok()
-                .and_then(|dialect| Self::try_from(dialect).ok()),
+                .and_then(Self::try_from)
+                .map_err(|_| Error::UnsupportedDialect {
+                    dialect: format!("'{trimmed}'"),
+                    feature: "DDL generation. Supported DDL dialects: cypher/opencypher/neo4j, memgraph, sql/postgres/postgresql/sql_pgq/pgq, falkordb/falkor, age/apache_age/postgres_age, and duckdb/duckpgq/duck_pgq".to_string(),
+                }),
         }
     }
 }

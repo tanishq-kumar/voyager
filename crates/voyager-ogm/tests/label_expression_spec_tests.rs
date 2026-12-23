@@ -6,8 +6,8 @@ use voyager_ogm::ast::{LabelExpression, LiteralValue};
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::compile::{CompileOptions, Dialect};
 use voyager_ogm::error::Error;
+use voyager_ogm::spec::export::spec_from_ast;
 use voyager_ogm::spec::{SpecCompileOptions, build_query, compile as compile_spec};
-use voyager_ogm::spec_export::spec_from_ast;
 
 fn compile_builder(builder: &mut QueryBuilder, dialect: Dialect) -> Result<String, Error> {
     builder
