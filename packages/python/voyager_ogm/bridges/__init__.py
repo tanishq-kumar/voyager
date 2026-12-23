@@ -149,6 +149,7 @@ def create_bridge(
     *,
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
+    read_only: bool = False,
 ) -> AsyncDatabaseBridge: ...
 
 

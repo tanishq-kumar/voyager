@@ -622,12 +622,12 @@ def test_fn_count_and_exists_decoupled_from_lazy_import():
     sub = Query.match(c).where(c.name == "Acme")
     scalar_count = fn.count(sub)
     assert repr(scalar_count) == f"COUNT {{ {sub!r} }}"
-    assert scalar_count.to_spec() == ("count", sub.to_spec())
+    assert scalar_count.to_spec() == ("count", sub._to_native_builder())
 
     # fn.exists on subquery produces existential subquery
     exist_expr = fn.exists(sub)
     assert repr(exist_expr) == f"EXISTS {{ {sub!r} }}"
-    assert exist_expr.to_spec() == ("exists", sub.to_spec())
+    assert exist_expr.to_spec() == ("exists", sub._to_native_builder())
 
     # Mutating queries raise ValueError on exists and count
     mut_q = Query.match(p).create(c)

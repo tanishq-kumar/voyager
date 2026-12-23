@@ -45,7 +45,7 @@ def test_function_level_collect_subquery_matches_query_helper() -> None:
         == from_query.to_spec()
         == (
             "collect_subquery",
-            sub.to_spec(),
+            sub._to_native_builder(),
         )
     )
 

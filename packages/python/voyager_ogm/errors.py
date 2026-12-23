@@ -35,12 +35,6 @@ from voyager_ogm._voyager_rs import (
     redact_uri_credentials as _redact_uri_credentials,
 )
 
-# Every VoyagerError exposes these fields; database errors populate them.
-for _error_attribute in ("statement", "hint", "position"):
-    if not hasattr(VoyagerError, _error_attribute):
-        setattr(VoyagerError, _error_attribute, None)
-del _error_attribute
-
 
 class VoyagerRuntimeError(VoyagerError, RuntimeError):
     """Voyager OGM runtime error carrying a structured error code."""

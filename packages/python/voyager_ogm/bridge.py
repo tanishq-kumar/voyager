@@ -8,35 +8,51 @@ module re-exports every public name so existing imports keep working.
 from __future__ import annotations
 
 from voyager_ogm.bridges import (
-    _is_postgres_conn,
-    _strip_uri_namespace_prefix,
+    _is_postgres_conn as _is_postgres_conn,
+)
+from voyager_ogm.bridges import (
+    _strip_uri_namespace_prefix as _strip_uri_namespace_prefix,
+)
+from voyager_ogm.bridges import (
     create_bridge,
     register_bridge,
 )
-from voyager_ogm.bridges._duckdb_arrow import _duckdb_timetz_text_iso
+from voyager_ogm.bridges._duckdb_arrow import (
+    _duckdb_timetz_text_iso as _duckdb_timetz_text_iso,
+)
 from voyager_ogm.bridges.base import (
     AsyncDatabaseBridge,
     BridgeResult,
     BulkExecutionResult,
     DatabaseBridge,
-    _infer_record_columns,
     mask_uri_password,
     validate_graph_name,
     validate_pagination_parameters,
+)
+from voyager_ogm.bridges.base import (
+    _infer_record_columns as _infer_record_columns,
 )
 from voyager_ogm.bridges.duckdb import (
     AsyncDuckDbBridge,
     AsyncDuckDbBridgeTransaction,
     DuckDbBridge,
     DuckDbBridgeTransaction,
-    _encode_duckdb_literal,
+)
+from voyager_ogm.bridges.duckdb import (
+    _encode_duckdb_literal as _encode_duckdb_literal,
 )
 from voyager_ogm.bridges.falkordb import (
     AsyncFalkorDBBridge,
     FalkorDBBridge,
-    _adapt_falkordb_parameters,
-    _adapt_falkordb_value,
-    _strip_falkordb_utc,
+)
+from voyager_ogm.bridges.falkordb import (
+    _adapt_falkordb_parameters as _adapt_falkordb_parameters,
+)
+from voyager_ogm.bridges.falkordb import (
+    _adapt_falkordb_value as _adapt_falkordb_value,
+)
+from voyager_ogm.bridges.falkordb import (
+    _strip_falkordb_utc as _strip_falkordb_utc,
 )
 from voyager_ogm.bridges.mock import (
     AsyncMockBridge,
@@ -49,16 +65,22 @@ from voyager_ogm.bridges.neo4j import (
     AsyncNeo4jBoltTransaction,
     Neo4jBoltBridge,
     Neo4jBoltTransaction,
-    _adapt_bolt_parameters,
-    _adapt_bolt_value,
+)
+from voyager_ogm.bridges.neo4j import (
+    _adapt_bolt_parameters as _adapt_bolt_parameters,
+)
+from voyager_ogm.bridges.neo4j import (
+    _adapt_bolt_value as _adapt_bolt_value,
 )
 from voyager_ogm.bridges.postgres import (
     AsyncPostgresBridge,
     AsyncPostgresBridgeTransaction,
     PostgresBridge,
     PostgresBridgeTransaction,
-    _configure_pg_adapters,
     setup_postgres_age,
+)
+from voyager_ogm.bridges.postgres import (
+    _configure_pg_adapters as _configure_pg_adapters,
 )
 from voyager_ogm.bridges.relate import (
     AsyncRelateBridge,
@@ -66,7 +88,6 @@ from voyager_ogm.bridges.relate import (
     RelateBridge,
     RelateBridgeTransaction,
 )
-from voyager_ogm.codecs import records_to_polars as _records_to_polars
 
 __all__ = [
     "AsyncDatabaseBridge",
@@ -95,18 +116,6 @@ __all__ = [
     "PostgresBridgeTransaction",
     "RelateBridge",
     "RelateBridgeTransaction",
-    "_adapt_bolt_parameters",
-    "_adapt_bolt_value",
-    "_adapt_falkordb_parameters",
-    "_adapt_falkordb_value",
-    "_configure_pg_adapters",
-    "_duckdb_timetz_text_iso",
-    "_encode_duckdb_literal",
-    "_infer_record_columns",
-    "_is_postgres_conn",
-    "_records_to_polars",
-    "_strip_falkordb_utc",
-    "_strip_uri_namespace_prefix",
     "create_bridge",
     "mask_uri_password",
     "register_bridge",
