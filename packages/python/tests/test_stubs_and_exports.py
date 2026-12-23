@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import importlib
 import inspect
 import keyword
+import pkgutil
+import re
 import warnings
 from pathlib import Path
 from typing import Any
@@ -15,9 +18,7 @@ import pytest
 import voyager_ogm
 import voyager_ogm._voyager_rs as _voyager_rs
 from voyager_ogm import (
-    AliasProxy,
     AsyncMockBridge,
-    AsyncRelationshipManager,
     AsyncResultStream,
     AsyncSession,
     AsyncTransaction,
@@ -26,8 +27,6 @@ from voyager_ogm import (
     MockBridge,
     Node,
     Query,
-    RelationshipDescriptor,
-    RelationshipManager,
     ResultStream,
     Session,
     Transaction,
@@ -36,10 +35,24 @@ from voyager_ogm import (
     VoyagerRuntimeError,
     VoyagerTransactionError,
     alias,
+)
+from voyager_ogm.models import (
+    AliasProxy,
     reset_alias_counters,
 )
 
 STUB_PATH = Path(__file__).resolve().parents[1] / "voyager_ogm" / "_voyager_rs.pyi"
+SNAPSHOT_DIR = Path(__file__).resolve().parent / "snapshots"
+PUBLIC_ALL_SNAPSHOT = SNAPSHOT_DIR / "public_all.txt"
+DEPRECATED_IMPORTS_SNAPSHOT = SNAPSHOT_DIR / "deprecated_imports.txt"
+SQLALCHEMY_EXPORTS = frozenset(
+    {
+        "PropertyGraph",
+        "as_cte",
+        "graph_relationship",
+        "graph_table",
+    }
+)
 
 TRACKED_DUNDERS = frozenset(
     {
@@ -346,19 +359,18 @@ def test_voyager_transaction_error_exposes_diagnostic_attributes() -> None:
 
 
 def test_top_level_all_exports_and_parity() -> None:
-    """Top-level __all__ includes every documented public export without missing attributes."""
-    expected_new_exports = {
-        "AliasProxy",
-        "AsyncRelationshipManager",
-        "Mapped",
-        "RelationshipDescriptor",
-        "RelationshipManager",
-        "VoyagerInputValueError",
-        "VoyagerRuntimeError",
-        "alias",
-    }
-    all_set = set(voyager_ogm.__all__)
-    assert expected_new_exports.issubset(all_set)
+    """Top-level __all__ matches the golden snapshot and every export resolves."""
+    expected_all = set(PUBLIC_ALL_SNAPSHOT.read_text(encoding="utf-8").splitlines())
+    if not voyager_ogm._HAS_SQLALCHEMY:
+        expected_all -= SQLALCHEMY_EXPORTS
+    actual_list = list(voyager_ogm.__all__)
+    all_set = set(actual_list)
+    assert len(actual_list) == len(all_set), "voyager_ogm.__all__ contains duplicate names"
+    assert all_set == expected_all, (
+        "voyager_ogm.__all__ drifted from packages/python/tests/snapshots/public_all.txt. "
+        "If the change is intentional, update the snapshot file deliberately "
+        "(sorted, one name per line) together with stubs, docs, and CHANGELOG."
+    )
     for name in all_set:
         assert hasattr(voyager_ogm, name), f"{name!r} in __all__ is missing on voyager_ogm"
 
@@ -375,14 +387,76 @@ def test_top_level_all_exports_and_parity() -> None:
     assert non_module_public.issubset(all_set), (
         f"Public non-module symbols missing from __all__: {sorted(non_module_public - all_set)}"
     )
-    assert AliasProxy is voyager_ogm.AliasProxy
     assert Mapped is voyager_ogm.Mapped
     assert alias is voyager_ogm.alias
-    assert RelationshipDescriptor is voyager_ogm.RelationshipDescriptor
-    assert RelationshipManager is voyager_ogm.RelationshipManager
-    assert AsyncRelationshipManager is voyager_ogm.AsyncRelationshipManager
     assert VoyagerRuntimeError is voyager_ogm.VoyagerRuntimeError
     assert VoyagerInputValueError is voyager_ogm.VoyagerInputValueError
+
+
+def test_deprecated_import_shims_warn_and_resolve_to_submodule_objects() -> None:
+    """Every checked-in compatibility shim warns and matches its submodule object."""
+    expected = {}
+    for line in DEPRECATED_IMPORTS_SNAPSHOT.read_text(encoding="utf-8").splitlines():
+        name, module_name = line.split()
+        expected[name] = module_name
+    assert expected, "deprecated import snapshot must not be empty"
+    assert voyager_ogm._DEPRECATED_IMPORTS == expected, (
+        "Deprecated root import shims drifted from "
+        "packages/python/tests/snapshots/deprecated_imports.txt. "
+        "If the change is intentional, update the snapshot file deliberately."
+    )
+    all_set = set(voyager_ogm.__all__)
+    for name, module_name in expected.items():
+        assert name not in all_set
+        assert name not in dir(voyager_ogm)
+        if name in {"GraphRelationshipProperty", "GraphTableClause"}:
+            if not voyager_ogm._HAS_SQLALCHEMY:
+                continue
+        module = importlib.import_module(module_name)
+        expected_object = getattr(module, name)
+        with pytest.warns(DeprecationWarning, match=re.escape(module_name)):
+            resolved = getattr(voyager_ogm, name)
+        assert resolved is expected_object
+        assert name not in dir(voyager_ogm)
+        assert name not in voyager_ogm.__dict__
+
+    shim_name = "reset_alias_counters"
+    shim_module = expected[shim_name]
+    for label, statement in (
+        ("from-import", f"from voyager_ogm import {shim_name}"),
+        ("attribute", f"voyager_ogm.{shim_name}"),
+        ("getattr", f"getattr(voyager_ogm, {shim_name!r})"),
+    ):
+        filename = f"<shim-{label}>"
+        source = f"pass\npass\n{statement}\n"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            exec(compile(source, filename, "exec"), {"voyager_ogm": voyager_ogm})
+        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert len(deprecations) == 1, f"{label}: expected 1 warning, got {len(deprecations)}"
+        warning = deprecations[0]
+        assert warning.filename == filename
+        assert warning.lineno == 3
+        assert shim_module in str(warning.message)
+        assert shim_name not in dir(voyager_ogm)
+        assert shim_name not in voyager_ogm.__dict__
+
+
+def test_public_submodule_all_exports_have_no_private_names() -> None:
+    """No public module __all__ exports underscore-prefixed names."""
+    private_root = [name for name in voyager_ogm.__all__ if name.startswith("_")]
+    assert private_root == []
+    for module_info in pkgutil.walk_packages(voyager_ogm.__path__, prefix="voyager_ogm."):
+        if any(part.startswith("_") for part in module_info.name.split(".")[1:]):
+            continue
+        module = importlib.import_module(module_info.name)
+        exported = vars(module).get("__all__")
+        if exported is None:
+            continue
+        private_names = [name for name in exported if name.startswith("_")]
+        assert private_names == [], (
+            f"{module_info.name}.__all__ exports private names: {private_names}"
+        )
 
 
 def test_sync_async_method_name_parity() -> None:

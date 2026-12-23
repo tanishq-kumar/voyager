@@ -212,7 +212,7 @@ A TypeScript SDK (`packages/typescript`) is planned but is not part of this repo
 
 Following the cleanup in `#131`, Voyager maintains a strict policy regarding API aliases to prevent API surface sprawl and maintain documentation clarity:
 
-1. **Aliases Are Name Bindings Only**: Aliases must never duplicate underlying implementation logic or maintain parallel execution branches. An alias must be an exact one-line reference or binding to the canonical function, class, or method (e.g. `text_search = fulltext_search` or `TextIndex = FullTextIndex`).
+1. **Aliases Are Name Bindings Only**: Aliases must never duplicate underlying implementation logic or maintain parallel execution branches. An alias must be an exact one-line reference or binding to the canonical function, class, or method (e.g. `text_search = fulltext_search`).
 2. **Canonical Form Documented**: Documentation, guides, examples, and error diagnostics must always reference and teach the canonical name. The alias exists strictly for developer ergonomics across diverse graph communities (e.g. Memgraph's `text_search` alongside openCypher's `fulltext_search`).
 3. **Every Alias Must Be Tested**: Any introduced alias must have an explicit unit test asserting its identity or exact parity with the canonical implementation.
 

@@ -22,7 +22,6 @@ from typing import Any
 import pytest
 from conftest import get_test_host
 from voyager_ogm import (
-    DuckDbBridge,
     Field,
     Mapped,
     NativeClient,
@@ -34,6 +33,7 @@ from voyager_ogm import (
     node,
     relationship,
 )
+from voyager_ogm.bridges import DuckDbBridge
 from voyager_ogm.schema import SchemaManager
 
 pytestmark = pytest.mark.live

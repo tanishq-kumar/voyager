@@ -27,8 +27,8 @@ from voyager_ogm import (
     Session,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 HOST = get_test_host()
 NEO4J_PORT = 7687

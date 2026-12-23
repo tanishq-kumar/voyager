@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import polars as pl
 import pyarrow as pa
-from voyager_ogm import (
+from voyager_ogm._voyager_rs import (
     ArrowStream,
-    QueryResult,
     generate_synthetic_stream,
+)
+from voyager_ogm.streaming import (
+    QueryResult,
     to_arrow,
     to_polars,
 )

@@ -9,8 +9,8 @@ from voyager_ogm import (
     Query,
     VoyagerError,
     compile_query_from_spec,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 
 @pytest.fixture(autouse=True)

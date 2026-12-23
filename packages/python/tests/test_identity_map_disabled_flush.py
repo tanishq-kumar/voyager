@@ -15,9 +15,9 @@ from voyager_ogm import (
     Relationship,
     RelationshipTo,
     Session,
-    reset_alias_counters,
     selectinload,
 )
+from voyager_ogm.models import reset_alias_counters
 
 QueryResponder = Callable[[str, dict[str, object]], list[dict[str, object]]]
 

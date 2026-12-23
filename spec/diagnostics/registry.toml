@@ -227,6 +227,7 @@ why = "The serialized topology JSON specifies a schema version that this version
 fix = "Regenerate the topology document with a compatible Voyager OGM version or upgrade Voyager OGM."
 engines = ["all"]
 example = """
+from voyager_ogm._voyager_rs import extract_topology_from_query
 topology = extract_topology_from_query("MATCH (p:Person) RETURN p")
 """
 
@@ -1008,6 +1009,7 @@ why = "Voyager input validation rejected a missing driver or URI, an unrecognize
 fix = "Provide a valid driver, a connection URI with a supported scheme, or an alphanumeric/underscore graph name starting with a letter or underscore."
 engines = ["all"]
 example = """
+from voyager_ogm.bridges import validate_graph_name
 validate_graph_name("my_graph")
 """
 

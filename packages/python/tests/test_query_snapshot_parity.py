@@ -24,8 +24,8 @@ from voyager_ogm import (
     fn,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 SNAPSHOT_FILE = Path(__file__).parent / "snapshots" / "query_parity_snapshots.json"
 SUPPORTED_DIALECTS: tuple[str, ...] = ("cypher", "iso_gql", "sql_pgq")

@@ -17,10 +17,13 @@ from voyager_ogm import (
     Query,
     Session,
     col,
-    generate_synthetic_stream,
     lit,
 )
-from voyager_ogm._voyager_rs import NativeQueryBuilder, compile_query_from_spec
+from voyager_ogm._voyager_rs import (
+    NativeQueryBuilder,
+    compile_query_from_spec,
+    generate_synthetic_stream,
+)
 
 HOST = get_test_host()
 FALKORDB_URI = f"redis://{HOST}:6379?connect_timeout=2"

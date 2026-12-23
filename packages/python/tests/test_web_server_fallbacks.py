@@ -282,7 +282,7 @@ async def test_backend_downgrade_logs_warning_and_circuit_breaker_probe_async(ca
 
 def test_native_circuit_router_lifecycle():
     """Verify NativeCircuitRouter transitions through Closed -> Open -> HalfOpen -> Closed."""
-    from voyager_ogm import NativeCircuitRouter
+    from voyager_ogm._voyager_rs import NativeCircuitRouter
 
     router = NativeCircuitRouter(failure_threshold=2, cooldown_seconds=0.03, success_threshold=1)
     assert router.state == "closed"
@@ -333,7 +333,7 @@ def test_native_circuit_router_lifecycle():
 
 def test_native_circuit_router_half_open_failure_reopens():
     """Verify a probe failure in HalfOpen immediately returns the circuit to Open."""
-    from voyager_ogm import NativeCircuitRouter
+    from voyager_ogm._voyager_rs import NativeCircuitRouter
 
     router = NativeCircuitRouter(failure_threshold=1, cooldown_seconds=0.02)
     router.record_failure(is_transient=True)
@@ -351,7 +351,7 @@ def test_native_circuit_router_half_open_failure_reopens():
 
 def test_native_circuit_router_manual_trip_and_reset():
     """Verify manual trip() and reset() methods, snapshot telemetry, and open-state success no-op."""
-    from voyager_ogm import NativeCircuitRouter
+    from voyager_ogm._voyager_rs import NativeCircuitRouter
 
     router = NativeCircuitRouter()
     assert router.state == "closed"
@@ -386,7 +386,7 @@ def test_native_circuit_router_manual_trip_and_reset():
 
 def test_native_circuit_router_error_classification_static():
     """Verify static classification helpers on NativeCircuitRouter."""
-    from voyager_ogm import NativeCircuitRouter
+    from voyager_ogm._voyager_rs import NativeCircuitRouter
 
     assert NativeCircuitRouter.is_semantic_error("SyntaxError: near SELECT")
     assert NativeCircuitRouter.is_semantic_error("ConstraintValidationFailed: key exists")

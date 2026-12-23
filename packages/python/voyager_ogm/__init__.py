@@ -1,51 +1,25 @@
 """Voyager OGM: Multi-Dialect, Vendor-Neutral Object-Graph Mapper."""
 
+import importlib
+import sys
+import warnings
 from typing import TYPE_CHECKING, Any
 
 from voyager_ogm import expressions, fn, types
 from voyager_ogm._voyager_rs import (
-    QUERY_SPEC_REVISION,
-    QUERY_SPEC_VERSION,
-    ArrowStream,
-    AstExpr,
-    ModelBinding,
-    NativeCircuitRouter,
     NativeClient,
-    NativeQueryBuilder,
-    NativeQueryResult,
-    NativeSchemaRegistry,
-    NotificationPosition,
-    QueryNotification,
     ServerInfo,
     VoyagerError,
     VoyagerTransactionError,
     compile_query_from_spec,
-    extract_topology_from_query,
-    generate_synthetic_stream,
     version,
 )
 from voyager_ogm.analytics import to_networkx
-from voyager_ogm.bridge import (
-    AsyncDatabaseBridge,
-    AsyncDuckDbBridge,
-    AsyncFalkorDBBridge,
+from voyager_ogm.bridges import (
     AsyncMockBridge,
-    AsyncNeo4jBoltBridge,
-    AsyncPostgresBridge,
-    AsyncRelateBridge,
-    BulkExecutionResult,
-    DatabaseBridge,
-    DuckDbBridge,
-    FalkorDBBridge,
     MockBridge,
-    Neo4jBoltBridge,
-    PostgresBridge,
-    RelateBridge,
     create_bridge,
-    register_bridge,
-    validate_graph_name,
 )
-from voyager_ogm.bridges.base import QuerySummary
 from voyager_ogm.config import (
     VoyagerConfig,
     configure,
@@ -53,48 +27,19 @@ from voyager_ogm.config import (
     load_project_config,
     reset_config,
 )
-from voyager_ogm.entities import GraphNode, GraphPath, GraphRelationship, json_default
+from voyager_ogm.entities import GraphNode, GraphPath, GraphRelationship
 from voyager_ogm.errors import (
-    CONFORMANCE_CODES,
-    DIAGNOSTIC_CODES,
-    ERROR_CODES,
-    MIGRATION_LINT_CODES,
-    WARNING_CODES,
     AmbiguousModelError,
     ReadOnlyViolation,
-    VoyagerDriverWarning,
     VoyagerInputValueError,
-    VoyagerMigrationWarning,
-    VoyagerQueryWarning,
     VoyagerRuntimeError,
-    VoyagerSchemaWarning,
-    VoyagerTxWarning,
-    VoyagerValueWarning,
     VoyagerWarning,
     silence_warning,
 )
 from voyager_ogm.expressions import (
     ANY_LABEL,
     STAR,
-    AliasedExpr,
-    BinaryExpr,
-    CaseBuilder,
-    CaseExpr,
     Expression,
-    FunctionExpr,
-    IdentExpr,
-    LabelExpr,
-    LabelPredicateExpr,
-    ListCompExpr,
-    ListLiteralExpr,
-    LiteralExpr,
-    MapLiteralExpr,
-    MapProjectionExpr,
-    ParamExpr,
-    PatternCompExpr,
-    PropExpr,
-    SubqueryExpr,
-    WildcardExpr,
     case,
     col,
     has_label,
@@ -106,44 +51,22 @@ from voyager_ogm.expressions import (
     param,
     pattern_comprehension,
     prop,
-    to_expression,
     wildcard,
 )
 from voyager_ogm.hybrid import AsyncHybridSession, HybridQuery, HybridSession
-from voyager_ogm.ingestion import (
-    BulkIngestionBatch,
-    BulkIngestionPlan,
-    chunk_dataframe,
-    chunk_records,
-    create_bulk_create_plan,
-    create_bulk_create_rel_plan,
-    create_bulk_merge_plan,
-    create_csv_ingest_plan,
-    create_csv_rel_ingest_plan,
-    create_parquet_ingest_plan,
-    create_parquet_rel_ingest_plan,
-    ingest_csv,
-    ingest_csv_relationships,
-    ingest_parquet,
-    ingest_parquet_relationships,
-)
-from voyager_ogm.loading import LoadOption, selectinload
+from voyager_ogm.loading import selectinload
 from voyager_ogm.migrations import (
     MigrationRunner,
-    Migrator,
     drift_report,
     lint_migrations,
     plan_migrations_offline,
     validate_migrations,
 )
 from voyager_ogm.models import (
-    AliasProxy,
-    BoundField,
     Field,
     FieldConstraintError,
     Mapped,
     Node,
-    PredicateExpr,
     Relationship,
     RelationshipFrom,
     RelationshipTo,
@@ -151,14 +74,9 @@ from voyager_ogm.models import (
     alias,
     node,
     relationship,
-    reset_alias_counters,
 )
 from voyager_ogm.query import (
-    SPEC_VERSION,
-    ColumnMeta,
     CompiledQuery,
-    ConformanceDiagnostic,
-    ConformanceReport,
     Path,
     Query,
     SchemaValidationError,
@@ -166,48 +84,24 @@ from voyager_ogm.query import (
     profile,
     validate_query,
 )
-from voyager_ogm.relationships import (
-    AsyncRelationshipManager,
-    RelationshipDescriptor,
-    RelationshipManager,
-)
 from voyager_ogm.schema import (
     FullTextIndex,
     SchemaManager,
     SchemaRegistry,
-    TextIndex,
-    adapt_tantivy_query,
-    canonical_fulltext_index_name,
-    canonical_vector_index_name,
-    fulltext_index,
-    resolve_fulltext_search,
 )
 from voyager_ogm.schema_export import diff_schemas, export_schema, introspect_schema
 from voyager_ogm.session import (
     AsyncSession,
     ExecutionResult,
-    HookHandle,
-    MappingsResult,
-    Result,
-    ScalarsResult,
     Session,
-    SessionHealth,
 )
 from voyager_ogm.stream import AsyncResultStream, ResultStream
-from voyager_ogm.streaming import (
-    QueryResult,
-    to_arrow,
-    to_polars,
-)
-from voyager_ogm.transaction import AsyncTransaction, Transaction, TransactionSavepoint
-from voyager_ogm.types import Duration, Json, Point, parse_iso_duration, to_iso_duration
-from voyager_ogm.unit_of_work import SavepointContext, UnitOfWork
-from voyager_ogm.viewer import GraphViewer, explore, show, view_graph, visualize_query
+from voyager_ogm.transaction import AsyncTransaction, Transaction
+from voyager_ogm.types import Duration, Json, Point
+from voyager_ogm.viewer import GraphViewer, explore, show
 
 if TYPE_CHECKING:
     from voyager_ogm.sqlalchemy import (
-        GraphRelationshipProperty,
-        GraphTableClause,
         PropertyGraph,
         as_cte,
         graph_relationship,
@@ -218,8 +112,6 @@ if TYPE_CHECKING:
 else:
     try:
         from voyager_ogm.sqlalchemy import (
-            GraphRelationshipProperty,
-            GraphTableClause,
             PropertyGraph,
             as_cte,
             graph_relationship,
@@ -232,19 +124,188 @@ else:
 
 _SQLALCHEMY_EXPORTS = frozenset(
     {
-        "GraphRelationshipProperty",
-        "GraphTableClause",
         "PropertyGraph",
         "as_cte",
         "graph_relationship",
         "graph_table",
     }
 )
+_SQLALCHEMY_BACKED_NAMES = _SQLALCHEMY_EXPORTS | frozenset(
+    {
+        "GraphRelationshipProperty",
+        "GraphTableClause",
+    }
+)
 _SQLALCHEMY_INSTALL_HINT = 'pip install "voyager-ogm[sqlalchemy]"'
+
+# Names moved to their defining submodules in 0.6.0. Names that were exported
+# from the top level in 0.5.x stay importable with a DeprecationWarning for one
+# cycle; names introduced in 0.6.0 have no shim.
+_DEPRECATED_IMPORT_MODULES: dict[str, frozenset[str]] = {
+    "voyager_ogm._voyager_rs": frozenset(
+        {
+            "ArrowStream",
+            "AstExpr",
+            "NativeCircuitRouter",
+            "NativeQueryBuilder",
+            "NativeSchemaRegistry",
+            "QUERY_SPEC_REVISION",
+            "QUERY_SPEC_VERSION",
+            "extract_topology_from_query",
+            "generate_synthetic_stream",
+        }
+    ),
+    "voyager_ogm.bridges": frozenset(
+        {
+            "AsyncDatabaseBridge",
+            "AsyncDuckDbBridge",
+            "AsyncFalkorDBBridge",
+            "AsyncNeo4jBoltBridge",
+            "AsyncPostgresBridge",
+            "AsyncRelateBridge",
+            "BulkExecutionResult",
+            "DatabaseBridge",
+            "DuckDbBridge",
+            "FalkorDBBridge",
+            "Neo4jBoltBridge",
+            "PostgresBridge",
+            "RelateBridge",
+            "register_bridge",
+            "validate_graph_name",
+        }
+    ),
+    "voyager_ogm.entities": frozenset({"json_default"}),
+    "voyager_ogm.errors": frozenset(
+        {
+            "CONFORMANCE_CODES",
+            "DIAGNOSTIC_CODES",
+            "ERROR_CODES",
+            "VoyagerDriverWarning",
+            "VoyagerQueryWarning",
+            "VoyagerSchemaWarning",
+            "VoyagerTxWarning",
+            "VoyagerValueWarning",
+            "WARNING_CODES",
+        }
+    ),
+    "voyager_ogm.expressions": frozenset(
+        {
+            "AliasedExpr",
+            "BinaryExpr",
+            "CaseBuilder",
+            "CaseExpr",
+            "FunctionExpr",
+            "IdentExpr",
+            "LabelPredicateExpr",
+            "ListCompExpr",
+            "ListLiteralExpr",
+            "LiteralExpr",
+            "ParamExpr",
+            "PatternCompExpr",
+            "PropExpr",
+            "SubqueryExpr",
+            "to_expression",
+        }
+    ),
+    "voyager_ogm.ingestion": frozenset(
+        {
+            "BulkIngestionBatch",
+            "BulkIngestionPlan",
+            "chunk_dataframe",
+            "chunk_records",
+            "create_bulk_create_plan",
+            "create_bulk_create_rel_plan",
+            "create_bulk_merge_plan",
+            "create_csv_ingest_plan",
+            "create_csv_rel_ingest_plan",
+            "create_parquet_ingest_plan",
+            "create_parquet_rel_ingest_plan",
+            "ingest_csv",
+            "ingest_csv_relationships",
+            "ingest_parquet",
+            "ingest_parquet_relationships",
+        }
+    ),
+    "voyager_ogm.models": frozenset(
+        {
+            "AliasProxy",
+            "BoundField",
+            "PredicateExpr",
+            "reset_alias_counters",
+        }
+    ),
+    "voyager_ogm.query": frozenset(
+        {
+            "ColumnMeta",
+            "ConformanceDiagnostic",
+            "ConformanceReport",
+        }
+    ),
+    "voyager_ogm.relationships": frozenset(
+        {
+            "AsyncRelationshipManager",
+            "RelationshipDescriptor",
+            "RelationshipManager",
+        }
+    ),
+    "voyager_ogm.schema": frozenset(
+        {
+            "adapt_tantivy_query",
+            "canonical_fulltext_index_name",
+            "canonical_vector_index_name",
+            "resolve_fulltext_search",
+        }
+    ),
+    "voyager_ogm.session": frozenset(
+        {
+            "MappingsResult",
+            "ScalarsResult",
+            "SessionHealth",
+        }
+    ),
+    "voyager_ogm.sqlalchemy": frozenset(
+        {
+            "GraphRelationshipProperty",
+            "GraphTableClause",
+        }
+    ),
+    "voyager_ogm.streaming": frozenset(
+        {
+            "QueryResult",
+            "to_arrow",
+            "to_polars",
+        }
+    ),
+    "voyager_ogm.transaction": frozenset(
+        {
+            "TransactionSavepoint",
+        }
+    ),
+    "voyager_ogm.types": frozenset(
+        {
+            "parse_iso_duration",
+            "to_iso_duration",
+        }
+    ),
+    "voyager_ogm.unit_of_work": frozenset(
+        {
+            "SavepointContext",
+            "UnitOfWork",
+        }
+    ),
+    "voyager_ogm.viewer": frozenset(
+        {
+            "visualize_query",
+        }
+    ),
+}
+_DEPRECATED_IMPORTS: dict[str, str] = {
+    name: module for module, names in _DEPRECATED_IMPORT_MODULES.items() for name in names
+}
 
 
 def __getattr__(name: str) -> Any:
-    """Raises a clear ImportError for SQLAlchemy-only names when the extra is missing.
+    """Resolves deprecated moved exports and missing SQLAlchemy extras.
 
     Args:
         name: Attribute name requested from this package.
@@ -256,11 +317,29 @@ def __getattr__(name: str) -> Any:
         ImportError: If the attribute is SQLAlchemy-backed and SQLAlchemy is not installed.
         AttributeError: If the attribute does not exist.
     """
-    if name in _SQLALCHEMY_EXPORTS and not _HAS_SQLALCHEMY:
+    if name in _SQLALCHEMY_BACKED_NAMES and not _HAS_SQLALCHEMY:
         raise ImportError(
             f"{name} requires SQLAlchemy. Install the optional extra with: "
             f"{_SQLALCHEMY_INSTALL_HINT}"
         )
+    module_name = _DEPRECATED_IMPORTS.get(name)
+    if module_name is not None:
+        caller = sys._getframe(1)
+        try:
+            from_import_probe = (
+                caller.f_code.co_name == "_handle_fromlist"
+                and caller.f_globals.get("__name__", "").startswith("importlib.")
+            )
+        finally:
+            del caller
+        if not from_import_probe:
+            warnings.warn(
+                f"Importing {name!r} from 'voyager_ogm' is deprecated; "
+                f"import it from '{module_name}' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return getattr(importlib.import_module(module_name), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -280,220 +359,99 @@ def _package_version() -> str:
 
 __version__ = _package_version()
 
-# Ergonomic Aliases
-func = fn
-func_ = fn
-query = Query
-GraphQuery = Query
-
 __all__ = [
     "ANY_LABEL",
-    "AliasProxy",
     "AmbiguousModelError",
-    "AliasedExpr",
-    "ArrowStream",
-    "AstExpr",
-    "AsyncDatabaseBridge",
-    "AsyncDuckDbBridge",
-    "AsyncFalkorDBBridge",
     "AsyncHybridSession",
     "AsyncMockBridge",
-    "AsyncNeo4jBoltBridge",
-    "AsyncPostgresBridge",
-    "AsyncRelateBridge",
-    "AsyncRelationshipManager",
     "AsyncResultStream",
     "AsyncSession",
     "AsyncTransaction",
-    "BinaryExpr",
-    "BoundField",
-    "BulkExecutionResult",
-    "BulkIngestionBatch",
-    "BulkIngestionPlan",
-    "CaseBuilder",
-    "CaseExpr",
-    "ColumnMeta",
     "CompiledQuery",
-    "compile_query_from_spec",
-    "ConformanceDiagnostic",
-    "ConformanceReport",
-    "DatabaseBridge",
-    "DuckDbBridge",
     "Duration",
     "ExecutionResult",
     "Expression",
-    "FalkorDBBridge",
     "Field",
     "FieldConstraintError",
     "FullTextIndex",
-    "FunctionExpr",
     "GraphNode",
     "GraphPath",
-    "GraphQuery",
     "GraphRelationship",
     "GraphViewer",
-    "HookHandle",
     "HybridQuery",
     "HybridSession",
-    "IdentExpr",
     "Json",
-    "LabelExpr",
-    "LabelPredicateExpr",
-    "ListCompExpr",
-    "ListLiteralExpr",
-    "LiteralExpr",
-    "LoadOption",
-    "MapLiteralExpr",
-    "MapProjectionExpr",
     "Mapped",
-    "ModelBinding",
-    "MappingsResult",
     "MigrationRunner",
-    "Migrator",
     "MockBridge",
-    "NativeCircuitRouter",
     "NativeClient",
-    "NativeQueryBuilder",
-    "NativeQueryResult",
-    "NativeSchemaRegistry",
-    "Neo4jBoltBridge",
     "Node",
-    "NotificationPosition",
-    "ParamExpr",
     "Path",
     "Point",
-    "parse_iso_duration",
-    "to_iso_duration",
-    "PatternCompExpr",
-    "PostgresBridge",
-    "PredicateExpr",
-    "PropExpr",
-    "QUERY_SPEC_REVISION",
-    "QUERY_SPEC_VERSION",
     "Query",
-    "QueryNotification",
-    "QueryResult",
-    "QuerySummary",
     "ReadOnlyViolation",
-    "RelateBridge",
     "Relationship",
-    "RelationshipDescriptor",
     "RelationshipFrom",
-    "RelationshipManager",
     "RelationshipTo",
-    "Result",
     "ResultStream",
-    "SavepointContext",
-    "ScalarsResult",
+    "STAR",
     "SchemaManager",
     "SchemaRegistry",
     "SchemaValidationError",
     "ServerInfo",
     "Session",
-    "SessionHealth",
-    "SPEC_VERSION",
-    "STAR",
-    "SubqueryExpr",
-    "TextIndex",
     "Transaction",
-    "TransactionSavepoint",
-    "UnitOfWork",
+    "VectorProperty",
     "VoyagerConfig",
-    "VoyagerDriverWarning",
     "VoyagerError",
     "VoyagerInputValueError",
-    "VoyagerMigrationWarning",
-    "VoyagerQueryWarning",
     "VoyagerRuntimeError",
-    "VoyagerSchemaWarning",
     "VoyagerTransactionError",
-    "VoyagerTxWarning",
-    "VoyagerValueWarning",
     "VoyagerWarning",
-    "CONFORMANCE_CODES",
-    "DIAGNOSTIC_CODES",
-    "ERROR_CODES",
-    "MIGRATION_LINT_CODES",
-    "WARNING_CODES",
-    "silence_warning",
-    "adapt_tantivy_query",
     "alias",
-    "canonical_fulltext_index_name",
-    "canonical_vector_index_name",
     "case",
-    "chunk_dataframe",
-    "chunk_records",
     "col",
+    "compile_query_from_spec",
     "configure",
     "create_bridge",
-    "create_bulk_create_plan",
-    "create_bulk_create_rel_plan",
-    "create_bulk_merge_plan",
-    "create_csv_ingest_plan",
-    "create_csv_rel_ingest_plan",
-    "create_parquet_ingest_plan",
-    "create_parquet_rel_ingest_plan",
-    "ingest_csv",
-    "ingest_csv_relationships",
-    "ingest_parquet",
-    "ingest_parquet_relationships",
-    "json_default",
-    "explain",
-    "explore",
     "diff_schemas",
     "drift_report",
+    "explain",
+    "explore",
     "export_schema",
-    "introspect_schema",
-    "lint_migrations",
-    "load_project_config",
-    "plan_migrations_offline",
-    "validate_migrations",
     "expressions",
-    "extract_topology_from_query",
     "fn",
-    "fulltext_index",
-    "func",
-    "func_",
-    "generate_synthetic_stream",
     "get_config",
     "has_label",
     "ident",
+    "introspect_schema",
     "label",
+    "lint_migrations",
     "list_comprehension",
     "lit",
+    "load_project_config",
     "map_",
     "node",
     "param",
     "pattern_comprehension",
+    "plan_migrations_offline",
     "profile",
     "prop",
-    "query",
-    "register_bridge",
     "relationship",
-    "reset_alias_counters",
     "reset_config",
-    "resolve_fulltext_search",
     "selectinload",
     "show",
-    "to_arrow",
-    "to_expression",
+    "silence_warning",
     "to_networkx",
-    "to_polars",
     "types",
-    "validate_graph_name",
+    "validate_migrations",
     "validate_query",
-    "VectorProperty",
     "version",
-    "view_graph",
-    "visualize_query",
-    "WildcardExpr",
     "wildcard",
 ]
 
 if _HAS_SQLALCHEMY:
     __all__ += [
-        "GraphRelationshipProperty",
-        "GraphTableClause",
         "PropertyGraph",
         "as_cte",
         "graph_relationship",

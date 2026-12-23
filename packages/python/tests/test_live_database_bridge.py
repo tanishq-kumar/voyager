@@ -13,7 +13,6 @@ from voyager_ogm import (
     AsyncSession,
     Field,
     Mapped,
-    Neo4jBoltBridge,
     Node,
     Point,
     Query,
@@ -21,8 +20,9 @@ from voyager_ogm import (
     Session,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.bridges import Neo4jBoltBridge
+from voyager_ogm.models import reset_alias_counters
 
 pytestmark = pytest.mark.live
 

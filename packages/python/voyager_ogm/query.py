@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, Concatenate, Generic, ParamSpec, TypeVar,
 
 from voyager_ogm._voyager_rs import NativeQueryBuilder, VoyagerError
 from voyager_ogm.expressions import (
-    SPEC_VERSION,
     AggregationFunction,
     AliasedExpr,
     BinaryExpr,
@@ -2963,7 +2962,6 @@ __all__ = [
     "FieldConstraintError",
     "Path",
     "Query",
-    "SPEC_VERSION",
     "SchemaValidationError",
     "explain",
     "hybridmethod",

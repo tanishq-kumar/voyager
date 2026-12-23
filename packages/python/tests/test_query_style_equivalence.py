@@ -21,8 +21,8 @@ from voyager_ogm import (
     Relationship,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 
 @node(label="Person")

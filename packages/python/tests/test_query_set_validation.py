@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from voyager_ogm import Field, Mapped, Node, Query, VoyagerError, reset_alias_counters
+from voyager_ogm import (
+    Field,
+    Mapped,
+    Node,
+    Query,
+    VoyagerError,
+)
+from voyager_ogm.models import reset_alias_counters
 
 
 class Person(Node):

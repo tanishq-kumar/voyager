@@ -21,8 +21,8 @@ from voyager_ogm import (
     RelationshipTo,
     Session,
     node,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 pytestmark = pytest.mark.live
 

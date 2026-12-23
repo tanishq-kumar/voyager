@@ -17,7 +17,13 @@ import time
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Field, Mapped, Node, Session, create_bulk_merge_plan
+from voyager_ogm import (
+    Field,
+    Mapped,
+    Node,
+    Session,
+)
+from voyager_ogm.ingestion import create_bulk_merge_plan
 
 pytestmark = pytest.mark.live
 

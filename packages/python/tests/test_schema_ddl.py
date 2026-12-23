@@ -640,7 +640,7 @@ def test_table_ddl_unsupported_types_error():
 
 def test_native_schema_registry_ddl():
     """Verifies DDL generation directly through NativeSchemaRegistry instance."""
-    from voyager_ogm import NativeSchemaRegistry
+    from voyager_ogm._voyager_rs import NativeSchemaRegistry
 
     reg = NativeSchemaRegistry()
     reg.register_node(

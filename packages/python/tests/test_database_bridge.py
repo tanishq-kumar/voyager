@@ -13,23 +13,25 @@ import polars as pl
 import pytest
 from voyager_ogm import (
     AsyncMockBridge,
-    AsyncNeo4jBoltBridge,
-    AsyncPostgresBridge,
     AsyncSession,
-    DuckDbBridge,
     Field,
     Mapped,
     MockBridge,
-    Neo4jBoltBridge,
     Node,
-    PostgresBridge,
     Query,
     Session,
     create_bridge,
     node,
-    register_bridge,
-    reset_alias_counters,
 )
+from voyager_ogm.bridges import (
+    AsyncNeo4jBoltBridge,
+    AsyncPostgresBridge,
+    DuckDbBridge,
+    Neo4jBoltBridge,
+    PostgresBridge,
+    register_bridge,
+)
+from voyager_ogm.models import reset_alias_counters
 
 
 @node

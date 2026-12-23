@@ -21,9 +21,9 @@ from voyager_ogm import (
     Session,
     create_bridge,
     node,
-    reset_alias_counters,
 )
 from voyager_ogm._voyager_rs import compile_bulk_merge as _rs_compile_bulk_merge
+from voyager_ogm.models import reset_alias_counters
 
 
 @node("BulkNullAcct")

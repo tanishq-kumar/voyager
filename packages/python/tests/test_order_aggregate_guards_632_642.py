@@ -22,9 +22,9 @@ from voyager_ogm import (
     lit,
     map_,
     node,
-    reset_alias_counters,
 )
 from voyager_ogm.expressions import STAR, ListLiteralExpr, case
+from voyager_ogm.models import reset_alias_counters
 
 
 @node(label="Person")

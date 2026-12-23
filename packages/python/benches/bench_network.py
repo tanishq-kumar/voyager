@@ -21,8 +21,8 @@ import pytest
 from voyager_ogm import (
     NativeClient,
     Session,
-    generate_synthetic_stream,
 )
+from voyager_ogm._voyager_rs import generate_synthetic_stream
 
 FALKORDB_URI = "redis://127.0.0.1:6379?connect_timeout=2"
 NEO4J_URI = "bolt://neo4j:voyagerpass123@127.0.0.1:7687?connect_timeout=2"

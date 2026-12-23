@@ -15,9 +15,9 @@ import uuid
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import Session, VoyagerDriverWarning
+from voyager_ogm import Session
 from voyager_ogm._voyager_rs import NativeClient
-from voyager_ogm.errors import VoyagerError
+from voyager_ogm.errors import VoyagerDriverWarning, VoyagerError
 
 pytestmark = pytest.mark.live
 

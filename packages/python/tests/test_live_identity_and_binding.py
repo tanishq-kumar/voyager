@@ -10,13 +10,11 @@ import pytest
 from conftest import get_test_host
 from voyager_ogm import (
     AmbiguousModelError,
-    AsyncNeo4jBoltBridge,
     AsyncSession,
     Field,
     GraphNode,
     GraphRelationship,
     Mapped,
-    Neo4jBoltBridge,
     Node,
     Query,
     Relationship,
@@ -25,6 +23,10 @@ from voyager_ogm import (
     create_bridge,
     node,
     relationship,
+)
+from voyager_ogm.bridges import (
+    AsyncNeo4jBoltBridge,
+    Neo4jBoltBridge,
 )
 
 pytestmark = pytest.mark.live

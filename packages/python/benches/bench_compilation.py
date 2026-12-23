@@ -16,14 +16,14 @@ from typing import Any
 from voyager_ogm import (
     Field,
     Mapped,
-    NativeQueryBuilder,
     Node,
     Query,
     Relationship,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm._voyager_rs import NativeQueryBuilder
+from voyager_ogm.models import reset_alias_counters
 
 
 # ============================================================
@@ -265,7 +265,7 @@ def test_bench_voyager_native_rust_direct(benchmark: Any) -> None:
 # Benchmark 4: Direct Rust AST Expression Allocation
 # ============================================================
 def test_bench_voyager_ast_expr_direct(benchmark: Any) -> None:
-    from voyager_ogm import AstExpr
+    from voyager_ogm._voyager_rs import AstExpr
 
     def run():
         builder = NativeQueryBuilder()

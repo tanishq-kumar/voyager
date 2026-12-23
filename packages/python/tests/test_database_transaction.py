@@ -14,18 +14,22 @@ from typing import Any
 import polars as pl
 import pytest
 from voyager_ogm import (
-    AsyncFalkorDBBridge,
     AsyncMockBridge,
     AsyncSession,
-    BulkExecutionResult,
-    FalkorDBBridge,
     Field,
     Mapped,
     MockBridge,
-    Neo4jBoltBridge,
     Node,
     Session,
 )
+from voyager_ogm.bridges import (
+    AsyncFalkorDBBridge,
+    BulkExecutionResult,
+    FalkorDBBridge,
+    Neo4jBoltBridge,
+)
+from voyager_ogm.transaction import TransactionSavepoint
+from voyager_ogm.unit_of_work import SavepointContext
 
 
 class TxPerson(Node):
@@ -474,11 +478,9 @@ def test_native_session_ping_routes_through_active_transaction():
 
 
 def test_public_savepoint_context_is_the_in_memory_one():
-    import voyager_ogm
-
-    assert voyager_ogm.SavepointContext is not voyager_ogm.TransactionSavepoint
-    assert voyager_ogm.SavepointContext.__module__ == "voyager_ogm.unit_of_work"
-    assert voyager_ogm.TransactionSavepoint.__module__ == "voyager_ogm.transaction"
+    assert SavepointContext is not TransactionSavepoint
+    assert SavepointContext.__module__ == "voyager_ogm.unit_of_work"
+    assert TransactionSavepoint.__module__ == "voyager_ogm.transaction"
 
 
 class _StrictAsyncTransaction:

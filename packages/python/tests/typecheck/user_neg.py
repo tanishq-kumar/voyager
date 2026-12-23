@@ -10,13 +10,10 @@ from typing import TYPE_CHECKING
 
 from voyager_ogm import (
     STAR,
-    AsyncRelationshipManager,
     Field,
     Mapped,
     Node,
     Query,
-    RelationshipDescriptor,
-    RelationshipManager,
     RelationshipTo,
     Session,
     VectorProperty,
@@ -27,6 +24,11 @@ from voyager_ogm import (
 )
 from voyager_ogm._voyager_rs import NativeQueryBuilder
 from voyager_ogm.expressions import AggregationExpr, Expression
+from voyager_ogm.relationships import (
+    AsyncRelationshipManager,
+    RelationshipDescriptor,
+    RelationshipManager,
+)
 
 if TYPE_CHECKING:
     from voyager_ogm._voyager_rs import _SelectInLoadSpec

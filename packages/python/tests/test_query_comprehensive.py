@@ -12,8 +12,8 @@ from voyager_ogm import (
     col,
     node,
     relationship,
-    reset_alias_counters,
 )
+from voyager_ogm.models import reset_alias_counters
 
 
 @pytest.fixture(autouse=True)
@@ -688,7 +688,10 @@ def test_query_has_no_mirrored_python_collections():
 
 
 def test_native_ast_expr_direct_allocation_and_operators():
-    from voyager_ogm import AstExpr, NativeQueryBuilder
+    from voyager_ogm._voyager_rs import (
+        AstExpr,
+        NativeQueryBuilder,
+    )
 
     # 1. Static factories
     prop_e = AstExpr.prop("p", "age")
@@ -760,7 +763,7 @@ def test_query_where_property_fast_path():
 
 
 def test_ast_expr_boolean_rejection():
-    from voyager_ogm import AstExpr
+    from voyager_ogm._voyager_rs import AstExpr
 
     e = AstExpr.prop("p", "age") > 18
     with pytest.raises(

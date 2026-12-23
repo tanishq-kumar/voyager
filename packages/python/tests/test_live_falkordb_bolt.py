@@ -23,16 +23,16 @@ from conftest import (
 from voyager_ogm import (
     AsyncSession,
     NativeClient,
-    Neo4jBoltBridge,
     Query,
     ReadOnlyViolation,
     Session,
-    VoyagerDriverWarning,
     VoyagerError,
     col,
     fn,
     lit,
 )
+from voyager_ogm.bridges import Neo4jBoltBridge
+from voyager_ogm.errors import VoyagerDriverWarning
 
 pytestmark = pytest.mark.live
 

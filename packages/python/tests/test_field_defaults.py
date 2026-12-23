@@ -19,10 +19,9 @@ from voyager_ogm import (
     Session,
     node,
     relationship,
-    reset_alias_counters,
 )
 from voyager_ogm.bridge import MockBridge
-from voyager_ogm.models import BoundField
+from voyager_ogm.models import BoundField, reset_alias_counters
 
 
 @node("Account")

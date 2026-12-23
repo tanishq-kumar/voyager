@@ -10,7 +10,6 @@ Verifies:
 from __future__ import annotations
 
 from voyager_ogm import (
-    ColumnMeta,
     CompiledQuery,
     Field,
     Mapped,
@@ -21,6 +20,7 @@ from voyager_ogm import (
     relationship,
 )
 from voyager_ogm._voyager_rs import extract_topology_from_query
+from voyager_ogm.query import ColumnMeta
 from voyager_ogm.viewer.extractor import (
     extract_graph_pattern_from_cypher,
     extract_path_topology_from_query,

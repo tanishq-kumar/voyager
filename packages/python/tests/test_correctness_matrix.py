@@ -9,10 +9,12 @@ from voyager_ogm import (
     Node,
     Query,
     Relationship,
-    generate_synthetic_stream,
     node,
     relationship,
-    reset_alias_counters,
+)
+from voyager_ogm._voyager_rs import generate_synthetic_stream
+from voyager_ogm.models import reset_alias_counters
+from voyager_ogm.streaming import (
     to_arrow,
     to_polars,
 )

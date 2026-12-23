@@ -34,14 +34,14 @@ from voyager_ogm import (
     Mapped,
     Node,
     Query,
-    RelateBridge,
     Relationship,
     Session,
     create_bridge,
-    func,
+    fn,
     node,
     relationship,
 )
+from voyager_ogm.bridges import RelateBridge
 
 
 @node(label="Member")
@@ -173,7 +173,7 @@ def main() -> None:
 
     m_all = Member.alias("m")
     total_count = (
-        session.execute(Query.match(m_all).return_(total=func.count(m_all))).scalars().first()
+        session.execute(Query.match(m_all).return_(total=fn.count(m_all))).scalars().first()
     )
     print(f"Total Member nodes in embedded Relate database: {total_count}")
 

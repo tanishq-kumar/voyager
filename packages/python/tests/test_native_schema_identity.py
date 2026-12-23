@@ -14,14 +14,13 @@ import pytest
 from voyager_ogm import (
     Field,
     Mapped,
-    NativeSchemaRegistry,
     Node,
     Query,
     Session,
-    reset_alias_counters,
 )
+from voyager_ogm._voyager_rs import NativeSchemaRegistry
 from voyager_ogm.bridge import MockBridge
-from voyager_ogm.models import _model_identity, get_primary_key_field
+from voyager_ogm.models import _model_identity, get_primary_key_field, reset_alias_counters
 
 
 def _make_user_model(module_name: str, primary_key: str) -> type[Node]:

@@ -6,17 +6,19 @@ import pytest
 from voyager_ogm import (
     ANY_LABEL,
     Field,
-    LabelExpr,
     Mapped,
     Node,
-    PatternCompExpr,
-    PropExpr,
     Query,
     Relationship,
     VoyagerError,
     label,
 )
 from voyager_ogm._voyager_rs import compile_query_from_spec
+from voyager_ogm.expressions import (
+    LabelExpr,
+    PatternCompExpr,
+    PropExpr,
+)
 
 
 class LabelPerson(Node):

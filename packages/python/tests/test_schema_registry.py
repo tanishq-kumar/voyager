@@ -13,7 +13,6 @@ from voyager_ogm import (
     Field,
     Mapped,
     NativeClient,
-    NativeSchemaRegistry,
     Node,
     Query,
     Relationship,
@@ -22,6 +21,7 @@ from voyager_ogm import (
     node,
     relationship,
 )
+from voyager_ogm._voyager_rs import NativeSchemaRegistry
 from voyager_ogm.models import _model_identity
 
 # ---------------------------------------------------------------------------

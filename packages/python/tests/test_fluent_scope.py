@@ -24,9 +24,9 @@ from voyager_ogm import (
     lit,
     node,
     param,
-    reset_alias_counters,
 )
 from voyager_ogm.expressions import list_comprehension, pattern_comprehension
+from voyager_ogm.models import reset_alias_counters
 
 
 @pytest.fixture(autouse=True)

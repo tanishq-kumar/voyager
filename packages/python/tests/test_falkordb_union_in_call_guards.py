@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 from voyager_ogm import (
-    Neo4jBoltBridge,
     Query,
     ServerInfo,
     Session,
@@ -15,6 +14,7 @@ from voyager_ogm import (
     compile_query_from_spec,
     lit,
 )
+from voyager_ogm.bridges import Neo4jBoltBridge
 from voyager_ogm.bridges.falkordb import FalkorDBBridge, _parse_falkordb_module_version
 
 

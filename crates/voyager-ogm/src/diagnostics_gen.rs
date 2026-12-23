@@ -217,7 +217,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         why: "The serialized topology JSON specifies a schema version that this version of Voyager OGM cannot parse.",
         fix: "Regenerate the topology document with a compatible Voyager OGM version or upgrade Voyager OGM.",
         engines: &["all"],
-        example: "topology = extract_topology_from_query(\"MATCH (p:Person) RETURN p\")\n",
+        example: "from voyager_ogm._voyager_rs import extract_topology_from_query\ntopology = extract_topology_from_query(\"MATCH (p:Person) RETURN p\")\n",
         rust: true,
     },
     DiagnosticEntry {
@@ -893,7 +893,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         why: "Voyager input validation rejected a missing driver or URI, an unrecognized or schemaless URI, or an unsafe graph identifier.",
         fix: "Provide a valid driver, a connection URI with a supported scheme, or an alphanumeric/underscore graph name starting with a letter or underscore.",
         engines: &["all"],
-        example: "validate_graph_name(\"my_graph\")\n",
+        example: "from voyager_ogm.bridges import validate_graph_name\nvalidate_graph_name(\"my_graph\")\n",
         rust: true,
     },
     DiagnosticEntry {

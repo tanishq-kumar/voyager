@@ -21,8 +21,8 @@ from voyager_ogm import (
     Relationship,
     Session,
     create_bridge,
-    validate_graph_name,
 )
+from voyager_ogm.bridges import validate_graph_name
 
 
 class User(Node):

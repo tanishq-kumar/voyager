@@ -21,9 +21,9 @@ from voyager_ogm import (
     fn,
     node,
     relationship,
-    reset_alias_counters,
 )
 from voyager_ogm._voyager_rs import NativeQueryBuilder
+from voyager_ogm.models import reset_alias_counters
 
 # Whitelist of strictly authorized instance attributes on Query instances
 AUTHORIZED_INSTANCE_ATTRIBUTES: frozenset[str] = frozenset(

@@ -12,13 +12,13 @@ import pytest
 from voyager_ogm import (
     Field,
     Mapped,
-    NativeSchemaRegistry,
     Node,
     Relationship,
     RelationshipTo,
     node,
     relationship,
 )
+from voyager_ogm._voyager_rs import NativeSchemaRegistry
 
 if TYPE_CHECKING:
     from pathlib import PurePath as OnlyInTypeChecking

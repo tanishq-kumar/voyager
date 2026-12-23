@@ -8,10 +8,16 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 import pytest
-from voyager_ogm import GraphNode, GraphPath, GraphRelationship, Point, json_default
+from voyager_ogm import (
+    GraphNode,
+    GraphPath,
+    GraphRelationship,
+    Point,
+)
 from voyager_ogm.agtype import decode_agtype
 from voyager_ogm.entities import (
     convert_driver_value,
+    json_default,
     serialize_records_for_arrow,
     serialize_value_for_arrow,
 )

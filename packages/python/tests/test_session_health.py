@@ -348,7 +348,7 @@ def test_live_duckdb_session_ping_and_health():
 
 def test_session_health_typed_dict_contract():
     """Verify session.health() conforms to SessionHealth TypedDict schema."""
-    from voyager_ogm import SessionHealth
+    from voyager_ogm.session import SessionHealth
 
     s = Session(bridge=MockBridge(), dialect="cypher")
     h = s.health()

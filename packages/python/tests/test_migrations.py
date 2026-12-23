@@ -15,6 +15,7 @@ from voyager_ogm import (
     plan_migrations_offline,
     validate_migrations,
 )
+from voyager_ogm.errors import VoyagerMigrationWarning
 
 
 def _write_sample_chain(root: Path) -> None:
@@ -101,7 +102,7 @@ def test_offline_lint_and_plan_multiple_engines(tmp_path: Path) -> None:
         plan_migrations_offline(tmp_path, "neo4j", edition="community")
     assert exc_comm.value.code == "SCHEMA_ERROR"
 
-    with pytest.warns(voyager_ogm.VoyagerMigrationWarning, match="MIGRATION_STEP_WARNING"):
+    with pytest.warns(VoyagerMigrationWarning, match="MIGRATION_STEP_WARNING"):
         plan_neo4j = plan_migrations_offline(
             tmp_path, "neo4j", edition="community", allow_unsupported=True
         )
@@ -247,9 +248,7 @@ def test_plan_emits_migration_step_warnings_and_silenceable(tmp_path: Path) -> N
             allow_unsupported=True,
         )
     assert plan["revisions"][0]["steps"][0]["unsupported"]
-    mig_warnings = [
-        w for w in caught if issubclass(w.category, voyager_ogm.VoyagerMigrationWarning)
-    ]
+    mig_warnings = [w for w in caught if issubclass(w.category, VoyagerMigrationWarning)]
     assert mig_warnings
     assert "MIGRATION_STEP_WARNING" in str(mig_warnings[0].message)
 
@@ -262,9 +261,7 @@ def test_plan_emits_migration_step_warnings_and_silenceable(tmp_path: Path) -> N
             edition="community",
             allow_unsupported=True,
         )
-    assert not [
-        w for w in caught_silenced if issubclass(w.category, voyager_ogm.VoyagerMigrationWarning)
-    ]
+    assert not [w for w in caught_silenced if issubclass(w.category, VoyagerMigrationWarning)]
 
 
 def test_migration_logger_receives_bridged_rust_tracing_events(
@@ -275,7 +272,7 @@ def test_migration_logger_receives_bridged_rust_tracing_events(
     _write_sample_chain(tmp_path)
     with (
         caplog.at_level(logging.INFO, logger="voyager_ogm.migrations"),
-        pytest.warns(voyager_ogm.VoyagerMigrationWarning, match="MIGRATION_STEP_WARNING"),
+        pytest.warns(VoyagerMigrationWarning, match="MIGRATION_STEP_WARNING"),
     ):
         plan_migrations_offline(tmp_path, "neo4j", allow_unsupported=True)
 

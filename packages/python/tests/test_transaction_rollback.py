@@ -11,8 +11,8 @@ from voyager_ogm import (
     MockBridge,
     Node,
     Session,
-    UnitOfWork,
 )
+from voyager_ogm.unit_of_work import UnitOfWork
 
 
 class UowPerson(Node):

@@ -14,7 +14,6 @@ import socket
 import pytest
 from conftest import get_test_host
 from voyager_ogm import (
-    AstExpr,
     AsyncSession,
     AsyncTransaction,
     Duration,
@@ -24,6 +23,7 @@ from voyager_ogm import (
     VoyagerError,
     lit,
 )
+from voyager_ogm._voyager_rs import AstExpr
 
 pytestmark = pytest.mark.live
 

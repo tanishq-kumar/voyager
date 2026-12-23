@@ -27,9 +27,9 @@ from voyager_ogm import (
     lit,
     map_,
     node,
-    reset_alias_counters,
 )
 from voyager_ogm.expressions import ListLiteralExpr, case
+from voyager_ogm.models import reset_alias_counters
 
 pytestmark = pytest.mark.live
 

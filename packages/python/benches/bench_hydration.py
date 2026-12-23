@@ -14,8 +14,10 @@ from voyager_ogm import (
     Field,
     Mapped,
     Node,
-    generate_synthetic_stream,
     node,
+)
+from voyager_ogm._voyager_rs import generate_synthetic_stream
+from voyager_ogm.streaming import (
     to_arrow,
     to_polars,
 )

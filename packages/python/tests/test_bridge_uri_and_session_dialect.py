@@ -7,19 +7,21 @@ from unittest.mock import MagicMock
 
 import pytest
 from voyager_ogm import (
-    AsyncDuckDbBridge,
-    AsyncNeo4jBoltBridge,
-    AsyncPostgresBridge,
     AsyncSession,
-    DuckDbBridge,
     Field,
     Mapped,
-    Neo4jBoltBridge,
     Node,
-    PostgresBridge,
     Query,
     Session,
     create_bridge,
+)
+from voyager_ogm.bridges import (
+    AsyncDuckDbBridge,
+    AsyncNeo4jBoltBridge,
+    AsyncPostgresBridge,
+    DuckDbBridge,
+    Neo4jBoltBridge,
+    PostgresBridge,
 )
 
 
