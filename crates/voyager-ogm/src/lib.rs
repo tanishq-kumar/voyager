@@ -12,6 +12,7 @@
 //! - [`mod@compile`]: High-level compilation entry points.
 //! - `config`: Project configuration discovery and trust (available with the `config` feature).
 //! - [`diagnostics`]: Diagnostic codes and metadata.
+//! - [`governance`]: Unified statement classification and guardrail evaluation.
 //! - `migrations`: Versioned schema migrations engine (available with the `migrations` feature).
 //! - [`optimizer`]: AST optimizer and optimization levels.
 //! - [`schema`]: Schema registry, constraints, indexes, and conformance reports.
@@ -38,6 +39,7 @@ pub mod emitters;
 pub mod error;
 #[cfg(any(feature = "config", feature = "migrations"))]
 mod fs_digest;
+pub mod governance;
 mod guards;
 #[cfg(feature = "migrations")]
 pub mod migrations;

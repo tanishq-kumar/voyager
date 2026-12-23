@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod dialect;
+pub mod explain;
 mod lexer;
 mod line_col;
 #[cfg(feature = "alloc")]
@@ -15,6 +16,7 @@ mod split;
 mod token;
 
 pub use dialect::{BacktickMode, DialectConfig, DoubleQuoteMode, WhitespaceMode};
+pub use explain::{ExplainPrefix, unwrap_cypher_prefix, unwrap_sql_explain};
 pub use lexer::{Lexer, NonTrivia, is_pg_dollar_tag};
 pub use line_col::byte_offset_to_line_col;
 pub use split::{StatementSpan, StatementSplitter, split_statements};

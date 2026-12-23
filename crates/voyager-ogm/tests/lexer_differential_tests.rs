@@ -11,11 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use voyager_ogm::ast::{
+use voyager_ogm::compile::Dialect;
+use voyager_ogm::governance::legacy::{
     GovernanceSyntax, StatementMutationInfo, classify_statement_governance,
     classify_statement_governance_for_syntax, classify_statement_mutations,
 };
-use voyager_ogm::compile::Dialect;
 use voyager_ogm::migrations::{
     CompileMigrationOptions, LoadedRevision, MIGRATION_SCHEMA_VERSION, MigrationChain,
     MigrationDirection, MigrationRevision, MigrationStep, StepSafety, compile_plan, sha256_hex,

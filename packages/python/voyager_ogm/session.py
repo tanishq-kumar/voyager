@@ -2599,7 +2599,7 @@ class _SessionBase:
         if not self._protected or self._allow_destructive:
             return
 
-        from voyager_ogm._voyager_rs import classify_statement_mutations
+        from voyager_ogm.bridges._governance import classify_bulk_statement
 
         statements: list[str] = []
         leading = getattr(plan, "statement", "") or ""
@@ -2625,7 +2625,7 @@ class _SessionBase:
                 has_destructive = bool(plan_destructive)
                 recognized = True
             else:
-                info = classify_statement_mutations(statement)
+                info = classify_bulk_statement(statement)
                 has_destructive = bool(info.get("contains_destructive_mutation"))
                 recognized = bool(info.get("recognized"))
             if has_destructive:

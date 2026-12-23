@@ -1159,7 +1159,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         if !effective_ro || !self.needs_client_read_only_check() {
             return Ok(());
         }
-        let mutations = voyager_ogm::ast::classify_statement_mutations(query);
+        let mutations = voyager_ogm::governance::legacy::classify_statement_mutations(query);
         if mutations.contains_mutation {
             let clause = mutations.mutation_clause.unwrap_or("mutation");
             let message = if self.is_falkordb() {

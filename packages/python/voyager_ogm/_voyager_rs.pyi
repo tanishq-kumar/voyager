@@ -1170,6 +1170,64 @@ def classify_statement_mutations(statement: str) -> dict[str, Any]:
     """
     ...
 
+def classify_statement_verdict(
+    statement: str,
+    target: str = "unknown",
+    *,
+    standard_conforming_strings: bool = True,
+) -> dict[str, Any]:
+    """Classify a raw statement under ``target`` and return the verdict fields.
+
+    Keys: ``class`` (``"Read"``, ``"ReadPrefixedWrite"``, ``"GraphPatternWrite"``,
+    ``"StandaloneWrite"``, ``"Schema"``, ``"Procedure"``, ``"Destructive"`` or
+    ``"Unknown"``), ``reason``, ``contains_mutation``, ``contains_destructive``,
+    ``contains_schema``, ``recognized``, ``mutation_clause``,
+    ``destructive_clause``, ``copy_streaming``, ``read_only_disallowed``,
+    ``lexical_error``, ``metadata_unknown_mutation`` and
+    ``metadata_unknown_destructive``.
+
+    ``reason`` is ``{"kind": str, "detail": str | None, "offset": int | None}``:
+    ``kind`` names the reason (for example ``"DestructiveClause"``), ``detail``
+    holds its clause, keyword, procedure name, ``COPY`` direction or lexer error
+    name (for example ``"unterminated_string"``), and ``offset`` is the byte
+    offset of a ``"LexicalError"`` reason. ``copy_streaming`` is
+    ``"from_stdin"``, ``"to_stdout"`` or ``None``. ``lexical_error`` is
+    ``(error_name, byte_offset)`` or ``None``; this release reports lexer errors
+    through ``reason`` and leaves it ``None``. ``class`` and ``reason`` are
+    reporting only: the flags and the enforcement functions keep their existing
+    verdicts.
+    """
+    ...
+
+def enforce_statement_policy(
+    statement: str,
+    target: str = "unknown",
+    *,
+    read_only: bool = False,
+    protected: bool = False,
+    allow_destructive: bool = False,
+    server_enforced_ro: bool = False,
+    standard_conforming_strings: bool = True,
+    engine: str | None = None,
+    layer: str = "bridge",
+) -> None: ...
+def enforce_compiled_policy(
+    statement: str,
+    parameters: Mapping[str, Any],
+    target: str = "unknown",
+    *,
+    contains_mutation: bool | None = None,
+    contains_destructive_mutation: bool | None = None,
+    mutation_clause: str | None = None,
+    destructive_clause: str | None = None,
+    read_only: bool = False,
+    protected: bool = False,
+    allow_destructive: bool = False,
+    server_enforced_ro: bool = False,
+    standard_conforming_strings: bool = True,
+    engine: str | None = None,
+    layer: str = "client",
+) -> None: ...
 def validate_query_against_schema(
     query: str, registry: NativeSchemaRegistry | None = None, dialect: str | None = None
 ) -> dict[str, Any]: ...

@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::{DialectConfig, LexErrorKind, Lexer, Token, TokenKind};
+use crate::{DialectConfig, LexErrorKind, Lexer, Span, Token, TokenKind};
 
 /// Returns whether `name` is a placeholder-shaped parameter name.
 ///
@@ -270,6 +270,404 @@ where
     Ok(None)
 }
 
+/// Options controlling how [`age_cypher_body_spans`] scans Apache AGE
+/// `cypher(<graph>, $$...$$)` calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AgeBodyScanOptions {
+    /// Match quoted `"cypher"` function identifiers in addition to bare `cypher`.
+    pub match_quoted_name: bool,
+    /// Unescape doubled quotes inside `"..."`, decode `U&"..."` with optional
+    /// `UESCAPE '...'`, and match quoted `"cypher"` case-insensitively.
+    pub match_uescape: bool,
+    /// Require the statement to contain a bare or `ag_catalog`-qualified
+    /// `cypher(...)` call rather than only another schema qualifier.
+    pub require_supported_qualifier: bool,
+    /// Collect every `DollarStringLit` token in the second argument rather than
+    /// stopping at the first one.
+    pub all_dollar_parts: bool,
+}
+
+impl AgeBodyScanOptions {
+    /// Creates default scan options matching bare `cypher(...)` calls and
+    /// returning every dollar-quoted part in the second argument.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            match_quoted_name: false,
+            match_uescape: false,
+            require_supported_qualifier: false,
+            all_dollar_parts: true,
+        }
+    }
+
+    /// Sets [`Self::match_quoted_name`].
+    #[must_use]
+    pub const fn with_match_quoted_name(mut self, value: bool) -> Self {
+        self.match_quoted_name = value;
+        self
+    }
+
+    /// Sets [`Self::match_uescape`].
+    #[must_use]
+    pub const fn with_match_uescape(mut self, value: bool) -> Self {
+        self.match_uescape = value;
+        self
+    }
+
+    /// Sets [`Self::require_supported_qualifier`].
+    #[must_use]
+    pub const fn with_require_supported_qualifier(mut self, value: bool) -> Self {
+        self.require_supported_qualifier = value;
+        self
+    }
+
+    /// Sets [`Self::all_dollar_parts`].
+    #[must_use]
+    pub const fn with_all_dollar_parts(mut self, value: bool) -> Self {
+        self.all_dollar_parts = value;
+        self
+    }
+}
+
+impl Default for AgeBodyScanOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Byte span and metadata for one dollar-quoted `cypher(...)` second-argument
+/// body token found by [`age_cypher_body_spans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AgeCypherBodySpan {
+    /// Byte span of the `DollarStringLit` token in the source SQL text.
+    pub span: Span,
+    /// Byte length of the `$tag$` delimiter on each side of the token.
+    pub tag_len: u32,
+    /// `true` when the `cypher` function name token was a [`TokenKind::QuotedIdent`].
+    pub quoted_name: bool,
+}
+
+impl AgeCypherBodySpan {
+    /// Creates an [`AgeCypherBodySpan`] from a body token `span`, its `$tag$`
+    /// delimiter length `tag_len`, and whether the `cypher` name was quoted.
+    #[must_use]
+    pub const fn new(span: Span, tag_len: u32, quoted_name: bool) -> Self {
+        Self {
+            span,
+            tag_len,
+            quoted_name,
+        }
+    }
+}
+
+fn take_hex_escape(
+    chars: &mut core::iter::Peekable<core::str::Chars<'_>>,
+    first: Option<u32>,
+    total: usize,
+) -> Option<char> {
+    let mut value = first.unwrap_or(0);
+    let mut taken = usize::from(first.is_some());
+    while taken < total {
+        let digit = chars.peek().and_then(|c| c.to_digit(16))?;
+        value = (value << 4) | digit;
+        chars.next();
+        taken += 1;
+    }
+    char::from_u32(value)
+}
+
+fn decode_escape_string(inner: &str) -> String {
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            unescaped.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'r' | 't' | 'b' | 'f') => unescaped.push(' '),
+            Some('x') => {
+                let mut val = 0u8;
+                let mut count = 0;
+                while count < 2 {
+                    if let Some(&d) = chars.peek()
+                        && let Some(digit) = d.to_digit(16)
+                    {
+                        val = (val << 4) | (digit as u8);
+                        chars.next();
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 0 && val.is_ascii() {
+                    unescaped.push(val as char);
+                } else {
+                    unescaped.push(' ');
+                }
+            }
+            Some('u') => match take_hex_escape(&mut chars, None, 4) {
+                Some(decoded) => unescaped.push(decoded),
+                None => unescaped.push(' '),
+            },
+            Some('U') => match take_hex_escape(&mut chars, None, 8) {
+                Some(decoded) => unescaped.push(decoded),
+                None => unescaped.push(' '),
+            },
+            Some(c @ '0'..='7') => {
+                let mut val = c.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    if let Some(&d) = chars.peek()
+                        && matches!(d, '0'..='7')
+                    {
+                        val = (val << 3) | d.to_digit(8).unwrap_or(0);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(ch) = char::from_u32(val) {
+                    unescaped.push(ch);
+                }
+            }
+            Some(other) => unescaped.push(other),
+            None => break,
+        }
+    }
+    unescaped
+}
+
+fn uescape_clause_len(tokens: &[Token], index: usize, src: &str) -> usize {
+    let Some(kw) = tokens.get(index) else {
+        return 0;
+    };
+    if kw.kind != TokenKind::Ident || !kw.text(src).eq_ignore_ascii_case("UESCAPE") {
+        return 0;
+    }
+    match tokens.get(index + 1).map(|t| t.kind) {
+        Some(
+            TokenKind::StringLit | TokenKind::EscapeStringLit | TokenKind::DollarStringLit { .. },
+        ) => 2,
+        _ => 0,
+    }
+}
+
+fn decoded_uescape_char(tokens: &[Token], index: usize, src: &str) -> Option<char> {
+    let lit = tokens.get(index)?;
+    let raw = lit.text(src);
+    let decoded = match lit.kind {
+        TokenKind::StringLit => {
+            let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+            decode_escape_string(inner)
+        }
+        TokenKind::EscapeStringLit => {
+            let inner = raw
+                .strip_prefix("E'")
+                .or_else(|| raw.strip_prefix("e'"))?
+                .strip_suffix('\'')?;
+            decode_escape_string(inner)
+        }
+        TokenKind::DollarStringLit { tag_len } => {
+            let tag_bytes = tag_len as usize;
+            raw.get(tag_bytes..raw.len().saturating_sub(tag_bytes))?
+                .to_string()
+        }
+        _ => return None,
+    };
+    let mut chars = decoded.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+fn following_unicode_escape_char(tokens: &[Token], index: usize, src: &str) -> char {
+    if uescape_clause_len(tokens, index, src) == 0 {
+        return '\\';
+    }
+    decoded_uescape_char(tokens, index + 1, src).unwrap_or('\\')
+}
+
+fn decode_unicode_escaped(inner: &str, escape: char) -> String {
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != escape {
+            unescaped.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some(c) if c == escape => unescaped.push(escape),
+            Some('+') => match take_hex_escape(&mut chars, None, 6) {
+                Some(decoded) => unescaped.push(decoded),
+                None => unescaped.push(' '),
+            },
+            Some(c) if c.is_ascii_hexdigit() => {
+                let first = c.to_digit(16).unwrap_or(0);
+                match take_hex_escape(&mut chars, Some(first), 4) {
+                    Some(decoded) => unescaped.push(decoded),
+                    None => unescaped.push(' '),
+                }
+            }
+            Some(_) => unescaped.push(' '),
+            None => break,
+        }
+    }
+    unescaped
+}
+
+fn unicode_quoted_ident_body(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("U&").or_else(|| raw.strip_prefix("u&"))?;
+    rest.strip_prefix('"')?.strip_suffix('"')
+}
+
+fn matches_cypher_call_name(
+    tokens: &[Token],
+    index: usize,
+    src: &str,
+    opts: AgeBodyScanOptions,
+) -> Option<(usize, bool)> {
+    let tok = tokens[index];
+    match tok.kind {
+        TokenKind::Ident => {
+            if tok.text(src).eq_ignore_ascii_case("cypher") {
+                Some((index + 1, false))
+            } else {
+                None
+            }
+        }
+        TokenKind::QuotedIdent if opts.match_quoted_name => {
+            let text = tok.text(src);
+            if opts.match_uescape {
+                let matches = match unicode_quoted_ident_body(text) {
+                    Some(body) => decode_unicode_escaped(
+                        body,
+                        following_unicode_escape_char(tokens, index + 1, src),
+                    )
+                    .eq_ignore_ascii_case("cypher"),
+                    None => text
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .is_some_and(|inner| {
+                            inner.replace("\"\"", "\"").eq_ignore_ascii_case("cypher")
+                        }),
+                };
+                if !matches {
+                    return None;
+                }
+                let mut open = index + 1;
+                if unicode_quoted_ident_body(text).is_some() {
+                    open += uescape_clause_len(tokens, open, src);
+                }
+                Some((open, true))
+            } else if is_cypher_function(tok, src) {
+                Some((index + 1, true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns the dollar-quoted second-argument body spans of Apache AGE `cypher(...)` calls.
+#[must_use]
+pub fn age_cypher_body_spans(
+    tokens: &[Token],
+    src: &str,
+    opts: AgeBodyScanOptions,
+) -> Vec<AgeCypherBodySpan> {
+    if opts.require_supported_qualifier && !age_call_shape(tokens, src).age_call {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for index in 0..tokens.len() {
+        let Some((open, quoted_name)) = matches_cypher_call_name(tokens, index, src, opts) else {
+            continue;
+        };
+        if tokens.get(open).map(|t| t.kind) != Some(TokenKind::LParen) {
+            continue;
+        }
+        if !opts.all_dollar_parts {
+            let mut depth = 0usize;
+            let mut after_first_comma = false;
+            for argument in &tokens[open + 1..] {
+                match argument.kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    TokenKind::Comma if depth == 0 => {
+                        if after_first_comma {
+                            break;
+                        }
+                        after_first_comma = true;
+                    }
+                    TokenKind::DollarStringLit { tag_len } if depth == 0 && after_first_comma => {
+                        spans.push(AgeCypherBodySpan {
+                            span: argument.span,
+                            tag_len,
+                            quoted_name,
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        let mut cur = open + 1;
+        let mut depth = 1usize;
+        let mut argument = 0usize;
+        let mut arg_start = cur;
+        let mut second_range = None;
+        while cur < tokens.len() {
+            match tokens[cur].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if argument == 1 && arg_start < cur {
+                            second_range = Some((arg_start, cur));
+                        }
+                        break;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => {
+                    if argument == 1 {
+                        if arg_start < cur {
+                            second_range = Some((arg_start, cur));
+                        }
+                        break;
+                    }
+                    argument += 1;
+                    arg_start = cur + 1;
+                }
+                _ => {}
+            }
+            cur += 1;
+        }
+        if let Some((start_idx, end_idx)) = second_range {
+            for arg_tok in &tokens[start_idx..end_idx] {
+                if let TokenKind::DollarStringLit { tag_len } = arg_tok.kind {
+                    spans.push(AgeCypherBodySpan {
+                        span: arg_tok.span,
+                        tag_len,
+                        quoted_name,
+                    });
+                }
+            }
+        }
+    }
+    spans
+}
+
 /// Returns the dollar-quoted Cypher body of each supported `cypher(...)` call.
 ///
 /// A supported call is a bare `cypher(`, an `ag_catalog.cypher(` call, or a
@@ -279,47 +677,18 @@ where
 /// written as a single-quoted string is not included.
 #[must_use]
 pub fn age_cypher_bodies<'a>(statement: &'a str, tokens: &[Token]) -> Vec<&'a str> {
-    if !age_call_shape(tokens, statement).age_call {
-        return Vec::new();
-    }
-    let mut bodies = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        if !is_cypher_function(*token, statement) {
-            continue;
-        }
-        if tokens.get(index + 1).map(|next| next.kind) != Some(TokenKind::LParen) {
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut after_first_comma = false;
-        for argument in &tokens[index + 2..] {
-            match argument.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                TokenKind::Comma if depth == 0 => {
-                    if after_first_comma {
-                        break;
-                    }
-                    after_first_comma = true;
-                }
-                TokenKind::DollarStringLit { tag_len } if depth == 0 && after_first_comma => {
-                    let text = argument.text(statement);
-                    let tag = tag_len as usize;
-                    if tag * 2 <= text.len() {
-                        bodies.push(&text[tag..text.len() - tag]);
-                    }
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    bodies
+    let opts = AgeBodyScanOptions::new()
+        .with_match_quoted_name(true)
+        .with_require_supported_qualifier(true)
+        .with_all_dollar_parts(false);
+    age_cypher_body_spans(tokens, statement, opts)
+        .into_iter()
+        .filter_map(|entry| {
+            let text = &statement[entry.span.start as usize..entry.span.end as usize];
+            let tag = entry.tag_len as usize;
+            (tag * 2 <= text.len()).then(|| &text[tag..text.len() - tag])
+        })
+        .collect()
 }
 
 /// Returns the body parameter name without its `$` or backtick delimiters.
@@ -594,5 +963,47 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn age_cypher_body_spans_pins_caller_presets() {
+        // 1. Bare/topology preset: bare `cypher` only, all dollar parts.
+        let concat = "SELECT * FROM cypher('g', $$ RETURN 1 $$ || $$ RETURN 2 $$) AS (v agtype)";
+        let concat_toks = age_tokens(concat);
+        let bare_spans = age_cypher_body_spans(&concat_toks, concat, AgeBodyScanOptions::new());
+        assert_eq!(bare_spans.len(), 2);
+        assert!(!bare_spans[0].quoted_name);
+
+        // 2. pg_params preset: `"cypher"` lowercase + qualifier check + first dollar part only.
+        let pg_opts = AgeBodyScanOptions::new()
+            .with_match_quoted_name(true)
+            .with_require_supported_qualifier(true)
+            .with_all_dollar_parts(false);
+        assert_eq!(
+            age_cypher_body_spans(&concat_toks, concat, pg_opts).len(),
+            1
+        );
+        let foreign = "SELECT * FROM other_schema.cypher('g', $$ RETURN 1 $$) AS (v agtype)";
+        let foreign_toks = age_tokens(foreign);
+        assert!(age_cypher_body_spans(&foreign_toks, foreign, pg_opts).is_empty());
+        let upper_quoted = "SELECT * FROM \"CYPHER\"('g', $$ RETURN 1 $$) AS (v agtype)";
+        let upper_toks = age_tokens(upper_quoted);
+        assert!(age_cypher_body_spans(&upper_toks, upper_quoted, pg_opts).is_empty());
+
+        // 3. Migrations safety preset: `"CYPHER"` and `U&"..." UESCAPE` + all dollar parts.
+        let mig_opts = AgeBodyScanOptions::new()
+            .with_match_quoted_name(true)
+            .with_match_uescape(true);
+        let upper_spans = age_cypher_body_spans(&upper_toks, upper_quoted, mig_opts);
+        assert_eq!(upper_spans.len(), 1);
+        assert!(upper_spans[0].quoted_name);
+
+        let uesc =
+            "SELECT * FROM U&\"cyph!0065r\" UESCAPE '!' ('g', $$ DROP TABLE t $$) AS (v agtype)";
+        let uesc_toks = age_tokens(uesc);
+        let uesc_spans = age_cypher_body_spans(&uesc_toks, uesc, mig_opts);
+        assert_eq!(uesc_spans.len(), 1);
+        assert!(uesc_spans[0].quoted_name);
+        assert!(age_cypher_body_spans(&uesc_toks, uesc, pg_opts).is_empty());
     }
 }
