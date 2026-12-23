@@ -101,7 +101,7 @@ fn trimmed(value: &Option<String>) -> Option<String> {
 }
 
 impl ConnectionArgs {
-    fn apply_to(&self, options: &mut ConfigLoadOptions) {
+    pub(crate) fn apply_to(&self, options: &mut ConfigLoadOptions) {
         options.profile = self.profile.profile.clone();
         options.uri = self.uri.clone();
         options.dialect = trimmed(&self.dialect);

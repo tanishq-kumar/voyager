@@ -338,7 +338,7 @@ enum Commands {
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :describe :profile :format :params \
                       :begin :commit :rollback :compile :explain :timing :datatypes :expanded :limit \
-                      :auto-refresh :export :refresh :help :history :rerun :quit. Run :help inside the shell \
+                      :auto-refresh :export :refresh :help :history :rerun :quit (aliases :q, :exit). Run :help inside the shell \
                       for grouped, \
                       width-aware usage or :help <command> for one command. Typing `:` or `$` \
                       offers context-aware suggestions (meta-commands with descriptions, labels \
@@ -481,7 +481,7 @@ enum Commands {
         #[arg(long)]
         explain_optimizations: bool,
 
-        /// Graph name used by the SQL/PGQ and Apache AGE emitters
+        /// Graph name used by the SQL/PGQ and Apache AGE emitters (whitespace-trimmed; empty means unset)
         #[arg(long)]
         graph_name: Option<String>,
 
@@ -676,11 +676,16 @@ fn validate_env_file(env_file: Option<&PathBuf>) -> Result<(), Failure> {
 }
 
 fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, Option<bool>) {
-    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+    resolve_ui_settings_with(voyager_ogm::config::ConfigLoadOptions {
         env_file: env_file.cloned(),
         ..voyager_ogm::config::ConfigLoadOptions::default()
     })
-    .ok();
+}
+
+fn resolve_ui_settings_with(
+    options: voyager_ogm::config::ConfigLoadOptions,
+) -> (OutputFormat, Option<bool>) {
+    let cfg = voyager_ogm::config::load_project_config(&options).ok();
     let format = if cfg
         .as_ref()
         .is_some_and(|c| c.ui.format.eq_ignore_ascii_case("json"))
@@ -691,6 +696,33 @@ fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, Option<bool
     };
     let cfg_color = cfg.map(|c| c.ui.color);
     (format, cfg_color)
+}
+
+/// The target project a command inspects, loaded with the same permissive options
+/// the command itself uses so every valid target resolves its UI settings.
+fn target_ui_options(cli: &Cli) -> voyager_ogm::config::ConfigLoadOptions {
+    let mut options = voyager_ogm::config::ConfigLoadOptions::default();
+    match &cli.command {
+        Commands::Config(config_cmd::ConfigArgs {
+            action:
+                config_cmd::ConfigCommands::Show {
+                    connection, dir, ..
+                },
+        }) => {
+            options.start_dir = dir.clone();
+            options.env_file = cli.env_file.clone();
+            options.allow_outside_committed_paths = true;
+            connection.apply_to(&mut options);
+        }
+        Commands::Trust(args) if !args.list => {
+            options.start_dir = args.dir.clone();
+            options.env_file = cli.env_file.clone();
+            options.allow_untrusted_committed_env = true;
+            options.allow_outside_committed_paths = true;
+        }
+        _ => {}
+    }
+    options
 }
 
 fn raw_args_request_json() -> bool {
@@ -900,7 +932,7 @@ async fn run_main() -> ExitCode {
             return ExitCode::from(failure.exit_code());
         }
     };
-    let (ui_format, cfg_color) = resolve_ui_settings(None);
+    let (ui_format, cfg_color) = resolve_ui_settings_with(target_ui_options(&cli));
     let output_format = cli.cli_output_format().unwrap_or(ui_format);
     output::set_active_output_format(output_format);
     let settings = OutputSettings::resolve(
@@ -1228,7 +1260,18 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
     let format = req.format;
     let show_params = req.show_params;
     let explain_optimizations = req.explain_optimizations;
-    let graph_name = req.graph_name.or(cfg.effective.graph_name);
+    let configured_graph = cfg
+        .effective
+        .graph_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let graph_name = req
+        .graph_name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or(configured_graph);
 
     let (text, _) = read_optional_input(req.input.as_deref(), out.settings().stdin_tty)?;
     let parsed = parse_spec_input(&text)?;

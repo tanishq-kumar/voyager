@@ -60,6 +60,17 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
+struct SpawnSpec<'a> {
+    uri: &'a str,
+    name: &'a str,
+    term: Option<&'a str>,
+    extra_args: &'a [&'a str],
+    extra_env: &'a [(&'a str, &'a str)],
+    redirect_stderr: bool,
+    cols: u16,
+    cwd: Option<&'a Path>,
+}
+
 struct PtyShell {
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
@@ -128,15 +139,36 @@ impl PtyShell {
     }
 
     fn spawn_uri(uri: &str, name: &str, extra_args: &[&str], extra_env: &[(&str, &str)]) -> Self {
-        Self::spawn_sized_with_uri(
+        Self::spawn_spec(SpawnSpec {
             uri,
             name,
-            Some("xterm-256color"),
+            term: Some("xterm-256color"),
             extra_args,
             extra_env,
-            false,
-            120,
-        )
+            redirect_stderr: false,
+            cols: 120,
+            cwd: None,
+        })
+    }
+
+    fn spawn_in_dir(
+        stub: &StubRuntime,
+        name: &str,
+        cwd: &Path,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        let uri = stub.uri();
+        Self::spawn_spec(SpawnSpec {
+            uri: &uri,
+            name,
+            term: Some("xterm-256color"),
+            extra_args,
+            extra_env,
+            redirect_stderr: false,
+            cols: 120,
+            cwd: Some(cwd),
+        })
     }
 
     fn spawn_sized(
@@ -148,26 +180,30 @@ impl PtyShell {
         redirect_stderr: bool,
         cols: u16,
     ) -> Self {
-        Self::spawn_sized_with_uri(
-            &stub.uri(),
+        let uri = stub.uri();
+        Self::spawn_spec(SpawnSpec {
+            uri: &uri,
             name,
             term,
             extra_args,
             extra_env,
             redirect_stderr,
             cols,
-        )
+            cwd: None,
+        })
     }
 
-    fn spawn_sized_with_uri(
-        uri: &str,
-        name: &str,
-        term: Option<&str>,
-        extra_args: &[&str],
-        extra_env: &[(&str, &str)],
-        redirect_stderr: bool,
-        cols: u16,
-    ) -> Self {
+    fn spawn_spec(spec: SpawnSpec<'_>) -> Self {
+        let SpawnSpec {
+            uri,
+            name,
+            term,
+            extra_args,
+            extra_env,
+            redirect_stderr,
+            cols,
+            cwd,
+        } = spec;
         let scratch = scratch_dir(name);
         let home = scratch.join("home");
         let data = scratch.join("data");
@@ -206,6 +242,9 @@ impl PtyShell {
             }
             command
         };
+        if let Some(cwd) = cwd {
+            command.cwd(cwd);
+        }
         let home_text = home.to_string_lossy().to_string();
         let data_text = data.to_string_lossy().to_string();
         command.env("HOME", home_text.as_str());
@@ -3169,5 +3208,204 @@ fn pty_describe_without_argument_enter_prints_usage_error() {
     assert!(
         history.lines().any(|line| line == ":describe "),
         ":describe with trailing space was not submitted: {history:?}"
+    );
+}
+
+#[test]
+fn pty_ui_format_json_keeps_shell_table_rendering_and_warnings() {
+    let stub = StubRuntime::start();
+    let config_dir = scratch_dir("config-ui-format");
+    std::fs::write(
+        config_dir.join("voyager.toml"),
+        "[defaults]\nlimit = 1\n\n[ui]\nformat = \"json\"\n",
+    )
+    .expect("write project config");
+    let mut shell = PtyShell::spawn_in_dir(&stub, "config-ui-format-shell", &config_dir, &[], &[]);
+
+    let reply = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let text = plain_text(&reply);
+    assert!(
+        text.contains("│ str"),
+        "interactive datatype row was lost under [ui] format = json: {text}"
+    );
+    assert!(
+        text.contains("ROW_LIMIT_REACHED"),
+        "row-limit warning was lost under [ui] format = json: {text}"
+    );
+    shell.quit();
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[test]
+fn pty_shell_format_switches_from_json_to_table_and_csv() {
+    let stub = StubRuntime::start();
+    let config_dir = scratch_dir("switch-json-table-csv");
+    std::fs::write(
+        config_dir.join("voyager.toml"),
+        "[defaults]\nlimit = 1\n\n[ui]\nformat = \"json\"\n",
+    )
+    .expect("write project config");
+    let mut shell = PtyShell::spawn_in_dir(
+        &stub,
+        "switch-json-table-csv-shell",
+        &config_dir,
+        &["-f", "json"],
+        &[],
+    );
+
+    let json = plain_text(&shell.submit(b"RETURN 1 AS n;\r", b"\"columns\""));
+    assert!(json.contains("\"truncated\":true"), "{json}");
+    assert!(
+        !json.contains("│ str"),
+        "JSON result rendered a table datatype row: {json}"
+    );
+
+    let format_table = plain_text(&shell.submit(b":format table\r", b"format: table"));
+    assert!(format_table.contains("format: table"), "{format_table}");
+    let table = plain_text(&shell.submit(b"RETURN 1 AS n;\r", b"Alice"));
+    assert!(
+        table.contains("│ str"),
+        ":format table after -f json lost the interactive datatype row: {table}"
+    );
+    assert!(
+        table.contains("ROW_LIMIT_REACHED"),
+        ":format table after -f json lost the row-limit warning: {table}"
+    );
+    assert!(
+        table.lines().any(|line| line.trim() == "1 row"),
+        ":format table after -f json lost the footer: {table}"
+    );
+
+    let format_csv = plain_text(&shell.submit(b":format csv\r", b"format: csv"));
+    assert!(format_csv.contains("format: csv"), "{format_csv}");
+    let csv = plain_text(&shell.submit(b"RETURN 1 AS n;\r", b"name,age"));
+    assert!(
+        csv.contains("Alice,30"),
+        ":format csv did not render CSV rows: {csv}"
+    );
+    assert!(
+        csv.contains("ROW_LIMIT_REACHED"),
+        ":format csv lost the row-limit warning: {csv}"
+    );
+    assert!(
+        !csv.contains("│ str") && !csv.lines().any(|line| line.trim() == "1 row"),
+        ":format csv kept table rendering or footer: {csv}"
+    );
+    shell.quit();
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[test]
+fn pty_shell_format_switches_from_table_to_json() {
+    let stub = StubRuntime::start();
+    let config_dir = scratch_dir("switch-table-json");
+    std::fs::write(
+        config_dir.join("voyager.toml"),
+        "[defaults]\nlimit = 1\n\n[ui]\nformat = \"text\"\n",
+    )
+    .expect("write project config");
+    let mut shell = PtyShell::spawn_in_dir(
+        &stub,
+        "switch-table-json-shell",
+        &config_dir,
+        &["-f", "table"],
+        &[],
+    );
+
+    let table = plain_text(&shell.submit(b"RETURN 1 AS n;\r", b"Alice"));
+    assert!(
+        table.contains("│ str"),
+        "table session lost the interactive datatype row: {table}"
+    );
+    assert!(
+        table.contains("ROW_LIMIT_REACHED"),
+        "table session lost the row-limit warning: {table}"
+    );
+    assert!(
+        table.lines().any(|line| line.trim() == "1 row"),
+        "table session lost the footer: {table}"
+    );
+
+    let format_json = plain_text(&shell.submit(b":format json\r", b"format: json"));
+    assert!(format_json.contains("format: json"), "{format_json}");
+    let json = plain_text(&shell.submit(b"RETURN 1 AS n;\r", b"\"columns\""));
+    assert!(
+        json.contains("\"truncated\":true"),
+        ":format json did not render JSON output: {json}"
+    );
+    assert!(
+        !json.contains("│ str")
+            && !json.lines().any(|line| line.trim() == "1 row")
+            && !json.contains("ROW_LIMIT_REACHED"),
+        ":format json kept table rendering or stderr warnings: {json}"
+    );
+    shell.quit();
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[test]
+fn pty_default_limit_zero_keeps_every_row() {
+    let stub = StubRuntime::start();
+    let config_dir = scratch_dir("config-limit-zero");
+    std::fs::write(config_dir.join("voyager.toml"), "[defaults]\nlimit = 0\n")
+        .expect("write project config");
+    let mut shell = PtyShell::spawn_in_dir(&stub, "config-limit-zero-shell", &config_dir, &[], &[]);
+
+    let reply = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let text = plain_text(&reply);
+    assert!(text.contains("Alice"), "{text}");
+    assert!(text.contains("Bob"), "{text}");
+    assert!(!text.contains("ROW_LIMIT_REACHED"), "{text}");
+    shell.quit();
+    let _ = std::fs::remove_dir_all(&config_dir);
+}
+
+#[test]
+fn pty_json_shell_startup_warning_reaches_the_result() {
+    let stub = StubRuntime::start();
+    let blocker_dir = scratch_dir("history-warning");
+    let blocker = blocker_dir.join("not-a-directory");
+    std::fs::write(&blocker, "x").expect("create blocker file");
+    let blocker_text = blocker.to_string_lossy().to_string();
+    let mut shell = PtyShell::spawn(
+        &stub,
+        "history-warning-shell",
+        &["-f", "json"],
+        &[("XDG_DATA_HOME", blocker_text.as_str())],
+    );
+
+    let reply = shell.submit(b"RETURN 1 AS n;\r", b"cannot open shell history");
+    let text = plain_text(&reply);
+    assert!(
+        text.contains("cannot open shell history"),
+        "startup history warning was dropped in -f json mode: {text}"
+    );
+    shell.quit();
+    let _ = std::fs::remove_dir_all(&blocker_dir);
+}
+
+#[test]
+fn pty_quiet_table_timing_prints_nothing() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "quiet-timing", &["-q"], &[]);
+    let _ = shell.submit(b":timing on\r", b"timing: on");
+    let reply = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let text = plain_text(&reply);
+    assert!(
+        !text.contains("time:"),
+        "shell -q table timing still printed a time line: {text}"
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_exit_alias_leaves_the_shell_cleanly() {
+    let stub = StubRuntime::start();
+    let shell = PtyShell::spawn(&stub, "exit-alias", &[], &[]);
+    let (clean, text, _) = shell.finish(b":exit\r", Duration::from_secs(5));
+    assert!(clean, ":exit did not leave the shell cleanly: {text}");
+    assert!(
+        !text.contains("unknown meta-command"),
+        ":exit was rejected as an unknown meta-command: {text}"
     );
 }

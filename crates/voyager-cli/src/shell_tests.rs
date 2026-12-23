@@ -1021,6 +1021,8 @@ fn every_meta_command_is_parsed() {
         ))
     );
     assert_eq!(parse_command(":quit"), Some(ShellCommand::Quit));
+    assert_eq!(parse_command(":q"), Some(ShellCommand::Quit));
+    assert_eq!(parse_command(":exit"), Some(ShellCommand::Quit));
     assert_eq!(
         parse_command(":nope"),
         Some(ShellCommand::Unknown(":nope".into()))
@@ -1928,6 +1930,7 @@ fn meta_command_table_drives_help_completion_and_parsing() {
         assert!(help.contains(command.description), "{}", help);
     }
     assert!(parse_command(":q").is_some());
+    assert_eq!(parse_command(":exit"), Some(ShellCommand::Quit));
     assert!(help.contains(":auto-refresh"));
     assert!(help.contains("Editing"), "{help}");
 }
@@ -3540,7 +3543,10 @@ fn datatype_row_width_participates_in_column_dropping() {
     ));
     assert!(kept.contains("second"), "{kept}");
     assert!(!kept.contains("more columns"), "{kept}");
-    let dropped = strip_ansi(&render_shell_table(
+    // At 23 columns the full local_datetime label alone needs 14 cells, but
+    // the local_dt short label plus the second column's `int` label fits, so
+    // both columns stay visible.
+    let short_labels_fit = strip_ansi(&render_shell_table(
         &out,
         &columns,
         &rows,
@@ -3549,9 +3555,24 @@ fn datatype_row_width_participates_in_column_dropping() {
         None,
         23,
     ));
+    assert!(short_labels_fit.contains("second"), "{short_labels_fit}");
+    assert!(short_labels_fit.contains("local_dt"), "{short_labels_fit}");
+    assert!(
+        !short_labels_fit.contains("more columns"),
+        "{short_labels_fit}"
+    );
+
+    let dropped = strip_ansi(&render_shell_table(
+        &out,
+        &columns,
+        &rows,
+        &[],
+        true,
+        None,
+        17,
+    ));
     assert!(!dropped.contains("second"), "{dropped}");
     assert!(dropped.contains("1 more columns"), "{dropped}");
-    assert!(dropped.contains("local_datetime"), "{dropped}");
 }
 
 #[test]
@@ -5011,9 +5032,14 @@ async fn table_footer_is_chrome_for_no_color_quiet_and_non_table_formats() {
         reply.stdout
     );
     assert!(
-        reply.stderr.contains("time:"),
-        "table timing with -q should keep the old stderr line: {}",
+        !reply.stderr.contains("time:"),
+        "table timing with -q must not print a stderr time line: {}",
         reply.stderr
+    );
+    assert!(
+        !reply.stdout.contains("time:"),
+        "table timing with -q must not print a footer time line: {}",
+        reply.stdout
     );
     quiet_table.shutdown().await;
 
@@ -7866,5 +7892,267 @@ async fn live_shell_server_timing_on_all_engines() {
     assert!(
         elapsed >= std::time::Duration::from_millis(2),
         "live server timing test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[test]
+fn expanded_records_keep_short_column_types_at_narrow_widths() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = output_with(true, false);
+    let columns = vec!["very_long_column_name".to_string(), "id".to_string()];
+    let rows = vec![vec![ResultValue::Str("value".into()), ResultValue::Int(7)]];
+    let title = |width: usize| {
+        format!(
+            "{}{}",
+            "─[ RECORD 1 ]",
+            "─".repeat(width - "─[ RECORD 1 ]".width())
+        )
+    };
+
+    let width20 = strip_ansi(&render_shell_table_with_options(
+        &out,
+        &columns,
+        &rows,
+        &[],
+        ShellTableOptions {
+            datatypes: true,
+            expanded: ExpandedMode::On,
+        },
+        None,
+        20,
+    ));
+    let expected20 = format!(
+        "{}\nvery_long_column_na…\n  value\nid (int)\n  7\n",
+        title(20)
+    );
+    assert_eq!(width20, expected20, "expanded output at width 20");
+
+    let width40 = strip_ansi(&render_shell_table_with_options(
+        &out,
+        &columns,
+        &rows,
+        &[],
+        ShellTableOptions {
+            datatypes: true,
+            expanded: ExpandedMode::On,
+        },
+        None,
+        40,
+    ));
+    let expected40 = format!(
+        "{}\nvery_long_column_name (str) │ value\nid                    (int) │ 7\n",
+        title(40)
+    );
+    assert_eq!(width40, expected40, "expanded output at width 40");
+
+    let width80 = strip_ansi(&render_shell_table_with_options(
+        &out,
+        &columns,
+        &rows,
+        &[],
+        ShellTableOptions {
+            datatypes: true,
+            expanded: ExpandedMode::On,
+        },
+        None,
+        80,
+    ));
+    let expected80 = format!(
+        "{}\nvery_long_column_name (str) │ value\nid                    (int) │ 7\n",
+        title(80)
+    );
+    assert_eq!(width80, expected80, "expanded output at width 80");
+}
+
+#[test]
+fn interactive_table_uses_short_type_labels_before_dropping_columns() {
+    use unicode_width::UnicodeWidthStr as _;
+    use voyager_drivers::value::ColumnHint;
+    use voyager_drivers::value::arrow::EmptyColumnKind;
+    let out = output_with(true, false);
+    let columns = vec!["when".to_string(), "second".to_string()];
+    let rows = vec![vec![ResultValue::Null, ResultValue::Null]];
+    let hints = vec![
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampUs),
+        ColumnHint::PgEmptyTyped(EmptyColumnKind::Int),
+    ];
+
+    let width20 = strip_ansi(&render_shell_table(
+        &out, &columns, &rows, &hints, true, None, 20,
+    ));
+    let expected20 = "┌─────────┬────────┐\n│ when    │ second │\n│ local_… │ int    │\n├─────────┼────────┤\n│ NULL    │   NULL │\n└─────────┴────────┘\ncells truncated; us…\n";
+    assert_eq!(width20, expected20, "interactive table at width 20");
+
+    let width40 = strip_ansi(&render_shell_table(
+        &out, &columns, &rows, &hints, true, None, 40,
+    ));
+    let expected_wide = "┌────────────────┬────────┐\n│ when           │ second │\n│ local_datetime │ int    │\n├────────────────┼────────┤\n│ NULL           │   NULL │\n└────────────────┴────────┘\n";
+    assert_eq!(width40, expected_wide, "interactive table at width 40");
+
+    let width80 = strip_ansi(&render_shell_table(
+        &out, &columns, &rows, &hints, true, None, 80,
+    ));
+    assert_eq!(width80, expected_wide, "interactive table at width 80");
+    for (label, rendered, width) in [
+        ("width 20", &width20, 20),
+        ("width 40", &width40, 40),
+        ("width 80", &width80, 80),
+    ] {
+        for line in rendered.lines() {
+            assert!(line.width() <= width, "{label} line overflowed: {line:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn shell_json_result_keeps_startup_warnings_once() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Json, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Json, &out)
+        .await
+        .expect("connect session");
+    out.warn("cannot open shell history /bad/path: permission denied");
+
+    let first = submit(&mut session, "RETURN 1 AS n;").await;
+    let payload: serde_json::Value =
+        serde_json::from_str(first.stdout.trim()).expect("first result JSON");
+    assert!(
+        payload["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings.iter().any(|warning| warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("cannot open shell history")))),
+        "startup warning was dropped from the first JSON result: {payload}"
+    );
+
+    let second = submit(&mut session, "RETURN 1 AS n;").await;
+    let payload: serde_json::Value =
+        serde_json::from_str(second.stdout.trim()).expect("second result JSON");
+    assert_eq!(payload["warnings"], serde_json::json!([]), "{payload}");
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn format_switch_updates_writer_capabilities_and_warnings() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(true, OutputFormat::Json, true, true);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Json, &out)
+        .await
+        .expect("connect json session");
+    assert_eq!(session.out().settings().format, OutputFormat::Json);
+    assert!(!render::interactive_table_enabled(session.out()));
+
+    assert_ok(
+        &submit(&mut session, ":format table").await,
+        ":format table",
+    );
+    assert_eq!(session.out().settings().format, OutputFormat::Text);
+    assert!(render::interactive_table_enabled(session.out()));
+    let columns = vec!["name".to_string(), "name".to_string()];
+    let rows = vec![
+        vec![
+            ResultValue::Str("Alice".into()),
+            ResultValue::Str("Bob".into()),
+        ],
+        vec![
+            ResultValue::Str("Carol".into()),
+            ResultValue::Str("Dave".into()),
+        ],
+    ];
+    let rendered = render_shell_table_with_options(
+        session.out(),
+        &columns,
+        &rows,
+        &[],
+        ShellTableOptions {
+            datatypes: true,
+            expanded: ExpandedMode::Off,
+        },
+        Some(1),
+        80,
+    );
+    assert!(strip_ansi(&rendered).contains("│ str"), "{rendered}");
+    let warnings = session.out().warning_values();
+    assert!(
+        warnings.iter().any(|warning| warning["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("duplicate column names"))),
+        "duplicate-column warning was not recorded after switching to table: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == "ROW_LIMIT_REACHED"),
+        "row-limit warning was not recorded after switching to table: {warnings:?}"
+    );
+
+    assert_ok(&submit(&mut session, ":format json").await, ":format json");
+    assert_eq!(session.out().settings().format, OutputFormat::Json);
+    assert!(!render::interactive_table_enabled(session.out()));
+    session.out().clear_warnings();
+    let first = submit(&mut session, "RETURN 1 AS n;").await;
+    let payload: serde_json::Value =
+        serde_json::from_str(first.stdout.trim()).expect("JSON result after switching back");
+    assert!(payload["warnings"].is_array(), "{payload}");
+    session.shutdown().await;
+}
+
+#[test]
+fn explain_plan_lines_preserve_repeated_lines_in_order() {
+    let plan = serde_json::json!(["Produce", "ScanAll", "Filter", "ScanAll", "Produce"]);
+    let lines = plan_rows(&plan);
+    assert_eq!(
+        line_list(lines.clone()),
+        "Produce\nScanAll\nFilter\nScanAll\nProduce\n"
+    );
+    assert_eq!(list_lines(lines), "Filter\nProduce\nScanAll\n");
+}
+
+#[tokio::test]
+async fn live_shell_memgraph_explain_preserves_plan_line_order() {
+    let host = live_host();
+    if !require_live_shell(7688, "Memgraph") {
+        return;
+    }
+    let started = Instant::now();
+    let uri = format!("bolt://{host}:7688");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let _guard = lock_live_shell().await;
+    let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+        .await
+        .expect("connect Memgraph shell");
+    let (statement, params) = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node(Some("n"), vec!["ZzPlanOrderExplain"]);
+        let n = b.ident("n");
+        b.select_expr(n, Some("n"));
+    });
+    assert_ok(
+        &submit(&mut session, &format!(":params {params}")).await,
+        "Memgraph explain params",
+    );
+    let explain = submit(&mut session, &format!(":explain {statement}")).await;
+    assert_ok(&explain, "Memgraph :explain");
+    let lines = explain.stdout.lines().collect::<Vec<_>>();
+    assert!(lines.len() >= 3, "expected a multi-line plan: {lines:?}");
+    let produce = lines.iter().position(|line| line.contains("Produce"));
+    let scan = lines.iter().position(|line| line.contains("ScanAll"));
+    let once = lines.iter().position(|line| line.contains("Once"));
+    assert!(
+        matches!((produce, scan, once), (Some(p), Some(s), Some(o)) if p < s && s < o),
+        "Memgraph plan lines were reordered: {lines:?}"
+    );
+    session.shutdown().await;
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell Memgraph :explain order in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "Memgraph explain test returned suspiciously fast: {elapsed:?}"
     );
 }

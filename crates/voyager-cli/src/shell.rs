@@ -38,8 +38,9 @@ use crate::exec_cmd::{
     ActiveCancelGuard, PostConnectServerInfo, QueryFormat, ResolvedConnection, ResolvedInput,
     RowSink, ShellArgs, cell_text, connect_database, connection_uses_age,
     enforce_analyze_governance, enforce_raw_governance, engine_product, explain_plan, io_failure,
-    net_failure, net_failure_with_statement, parse_duration, plan_rows, render_buffered_rows,
-    resolve_connection, resolve_post_connect_spec_engine, usage_error, write_sink,
+    net_failure, net_failure_with_statement, parse_duration, plan_rows, query_format_output,
+    render_buffered_rows, resolve_connection, resolve_post_connect_spec_engine, usage_error,
+    write_sink,
 };
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text, write_stderr_line};
 
@@ -262,7 +263,7 @@ const META_COMMANDS: &[MetaCommand] = &[
         usage: ":quit",
         description: "Leave the shell (rolls back an open transaction)",
         arguments: "No arguments.",
-        aliases: &[":q"],
+        aliases: &[":q", ":exit"],
         group: MetaGroup::Session,
     },
     MetaCommand {
@@ -330,6 +331,7 @@ pub(crate) async fn run_shell(
         .with_command("shell"));
     }
     let resolved = resolve_connection("shell", &args.connection, &args.guardrails, env_file, out)?;
+    let _timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
     let mut session =
         crate::exec_cmd::run_with_cancel("shell", ShellSession::connect(resolved, &args, out))
             .await?;
@@ -2999,7 +3001,7 @@ impl ShellSession {
         let limit = match args.limit {
             Some(0) => None,
             Some(limit) => Some(limit),
-            None => Some(resolved.cfg.effective.limit),
+            None => (resolved.cfg.effective.limit != 0).then_some(resolved.cfg.effective.limit),
         };
         let dialect = shell_dialect(
             &resolved,
@@ -3020,13 +3022,16 @@ impl ShellSession {
             keywords: keywords_for(&resolved.cfg.effective.dialect, resolved.parsed.protocol),
             ..CompletionData::default()
         };
+        let format = args.initial_format();
+        let mut session_out = out.clone();
+        session_out.set_format(query_format_output(format));
         let mut session = Self {
             resolved,
             client,
             server_info,
             server_info_error,
             tx: None,
-            format: args.initial_format(),
+            format,
             limit,
             timeout,
             timing: false,
@@ -3046,7 +3051,7 @@ impl ShellSession {
             buffer: StatementBuffer::new(dialect),
             dialect,
             shared_dialect,
-            out: out.clone(),
+            out: session_out,
         };
         if let Err(error) = session.refresh_schema().await {
             session.warn_startup_refresh_failure(auto_refresh_requested, &error);
@@ -3455,7 +3460,7 @@ impl ShellSession {
                 }
                 Some(format) => match format_from_name(&format) {
                     Some(format) => {
-                        self.format = format;
+                        self.set_format(format);
                         ShellReply::default()
                             .stdout(format!("format: {}\n", format_name(self.format)))
                     }
@@ -4058,7 +4063,7 @@ impl ShellSession {
         match explain_plan(&self.resolved, &input, analyze, &options).await {
             Ok(result) => {
                 let lines = plan_rows(&result.plan);
-                ShellReply::default().stdout(list_lines(lines))
+                ShellReply::default().stdout(line_list(lines))
             }
             Err(error) => ShellReply::error(&error),
         }
@@ -4117,7 +4122,6 @@ impl ShellSession {
             column_hints,
             statement: statement.to_string(),
         };
-        self.out.clear_warnings();
         let rendered =
             if self.format == QueryFormat::Table && render::interactive_table_enabled(self.out()) {
                 render_shell_table_with_options(
@@ -4142,18 +4146,21 @@ impl ShellSession {
                 )
                 .text
             };
+        self.out.clear_warnings();
         let mut reply = ShellReply::default().stdout(rendered);
         if let Some(max_rows) = self.limit.and_then(|limit| usize::try_from(limit).ok()) {
             last_result.rows.truncate(max_rows);
         }
         let row_count = last_result.rows.len();
-        if self.format == QueryFormat::Table && !self.out.settings().quiet {
-            let timing_ms = self
-                .timing
-                .then(|| started.elapsed().as_secs_f64() * 1000.0);
-            let footer = format_footer(row_count, &summary, timing_ms, server_time_reported);
-            let styled = self.out.style_stdout(StyleRole::Dim, &footer);
-            reply = reply.stdout(format!("{styled}\n"));
+        if self.format == QueryFormat::Table {
+            if !self.out.settings().quiet {
+                let timing_ms = self
+                    .timing
+                    .then(|| started.elapsed().as_secs_f64() * 1000.0);
+                let footer = format_footer(row_count, &summary, timing_ms, server_time_reported);
+                let styled = self.out.style_stdout(StyleRole::Dim, &footer);
+                reply = reply.stdout(format!("{styled}\n"));
+            }
         } else if self.timing {
             reply = reply.stderr(format!(
                 "time: {:.3} ms",
@@ -4208,6 +4215,11 @@ impl ShellSession {
 
     fn out(&self) -> &OutputWriter {
         &self.out
+    }
+
+    fn set_format(&mut self, format: QueryFormat) {
+        self.format = format;
+        self.out.set_format(query_format_output(format));
     }
 
     async fn describe_command(&mut self, target: &str) -> ShellReply {
@@ -4517,6 +4529,19 @@ where
     let mut lines = items.into_iter().map(Into::into).collect::<Vec<_>>();
     lines.sort();
     lines.dedup();
+    joined_lines(lines)
+}
+
+/// Preserves order and duplicates, for ordered text such as an engine query plan.
+fn line_list<I>(items: I) -> String
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    joined_lines(items.into_iter().map(Into::into).collect::<Vec<_>>())
+}
+
+fn joined_lines(lines: Vec<String>) -> String {
     let mut text = lines.join("\n");
     if !text.is_empty() {
         text.push('\n');
