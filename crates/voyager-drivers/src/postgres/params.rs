@@ -915,56 +915,7 @@ fn scan_guard_statements(query: &str, dialect: DialectConfig) -> ScannedStatemen
 
 /// Returns the tokens after a leading `EXPLAIN [options]` prefix.
 fn unwrap_explain_tokens<'a>(tokens: &'a [Token], source: &str) -> &'a [Token] {
-    let Some(first) = tokens.first() else {
-        return tokens;
-    };
-    if first.kind != TokenKind::Ident || !first.text(source).eq_ignore_ascii_case("EXPLAIN") {
-        return tokens;
-    }
-    let mut i = 1usize;
-    while i < tokens.len() {
-        let token = tokens[i];
-        if token.kind == TokenKind::LParen {
-            let mut depth = 1usize;
-            i += 1;
-            while i < tokens.len() && depth > 0 {
-                match tokens[i].kind {
-                    TokenKind::LParen => depth += 1,
-                    TokenKind::RParen => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if token.kind == TokenKind::Ident {
-            let upper = token.text(source).to_ascii_uppercase();
-            if upper == "FORMAT" {
-                i = (i + 2).min(tokens.len());
-                continue;
-            }
-            if matches!(
-                upper.as_str(),
-                "ANALYZE"
-                    | "ANALYSE"
-                    | "VERBOSE"
-                    | "COSTS"
-                    | "SETTINGS"
-                    | "GENERIC_PLAN"
-                    | "BUFFERS"
-                    | "SERIALIZE"
-                    | "WAL"
-                    | "TIMING"
-                    | "SUMMARY"
-                    | "MEMORY"
-            ) {
-                i += 1;
-                continue;
-            }
-        }
-        break;
-    }
-    &tokens[i..]
+    voyager_lex::explain::unwrap_sql_explain(tokens, source).unwrapped
 }
 
 /// Returns the shipped unterminated-query-text message for `query`, if it ends inside a token.

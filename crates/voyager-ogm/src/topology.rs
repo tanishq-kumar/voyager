@@ -877,60 +877,19 @@ fn age_cypher_body_spans_for_topology(
     tokens: &[voyager_lex::Token],
     src: &str,
 ) -> Vec<(usize, usize, usize)> {
-    let mut spans = Vec::new();
-    for (index, tok) in tokens.iter().enumerate() {
-        if tok.kind != TokenKind::Ident || !tok.text(src).eq_ignore_ascii_case("cypher") {
-            continue;
-        }
-        let open = index + 1;
-        if tokens.get(open).map(|t| t.kind) != Some(TokenKind::LParen) {
-            continue;
-        }
-        let mut cur = open + 1;
-        let mut depth = 1usize;
-        let mut argument = 0usize;
-        let mut arg_start = cur;
-        let mut second_range = None;
-        while cur < tokens.len() {
-            match tokens[cur].kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        if argument == 1 && arg_start < cur {
-                            second_range = Some((arg_start, cur));
-                        }
-                        break;
-                    }
-                }
-                TokenKind::Comma if depth == 1 => {
-                    if argument == 1 {
-                        if arg_start < cur {
-                            second_range = Some((arg_start, cur));
-                        }
-                        break;
-                    }
-                    argument += 1;
-                    arg_start = cur + 1;
-                }
-                _ => {}
-            }
-            cur += 1;
-        }
-        if let Some((start_idx, end_idx)) = second_range {
-            for arg_tok in &tokens[start_idx..end_idx] {
-                if let TokenKind::DollarStringLit { tag_len } = arg_tok.kind {
-                    let s = arg_tok.span.start as usize;
-                    let e = arg_tok.span.end as usize;
-                    let tl = tag_len as usize;
-                    if s + tl <= e.saturating_sub(tl) {
-                        spans.push((s, e, tl));
-                    }
-                }
-            }
-        }
-    }
-    spans
+    voyager_lex::pg_params::age_cypher_body_spans(
+        tokens,
+        src,
+        voyager_lex::pg_params::AgeBodyScanOptions::new(),
+    )
+    .into_iter()
+    .filter_map(|entry| {
+        let s = entry.span.start as usize;
+        let e = entry.span.end as usize;
+        let tl = entry.tag_len as usize;
+        (s + tl <= e.saturating_sub(tl)).then_some((s, e, tl))
+    })
+    .collect()
 }
 
 fn has_age_cypher_dollar_body(query: &str) -> bool {
@@ -2527,5 +2486,23 @@ mod tests {
         );
         assert_eq!(falkor.nodes.len(), 2);
         assert_eq!(falkor.edges.len(), 1);
+    }
+
+    #[test]
+    fn topology_age_scanner_pins_bare_cypher_concat_and_ignores_quoted() {
+        let bare = "SELECT * FROM cypher('g', $$ MATCH (a:A) $$ || $$ RETURN a $$) AS (v agtype)";
+        let bare_toks: Vec<_> = Lexer::new(bare, DialectConfig::SQL_POSTGRES)
+            .non_trivia()
+            .collect();
+        assert_eq!(
+            age_cypher_body_spans_for_topology(&bare_toks, bare).len(),
+            2
+        );
+
+        let quoted = "SELECT * FROM \"cypher\"('g', $$ MATCH (a:A) RETURN a $$) AS (v agtype)";
+        let quoted_toks: Vec<_> = Lexer::new(quoted, DialectConfig::SQL_POSTGRES)
+            .non_trivia()
+            .collect();
+        assert!(age_cypher_body_spans_for_topology(&quoted_toks, quoted).is_empty());
     }
 }

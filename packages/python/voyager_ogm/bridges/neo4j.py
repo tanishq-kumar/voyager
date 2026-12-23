@@ -12,6 +12,9 @@ from typing import Any, LiteralString, cast
 
 import polars as pl
 
+from voyager_ogm.bridges._governance import (
+    reject_bolt_read_only_mutation as _reject_bolt_read_only_mutation,
+)
 from voyager_ogm.bridges.base import (
     AsyncBridgeStream,
     BridgeResult,
@@ -589,42 +592,6 @@ def _raw_async_bolt_server_info(session: Any, tx: Any) -> ServerInfo:
         if isinstance(metadata, Mapping) and isinstance(metadata.get("server"), str):
             return _server_info_from_neo4j(raw_info)
     return ServerInfo()
-
-
-def _reject_bolt_read_only_mutation(
-    statement: str,
-    *,
-    client_side_check: bool,
-    product: str | None = None,
-) -> None:
-    """Rejects a recognized mutation when read-only enforcement is client-side."""
-    if not client_side_check:
-        return
-    from voyager_ogm._voyager_rs import classify_statement_mutations
-
-    info = classify_statement_mutations(statement)
-    if not bool(info.get("contains_mutation")):
-        return
-    raw_clause = info.get("mutation_clause")
-    clause = raw_clause if isinstance(raw_clause, str) and raw_clause else "mutation"
-    if isinstance(product, str) and product.lower() == "falkordb":
-        message = (
-            "FalkorDB over Bolt ignores Bolt read mode; "
-            f"mutating query ({clause}) is refused on a read-only connection"
-        )
-    else:
-        message = (
-            "read-only connection could not confirm server-enforced read mode; "
-            f"mutating query ({clause}) is refused client-side"
-        )
-    context: dict[str, Any] = {
-        "backend": "bridge",
-        "clause": clause,
-        "layer": "bridge",
-    }
-    if isinstance(product, str) and product.strip():
-        context["engine"] = product.lower()
-    raise ReadOnlyViolation(message, code="READ_ONLY_VIOLATION", context=context)
 
 
 def _bolt_bridge_result(

@@ -953,11 +953,25 @@ def _comparable_layer_d_detail(verdict: dict[str, Any]) -> str | None:
     return detail
 
 
+def summarize_info_only(verdicts: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Count information-only records per surface and reported verdict class."""
+    per_surface: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for v in verdicts:
+        surf = f"{v['layer']}:{v['surface']}"
+        per_surface[surf][str(v.get("verdict_class"))] += 1
+    return {surf: dict(sorted(counts.items())) for surf, counts in sorted(per_surface.items())}
+
+
 def diff_verdict_sets(
     base_list: list[dict[str, Any]],
     new_list: list[dict[str, Any]],
     expected_deltas_path: Path | None,
 ) -> tuple[bool, dict[str, Any]]:
+    # Information-only records (new-build reporting with no base counterpart)
+    # are reported separately and never take part in the parity comparison.
+    info_only = [v for v in new_list if v.get("info_only")]
+    base_list = [v for v in base_list if not v.get("info_only")]
+    new_list = [v for v in new_list if not v.get("info_only")]
     base_map = {v["key"]: v for v in base_list}
     new_map = {v["key"]: v for v in new_list}
     allowed_keys, allowed_case_ids = load_expected_deltas(expected_deltas_path)
@@ -1060,6 +1074,7 @@ def diff_verdict_sets(
         "extra_in_new": extra_in_new,
         "surface_counts_base": summarize_counts(base_list),
         "surface_counts_new": summarize_counts(new_list),
+        "info_only_counts": summarize_info_only(info_only),
     }
     return ok, report
 
@@ -1811,6 +1826,10 @@ def print_report(report: dict[str, Any]) -> None:
         print(f"  [MISSING] {key}")
     for key in report["extra_in_new"][:20]:
         print(f"  [EXTRA] {key}")
+    for surf, counts in report.get("info_only_counts", {}).items():
+        total = sum(counts.values())
+        classes = " ".join(f"{name}={count}" for name, count in counts.items())
+        print(f"Info only (not compared): {surf} records={total} {classes}")
 
 
 def main() -> int:

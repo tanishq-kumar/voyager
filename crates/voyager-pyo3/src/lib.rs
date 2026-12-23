@@ -1,6 +1,7 @@
 //! Python PyO3 bindings and Apache Arrow bridge for Voyager OGM.
 
 mod errors;
+mod governance;
 mod lex;
 mod stream_schema;
 mod values;
@@ -2849,25 +2850,6 @@ fn extract_topology_from_query<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let topology = topology_from_query_and_optional_dialect(query, dialect)?;
     topology_to_py_dict(&topology, py)
-}
-
-/// Classifies a raw statement's mutation footprint for bulk-plan governance.
-#[pyfunction]
-fn classify_statement_mutations<'py>(
-    statement: &str,
-    py: Python<'py>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let info = voyager_ogm::ast::classify_statement_mutations(statement);
-    let result = PyDict::new(py);
-    result.set_item("contains_mutation", info.contains_mutation)?;
-    result.set_item(
-        "contains_destructive_mutation",
-        info.contains_destructive_mutation,
-    )?;
-    result.set_item("mutation_clause", info.mutation_clause)?;
-    result.set_item("destructive_clause", info.destructive_clause)?;
-    result.set_item("recognized", info.recognized)?;
-    Ok(result)
 }
 
 fn conformance_report_to_py_dict<'py>(
@@ -11096,7 +11078,13 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dialect_is_cypher_family, m)?)?;
     m.add_function(wrap_pyfunction!(dialect_is_falkordb, m)?)?;
     m.add_function(wrap_pyfunction!(extract_topology_from_query, m)?)?;
-    m.add_function(wrap_pyfunction!(classify_statement_mutations, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        governance::classify_statement_mutations,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(governance::classify_statement_verdict, m)?)?;
+    m.add_function(wrap_pyfunction!(governance::enforce_statement_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(governance::enforce_compiled_policy, m)?)?;
     m.add_function(wrap_pyfunction!(validate_query_against_schema, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_create, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_merge, m)?)?;

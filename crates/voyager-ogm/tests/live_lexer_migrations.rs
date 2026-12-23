@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+use voyager_ogm::governance::legacy::{GovernanceSyntax, classify_statement_governance_for_syntax};
 use voyager_ogm::migrations::{
     CompileMigrationOptions, MigrationDirection, compile_plan, load_migrations_dir,
 };

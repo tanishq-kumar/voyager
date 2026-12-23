@@ -3,6 +3,10 @@ use std::mem::size_of;
 use voyager_ogm::Error;
 use voyager_ogm::ast::*;
 use voyager_ogm::builder::QueryBuilder;
+use voyager_ogm::governance::legacy::{
+    GovernanceSyntax, classify_statement_governance, classify_statement_governance_for_syntax,
+    classify_statement_mutations,
+};
 
 #[test]
 fn test_node_handle_memory_size() {
@@ -1225,7 +1229,9 @@ fn test_governance_does_not_confuse_identifiers_named_call() {
 
 #[test]
 fn test_governance_sql_backslash_and_dollar_quote_rules() {
-    use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+    use voyager_ogm::governance::legacy::{
+        GovernanceSyntax, classify_statement_governance_for_syntax,
+    };
 
     // SQL standard_conforming_strings: backslash is literal in '...' and "...", escapes only in E'...'.
     for destructive in [
@@ -1284,7 +1290,9 @@ fn test_governance_sql_backslash_and_dollar_quote_rules() {
 
 #[test]
 fn test_governance_cypher_undirected_pattern_and_quotes() {
-    use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+    use voyager_ogm::governance::legacy::{
+        GovernanceSyntax, classify_statement_governance_for_syntax,
+    };
 
     // `--` is an undirected relationship in Cypher, not a line comment.
     let del = classify_statement_governance_for_syntax(
@@ -1320,8 +1328,9 @@ fn test_governance_cypher_undirected_pattern_and_quotes() {
 
 #[test]
 fn test_governance_set_property_erasure_and_replace_all() {
-    use voyager_ogm::ast::{
-        GovernanceSyntax, LiteralValue, classify_statement_governance_for_syntax,
+    use voyager_ogm::ast::LiteralValue;
+    use voyager_ogm::governance::legacy::{
+        GovernanceSyntax, classify_statement_governance_for_syntax,
     };
     use voyager_ogm::{CompileOptions, Dialect, QueryBuilder, compile};
 
@@ -1391,7 +1400,9 @@ fn test_governance_set_property_erasure_and_replace_all() {
 
 #[test]
 fn test_governance_blocks_data_modifying_sql_ctes() {
-    use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+    use voyager_ogm::governance::legacy::{
+        GovernanceSyntax, classify_statement_governance_for_syntax,
+    };
 
     for destructive in [
         "WITH u AS (UPDATE zz_fix576_t SET email = NULL WHERE id = 1 RETURNING *) SELECT count(*) FROM u",
@@ -1485,7 +1496,7 @@ fn test_governance_allows_new_read_forms_and_blocks_destructive_inside_each() {
 
 #[test]
 fn test_governance_dollar_after_digit_nbsp_and_age_body_escapes() {
-    use voyager_ogm::ast::{
+    use voyager_ogm::governance::legacy::{
         GovernanceSyntax, classify_statement_governance, classify_statement_governance_for_syntax,
         classify_statement_mutations,
     };

@@ -37,6 +37,7 @@ use super::loader::{
     split_raw_statements_for_dialect_raw_file_checked, written_statement_segments,
 };
 use super::model::{LoadedRevision, MigrationChain, MigrationDirection, MigrationStep, StepSafety};
+use voyager_lex::pg_params::AgeBodyScanOptions;
 use voyager_lex::{DialectConfig, Lexer, Span, Token, TokenKind};
 
 /// Options controlling DDL compilation and guardrails for a migration plan.
@@ -1095,92 +1096,14 @@ fn is_destructive_keyword(word: &str) -> bool {
         || word.eq_ignore_ascii_case("REMOVE")
 }
 
-/// Returns the body of a `U&"..."` identifier, or `None` for a plain `"..."`.
-fn unicode_quoted_ident_body(raw: &str) -> Option<&str> {
-    let rest = raw.strip_prefix("U&").or_else(|| raw.strip_prefix("u&"))?;
-    rest.strip_prefix('"')?.strip_suffix('"')
-}
-
-fn is_cypher_function_name(tokens: &[Token], index: usize, src: &str) -> bool {
-    let tok = &tokens[index];
-    match tok.kind {
-        TokenKind::Ident => tok.text(src).eq_ignore_ascii_case("cypher"),
-        TokenKind::QuotedIdent => {
-            let text = tok.text(src);
-            match unicode_quoted_ident_body(text) {
-                Some(body) => decode_unicode_escaped(
-                    body,
-                    following_unicode_escape_char(tokens, index + 1, src),
-                )
-                .eq_ignore_ascii_case("cypher"),
-                None => text
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .is_some_and(|inner| {
-                        inner.replace("\"\"", "\"").eq_ignore_ascii_case("cypher")
-                    }),
-            }
-        }
-        _ => false,
-    }
-}
-
 fn age_cypher_body_spans_for_safety(tokens: &[Token], src: &str) -> Vec<(Span, bool)> {
-    let mut spans = Vec::new();
-    for (index, tok) in tokens.iter().enumerate() {
-        if !is_cypher_function_name(tokens, index, src) {
-            continue;
-        }
-        let quoted = tok.kind == TokenKind::QuotedIdent;
-        let mut open = index + 1;
-        // A `U&"..."` identifier may carry a `UESCAPE '...'` clause between the
-        // name and the argument list.
-        if unicode_quoted_ident_body(tok.text(src)).is_some() {
-            open += uescape_clause_len(tokens, open, src);
-        }
-        if tokens.get(open).map(|t| t.kind) != Some(TokenKind::LParen) {
-            continue;
-        }
-        let mut cur = open + 1;
-        let mut depth = 1usize;
-        let mut argument = 0usize;
-        let mut arg_start = cur;
-        let mut second_range = None;
-        while cur < tokens.len() {
-            match tokens[cur].kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        if argument == 1 && arg_start < cur {
-                            second_range = Some((arg_start, cur));
-                        }
-                        break;
-                    }
-                }
-                TokenKind::Comma if depth == 1 => {
-                    if argument == 1 {
-                        if arg_start < cur {
-                            second_range = Some((arg_start, cur));
-                        }
-                        break;
-                    }
-                    argument += 1;
-                    arg_start = cur + 1;
-                }
-                _ => {}
-            }
-            cur += 1;
-        }
-        if let Some((start_idx, end_idx)) = second_range {
-            for arg_tok in &tokens[start_idx..end_idx] {
-                if matches!(arg_tok.kind, TokenKind::DollarStringLit { .. }) {
-                    spans.push((arg_tok.span, quoted));
-                }
-            }
-        }
-    }
-    spans
+    let opts = AgeBodyScanOptions::new()
+        .with_match_quoted_name(true)
+        .with_match_uescape(true);
+    voyager_lex::pg_params::age_cypher_body_spans(tokens, src, opts)
+        .into_iter()
+        .map(|entry| (entry.span, entry.quoted_name))
+        .collect()
 }
 
 /// Reads exactly `total` hexadecimal digits (the first may already be consumed)
@@ -1276,7 +1199,8 @@ fn escape_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
     if !inner.contains('\\') {
         return false;
     }
-    crate::ast::ascii_ident_subwords(&decode_escape_string(inner)).any(is_destructive_keyword)
+    crate::governance::legacy::ascii_ident_subwords(&decode_escape_string(inner))
+        .any(is_destructive_keyword)
 }
 
 /// Decodes an ordinary `'...'` literal with `E'...'` rules, as PostgreSQL does
@@ -1289,7 +1213,8 @@ fn plain_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
     if !inner.contains('\\') {
         return false;
     }
-    crate::ast::ascii_ident_subwords(&decode_escape_string(inner)).any(is_destructive_keyword)
+    crate::governance::legacy::ascii_ident_subwords(&decode_escape_string(inner))
+        .any(is_destructive_keyword)
 }
 
 /// Decodes the body of a Cypher string literal (without its quotes). Cypher
@@ -1338,7 +1263,7 @@ fn cypher_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
     }
     let mut text = inner.to_string();
     for _ in 0..MAX_CYPHER_DECODE_PASSES {
-        if crate::ast::ascii_ident_subwords(&text).any(is_destructive_keyword) {
+        if crate::governance::legacy::ascii_ident_subwords(&text).any(is_destructive_keyword) {
             return true;
         }
         if !text.contains('\\') {
@@ -1353,7 +1278,7 @@ fn cypher_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
         }
         text = next;
     }
-    crate::ast::ascii_ident_subwords(&text).any(is_destructive_keyword)
+    crate::governance::legacy::ascii_ident_subwords(&text).any(is_destructive_keyword)
 }
 
 /// Returns the number of tokens a `UESCAPE <string constant>` clause occupies
@@ -1452,7 +1377,7 @@ fn unicode_escape_string_unescaped_has_destructive_keyword(raw: &str, escape: ch
     if !inner.contains(escape) {
         return false;
     }
-    crate::ast::ascii_ident_subwords(&decode_unicode_escaped(inner, escape))
+    crate::governance::legacy::ascii_ident_subwords(&decode_unicode_escaped(inner, escape))
         .any(is_destructive_keyword)
 }
 
@@ -1474,13 +1399,15 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
                 let word = tok.text(stmt);
                 if is_destructive_keyword(word)
                     || ((!word.is_ascii() || word.contains('$'))
-                        && crate::ast::ascii_ident_subwords(word).any(is_destructive_keyword))
+                        && crate::governance::legacy::ascii_ident_subwords(word)
+                            .any(is_destructive_keyword))
                 {
                     return (true, saw_error);
                 }
             }
             TokenKind::NamedParam
-                if crate::ast::ascii_ident_subwords(tok.text(stmt)).any(is_destructive_keyword) =>
+                if crate::governance::legacy::ascii_ident_subwords(tok.text(stmt))
+                    .any(is_destructive_keyword) =>
             {
                 return (true, saw_error);
             }
@@ -1488,7 +1415,9 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
             | TokenKind::BitStringLit
             | TokenKind::HexStringLit
             | TokenKind::NationalStringLit => {
-                if crate::ast::ascii_ident_subwords(tok.text(stmt)).any(is_destructive_keyword) {
+                if crate::governance::legacy::ascii_ident_subwords(tok.text(stmt))
+                    .any(is_destructive_keyword)
+                {
                     return (true, saw_error);
                 }
             }
@@ -1497,7 +1426,8 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
                 // several literals or by concatenation is not joined.
                 // `sql_prefixed_literals` is false for the Cypher-family
                 // dialects, including the Cypher reading of an AGE body.
-                if crate::ast::ascii_ident_subwords(tok.text(stmt)).any(is_destructive_keyword)
+                if crate::governance::legacy::ascii_ident_subwords(tok.text(stmt))
+                    .any(is_destructive_keyword)
                     || (cfg.sql_prefixed_literals
                         && plain_string_unescaped_has_destructive_keyword(tok.text(stmt)))
                     || (!cfg.sql_prefixed_literals
@@ -1508,7 +1438,7 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
             }
             TokenKind::UnicodeStringLit => {
                 let raw = tok.text(stmt);
-                if crate::ast::ascii_ident_subwords(raw).any(is_destructive_keyword)
+                if crate::governance::legacy::ascii_ident_subwords(raw).any(is_destructive_keyword)
                     || unicode_escape_string_unescaped_has_destructive_keyword(
                         raw,
                         following_unicode_escape_char(&tokens, index + 1, stmt),
@@ -1519,7 +1449,7 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
             }
             TokenKind::EscapeStringLit => {
                 let raw = tok.text(stmt);
-                if crate::ast::ascii_ident_subwords(raw).any(is_destructive_keyword)
+                if crate::governance::legacy::ascii_ident_subwords(raw).any(is_destructive_keyword)
                     || escape_string_unescaped_has_destructive_keyword(raw)
                 {
                     return (true, saw_error);
@@ -1577,14 +1507,14 @@ pub(super) fn raw_cypher_text_looks_destructive(text: &str, dialect: Option<&str
     if written_reading_looks_destructive(text, cfg) {
         return true;
     }
-    if let Some(decoded) = crate::ast::decode_cypher_unicode_escapes(text) {
+    if let Some(decoded) = crate::governance::legacy::decode_cypher_unicode_escapes(text) {
         return decoded_reading_looks_destructive(&decoded, cfg);
     }
     written_statement_segments(text, dialect)
         .iter()
         .any(|piece| {
             written_reading_looks_destructive(piece, cfg)
-                || crate::ast::decode_cypher_unicode_escapes(piece)
+                || crate::governance::legacy::decode_cypher_unicode_escapes(piece)
                     .is_some_and(|decoded| decoded_reading_looks_destructive(&decoded, cfg))
         })
 }
@@ -1602,7 +1532,8 @@ fn cypher_decoding_applies(cfg: DialectConfig) -> bool {
 
 fn decoded_reading_looks_destructive(decoded: &str, cfg: DialectConfig) -> bool {
     scan_statement_safety(decoded, cfg, 0).0
-        || crate::ast::classify_cypher_governance_reading(decoded).contains_destructive_mutation
+        || crate::governance::legacy::classify_cypher_governance_reading(decoded)
+            .contains_destructive_mutation
 }
 
 fn raw_statements_look_destructive(statements: &[String], dialect: Option<&str>) -> bool {
@@ -1622,7 +1553,7 @@ fn raw_statements_look_destructive(statements: &[String], dialect: Option<&str>)
         if !decode_escapes {
             return false;
         }
-        if let Some(decoded) = crate::ast::decode_cypher_unicode_escapes(stmt) {
+        if let Some(decoded) = crate::governance::legacy::decode_cypher_unicode_escapes(stmt) {
             return decoded_reading_looks_destructive(&decoded, cfg);
         }
         // A statement that does not decode as a whole can still contain a
@@ -1631,7 +1562,7 @@ fn raw_statements_look_destructive(statements: &[String], dialect: Option<&str>)
         written_statement_segments(stmt, dialect)
             .iter()
             .any(|piece| {
-                crate::ast::decode_cypher_unicode_escapes(piece)
+                crate::governance::legacy::decode_cypher_unicode_escapes(piece)
                     .is_some_and(|decoded| decoded_reading_looks_destructive(&decoded, cfg))
             })
     })
@@ -3777,4 +3708,21 @@ fn finalize_plan(
         graph_repair_ddl: Vec::new(),
         plan_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_age_scanner_pins_quoted_uescape_and_concat_bodies() {
+        let src = "SELECT * FROM \"CYPHER\"('g', $$ MATCH (n) RETURN n $$ || $$ RETURN 1 $$) AS (v agtype), \
+                   U&\"cyph!0065r\" UESCAPE '!' ('g', $$ DROP TABLE t $$) AS (w agtype)";
+        let tokens: Vec<Token> = Lexer::new(src, DialectConfig::SQL_POSTGRES)
+            .non_trivia()
+            .collect();
+        let spans = age_cypher_body_spans_for_safety(&tokens, src);
+        assert_eq!(spans.len(), 3);
+        assert!(spans.iter().all(|(_, quoted)| *quoted));
+    }
 }

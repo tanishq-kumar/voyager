@@ -5,10 +5,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use voyager_lex::{DialectConfig, split_statements};
-use voyager_ogm::ast::{
-    BinaryOp, GovernanceSyntax, LiteralValue, StatementMutationInfo,
-    classify_statement_governance_for_syntax, classify_statement_mutations,
-};
+use voyager_ogm::ast::{BinaryOp, LiteralValue};
+use voyager_ogm::governance::legacy::{StatementMutationInfo, classify_statement_mutations};
+use voyager_ogm::governance::{GovernanceTarget, StatementVerdict, classify_statement};
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::compile::CompileOptions;
 use voyager_ogm::emitters::ddl::{
@@ -109,13 +108,36 @@ struct VerdictRecord {
     detail: Option<String>,
 }
 
-fn syntax_for_target(target: &str) -> GovernanceSyntax {
+/// Information-only record of the reported `StatementVerdict::class` and
+/// `StatementVerdict::reason`. The base build has no such surface, so the
+/// harness reports these records separately and never compares them.
+#[derive(Debug, Serialize)]
+struct ClassInfoRecord {
+    key: String,
+    case_id: String,
+    layer: &'static str,
+    surface: &'static str,
+    target: String,
+    info_only: bool,
+    verdict_class: String,
+    verdict_reason: String,
+}
+
+fn governance_target_for_str(target: &str) -> GovernanceTarget {
     match target {
-        "postgres_pgq" | "age" | "duck_pgq" | "postgres19" | "duckpgq" => GovernanceSyntax::Sql,
-        "cypher_neo4j" | "cypher_memgraph" | "cypher_falkordb" | "cypher_relate" | "iso_gql" => {
-            GovernanceSyntax::Cypher
-        }
-        _ => GovernanceSyntax::Unknown,
+        "postgres_pgq" | "postgres19" => GovernanceTarget::PostgresPgq {
+            standard_conforming_strings: true,
+        },
+        "age" => GovernanceTarget::Age {
+            standard_conforming_strings: true,
+        },
+        "duck_pgq" | "duckpgq" => GovernanceTarget::DuckPgq,
+        "cypher_neo4j" => GovernanceTarget::CypherNeo4j,
+        "cypher_memgraph" => GovernanceTarget::CypherMemgraph,
+        "cypher_falkordb" => GovernanceTarget::CypherFalkorDb,
+        "cypher_relate" => GovernanceTarget::CypherRelate,
+        "iso_gql" => GovernanceTarget::IsoGql,
+        _ => GovernanceTarget::Unknown,
     }
 }
 
@@ -132,12 +154,71 @@ fn derive_class_and_rank(info: &StatementMutationInfo) -> (String, u8) {
     ("Read".to_string(), 0)
 }
 
+fn derive_verdict_class_and_rank(verdict: &StatementVerdict) -> (String, u8) {
+    if !verdict.recognized {
+        return ("Unknown".to_string(), 5);
+    }
+    if verdict.contains_destructive {
+        return ("Destructive".to_string(), 5);
+    }
+    if verdict.contains_mutation {
+        return ("ReadPrefixedWrite".to_string(), 1);
+    }
+    ("Read".to_string(), 0)
+}
+
 fn emit_record(rec: &VerdictRecord) {
     println!("{}", serde_json::to_string(rec).expect("serialize verdict"));
 }
 
+fn emit_class_info(case_id: &str, target: &str, verdict: &StatementVerdict) {
+    const SURFACE: &str = "rust_verdict_class_info";
+    let rec = ClassInfoRecord {
+        key: make_key("layer_a", SURFACE, target, case_id),
+        case_id: case_id.to_string(),
+        layer: "layer_a",
+        surface: SURFACE,
+        target: target.to_string(),
+        info_only: true,
+        verdict_class: format!("{:?}", verdict.class),
+        verdict_reason: format!("{:?}", verdict.reason),
+    };
+    println!("{}", serde_json::to_string(&rec).expect("serialize class info"));
+}
+
 fn make_key(layer: &str, surface: &str, target: &str, case_id: &str) -> String {
     format!("{layer}|{surface}|{target}|{case_id}")
+}
+
+fn verdict_record(
+    case_id: &str,
+    surface: &str,
+    target: &str,
+    verdict: StatementVerdict,
+    allowed_fn: impl FnOnce(&StatementVerdict) -> bool,
+) -> VerdictRecord {
+    let allowed = allowed_fn(&verdict);
+    let (class, strictness_rank) = derive_verdict_class_and_rank(&verdict);
+    VerdictRecord {
+        key: make_key("layer_a", surface, target, case_id),
+        case_id: case_id.to_string(),
+        layer: "layer_a",
+        surface: surface.to_string(),
+        target: target.to_string(),
+        allowed,
+        strictness_rank,
+        class,
+        contains_mutation: verdict.contains_mutation,
+        contains_destructive: verdict.contains_destructive,
+        recognized: verdict.recognized,
+        mutation_clause: verdict.mutation_clause.map(str::to_string),
+        destructive_clause: verdict.destructive_clause.map(str::to_string),
+        error_code: None,
+        safety: None,
+        plan_hash: None,
+        output_sha256: None,
+        detail: None,
+    }
 }
 
 fn info_record(
@@ -224,12 +305,13 @@ fn probe_statement(rec: &CorpusRecord) {
     };
     for target in &targets {
         let gov = classify_statement_governance_for_target(stmt, target.as_str());
-        let mut verdict = info_record(
+        emit_class_info(&rec.id, target, &gov);
+        let mut verdict = verdict_record(
             &rec.id,
             "rust_gov_protected",
-            &target,
+            target,
             gov,
-            |i| !i.contains_destructive_mutation && i.recognized,
+            |v| !v.contains_destructive && v.recognized,
         );
         if !rec.scs {
             // Base 5cd7a72 exposes no scs parameter on the classifier; its SQL
@@ -611,12 +693,9 @@ fn probe_migration_raw(rec: &CorpusRecord) {
     }
 }
 
-fn classify_statement_governance_for_target(stmt: &str, target: &str) -> StatementMutationInfo {
-    // Base 5cd7a72 has no scs parameter on this classifier; SQL targets always
-    // lex with standard_conforming_strings=on. scs=off records are kept pending
-    // with target-only expectations until the target API exists.
-    let syntax = syntax_for_target(target);
-    classify_statement_governance_for_syntax(stmt, syntax)
+fn classify_statement_governance_for_target(stmt: &str, target: &str) -> StatementVerdict {
+    // SQL targets keep lexing with standard_conforming_strings=on, as the base does.
+    classify_statement(stmt, governance_target_for_str(target))
 }
 
 fn probe_migration_declarative(rec: &CorpusRecord) {

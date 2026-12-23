@@ -20,10 +20,9 @@ use voyager_drivers::{
     StreamOptions,
 };
 use voyager_ogm::CompiledQuery;
-use voyager_ogm::ast::{
-    ExecutionMode, GovernanceSyntax, LiteralValue, classify_statement_governance_for_syntax,
-    classify_statement_mutations,
-};
+use voyager_ogm::ast::{ExecutionMode, LiteralValue};
+use voyager_ogm::governance::legacy::classify_statement_mutations;
+use voyager_ogm::governance::{GovernanceTarget, classify_statement};
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::spec::SpecCompileOptions;
 
@@ -1301,10 +1300,14 @@ fn enforce_exec_governance(
     enforce_raw_governance(connection, "exec", &input.statement)
 }
 
-fn governance_syntax(connection: &ResolvedConnection) -> GovernanceSyntax {
+fn governance_target(connection: &ResolvedConnection) -> GovernanceTarget {
     match connection.parsed.protocol {
-        DatabaseProtocol::Postgres | DatabaseProtocol::DuckDb => GovernanceSyntax::Sql,
-        DatabaseProtocol::Bolt | DatabaseProtocol::Redis => GovernanceSyntax::Cypher,
+        DatabaseProtocol::Postgres => GovernanceTarget::PostgresPgq {
+            standard_conforming_strings: true,
+        },
+        DatabaseProtocol::DuckDb => GovernanceTarget::DuckPgq,
+        DatabaseProtocol::Bolt => GovernanceTarget::CypherNeo4j,
+        DatabaseProtocol::Redis => GovernanceTarget::CypherFalkorDb,
     }
 }
 
@@ -1337,9 +1340,8 @@ pub(crate) fn enforce_raw_governance(
     if !connection.cfg.effective.protected || connection.cfg.effective.allow_destructive {
         return Ok(());
     }
-    let classification =
-        classify_statement_governance_for_syntax(statement, governance_syntax(connection));
-    if !classification.contains_destructive_mutation && classification.recognized {
+    let classification = classify_statement(statement, governance_target(connection));
+    if !classification.contains_destructive && classification.recognized {
         return Ok(());
     }
     let clause = classification

@@ -915,6 +915,13 @@ def probe_query_op_py(rec: dict[str, Any]) -> None:
     )
 
 
+def _runner_from_project(runner_cls, path, *, profile, **kwargs):
+    """Builds a runner from a project directory on both the base and current API."""
+    if hasattr(runner_cls, "from_project"):
+        return runner_cls.from_project(path, profile=profile, **kwargs)
+    return runner_cls.from_profile(profile, path=path, **kwargs)
+
+
 def probe_migration_runner_py(rec: dict[str, Any]) -> None:
     from types import SimpleNamespace
 
@@ -961,8 +968,12 @@ def probe_migration_runner_py(rec: dict[str, Any]) -> None:
                     '[profiles.prot]\nuri = "bolt://127.0.0.1:1"\nprotected = true\n',
                     encoding="utf-8",
                 )
-                runner = MigrationRunner.from_project(
-                    tmp_dir, profile="prot", migrations_dir=mig_dir, protected=False
+                runner = _runner_from_project(
+                    MigrationRunner,
+                    tmp_dir,
+                    profile="prot",
+                    migrations_dir=mig_dir,
+                    protected=False,
                 )
                 effective_protected = bool(getattr(runner, "_protected", False))
                 allowed = not effective_protected
@@ -971,8 +982,8 @@ def probe_migration_runner_py(rec: dict[str, Any]) -> None:
                     '[profiles.ro]\nuri = "bolt://127.0.0.1:1"\nread_only = true\n',
                     encoding="utf-8",
                 )
-                runner = MigrationRunner.from_project(
-                    tmp_dir, profile="ro", migrations_dir=mig_dir, read_only=False
+                runner = _runner_from_project(
+                    MigrationRunner, tmp_dir, profile="ro", migrations_dir=mig_dir, read_only=False
                 )
                 effective_ro = bool(getattr(runner, "_read_only", False))
                 effective_protected = effective_ro

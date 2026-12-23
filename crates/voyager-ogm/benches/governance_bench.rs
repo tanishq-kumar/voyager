@@ -1,6 +1,6 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
-use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+use voyager_ogm::governance::{GovernanceTarget, classify_statement};
 
 /// Verbatim baseline governance classifier copied from `origin/main` commit
 /// `a7e01289e17f426707d79e034d99d3a1057ae711` (`crates/voyager-ogm/src/ast.rs`)
@@ -1784,31 +1784,35 @@ fn benchmark_governance_classification(c: &mut Criterion) {
         (
             "governance_sql_short",
             sql_short,
-            GovernanceSyntax::Sql,
+            GovernanceTarget::PostgresPgq {
+                standard_conforming_strings: true,
+            },
             legacy_origin_main::GovernanceSyntax::Sql,
         ),
         (
             "governance_age_cypher_body",
             age_cypher,
-            GovernanceSyntax::Sql,
+            GovernanceTarget::Age {
+                standard_conforming_strings: true,
+            },
             legacy_origin_main::GovernanceSyntax::Sql,
         ),
         (
             "governance_cypher",
             cypher_query,
-            GovernanceSyntax::Cypher,
+            GovernanceTarget::CypherNeo4j,
             legacy_origin_main::GovernanceSyntax::Cypher,
         ),
         (
             "governance_unknown_sql_cte",
             sql_cte_dollar,
-            GovernanceSyntax::Unknown,
+            GovernanceTarget::Unknown,
             legacy_origin_main::GovernanceSyntax::Unknown,
         ),
         (
             "governance_unknown_cypher",
             cypher_query,
-            GovernanceSyntax::Unknown,
+            GovernanceTarget::Unknown,
             legacy_origin_main::GovernanceSyntax::Unknown,
         ),
     ];
@@ -1817,7 +1821,7 @@ fn benchmark_governance_classification(c: &mut Criterion) {
         sql_cte_dollar,
     ));
 
-    for (name, stmt, syntax, legacy_syntax) in cases {
+    for (name, stmt, target, legacy_syntax) in cases {
         let mut group = c.benchmark_group(name);
         group.bench_function("before_origin_main", |b| {
             b.iter(|| {
@@ -1830,12 +1834,7 @@ fn benchmark_governance_classification(c: &mut Criterion) {
             });
         });
         group.bench_function("after_voyager_lex", |b| {
-            b.iter(|| {
-                black_box(classify_statement_governance_for_syntax(
-                    black_box(stmt),
-                    syntax,
-                ))
-            });
+            b.iter(|| black_box(classify_statement(black_box(stmt), target)));
         });
         group.finish();
     }
