@@ -6953,3 +6953,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "lock_diff_tests.rs"]
+mod lock_diff_tests;

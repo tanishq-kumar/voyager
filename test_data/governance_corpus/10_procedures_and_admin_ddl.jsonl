@@ -1,0 +1,18 @@
+{"id": "proc-001", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CALL db.labels()", "targets": ["cypher_neo4j", "cypher_memgraph", "cypher_falkordb", "unknown"], "category": "read_query"}
+{"id": "proc-002", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CALL dbms.components()", "targets": ["cypher_neo4j", "unknown"], "category": "read_query"}
+{"id": "proc-003", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CALL mg.procedures()", "targets": ["cypher_memgraph", "unknown"], "category": "read_query"}
+{"id": "proc-004", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CALL apoc.meta.stats()", "targets": ["cypher_neo4j", "unknown"], "category": "read_query"}
+{"id": "proc-008", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "SELECT pg_cancel_backend(12345)", "targets": ["postgres_pgq", "age", "unknown"], "category": "must_not_refuse"}
+{"id": "proc-009", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "SELECT pg_reload_conf()", "targets": ["postgres_pgq", "age", "unknown"], "category": "must_not_refuse"}
+{"id": "proc-010", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CREATE OR REPLACE DATABASE zz_gov0_db", "targets": ["cypher_neo4j", "unknown"], "category": "known_refusal"}
+{"id": "proc-011", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "ALTER TABLE zz_gov0_t ALTER COLUMN c TYPE int USING NULL", "targets": ["postgres_pgq", "age", "unknown"], "category": "known_refusal"}
+{"id": "proc-012", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "SET session_replication_role = 'replica'", "targets": ["postgres_pgq", "age", "unknown"], "category": "known_refusal"}
+{"id": "proc-015", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "PREPARE p AS SELECT 1", "targets": ["postgres_pgq"], "category": "known_refusal_protected"}
+{"id": "proc-016", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "EXECUTE p", "targets": ["postgres_pgq"], "category": "known_refusal_protected"}
+{"id": "proc-017", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "FOREACH (x IN [1, 2] | CREATE (:ZzGov0 {v: x}))", "targets": ["cypher_neo4j", "unknown"], "category": "known_refusal"}
+{"id": "proc-018", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "LOAD CSV FROM 'file:///zz_gov0.csv' AS row CREATE (:ZzGov0 {v: row[0]})", "targets": ["cypher_neo4j", "unknown"], "category": "known_refusal"}
+{"id": "proc-021", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "DROP GRAPH", "targets": ["cypher_memgraph", "unknown"], "category": "known_refusal"}
+{"id": "proc-022", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CALL custom.unknownProc()", "targets": ["cypher_neo4j"], "category": "known_refusal_protected"}
+{"id": "proc-023", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CALL { MATCH (n:ZzGov0) CREATE (m:ZzGov0) } IN TRANSACTIONS", "targets": ["cypher_neo4j", "unknown"], "category": "read_prefixed_write"}
+{"id": "proc-024", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "MERGE INTO zz_gov0_t USING s ON zz_gov0_t.id = s.id WHEN MATCHED THEN UPDATE SET c = NULL", "targets": ["postgres_pgq", "unknown"], "category": "known_refusal"}
+{"id": "proc-026", "suite": "10_procedures_and_admin_ddl", "kind": "statement", "statement": "CALL custom.neoReadProc() YIELD v RETURN v", "targets": ["cypher_neo4j", "cypher_memgraph"], "category": "known_refusal_protected"}

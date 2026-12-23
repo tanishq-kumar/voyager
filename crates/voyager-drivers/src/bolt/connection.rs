@@ -3825,3 +3825,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ro_diff_tests.rs"]
+mod ro_diff_tests;

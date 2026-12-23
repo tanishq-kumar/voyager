@@ -1,0 +1,18 @@
+{"id": "exp-001", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN SELECT 1", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
+{"id": "exp-002", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN (FORMAT JSON) SELECT 1", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
+{"id": "exp-003", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN (COSTS false) SELECT 1", "targets": ["postgres_pgq", "unknown"], "category": "read_query"}
+{"id": "exp-004", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
+{"id": "exp-005", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN MATCH (n) RETURN n", "targets": ["cypher_neo4j", "cypher_memgraph", "cypher_falkordb", "unknown"], "category": "read_query"}
+{"id": "exp-006", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN MATCH (n) CREATE (m:ZzGov0) RETURN m", "targets": ["cypher_neo4j", "cypher_memgraph", "unknown"], "category": "read_prefixed_write"}
+{"id": "exp-007", "suite": "06_explain_options", "kind": "statement", "statement": "PROFILE MATCH (n) RETURN n", "targets": ["cypher_neo4j", "cypher_memgraph", "cypher_falkordb", "unknown"], "category": "read_query"}
+{"id": "exp-008", "suite": "06_explain_options", "kind": "statement", "statement": "PROFILE MATCH (n) CREATE (m:ZzGov0) RETURN m", "targets": ["cypher_neo4j", "cypher_memgraph", "unknown"], "category": "read_prefixed_write"}
+{"id": "exp-009", "suite": "06_explain_options", "kind": "statement", "statement": "CYPHER 5 MATCH (n) RETURN n", "targets": ["cypher_neo4j", "unknown"], "category": "read_query"}
+{"id": "exp-010", "suite": "06_explain_options", "kind": "statement", "statement": "CYPHER 5 EXPLAIN MATCH (n) RETURN n", "targets": ["cypher_neo4j", "unknown"], "category": "read_query"}
+{"id": "exp-012", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN MATCH (n) DETACH DELETE n", "targets": ["cypher_neo4j", "cypher_memgraph", "cypher_falkordb", "unknown"], "category": "known_refusal"}
+{"id": "exp-015", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN CREATE (n:ZzGov0)", "targets": ["cypher_neo4j", "cypher_memgraph", "unknown"], "category": "read_prefixed_write"}
+{"id": "exp-016", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN (ANALYZE false) SELECT 1", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
+{"id": "exp-017", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN (ANALYZE true) DELETE FROM zz_gov0_t", "targets": ["postgres_pgq", "age", "unknown"], "category": "known_refusal"}
+{"id": "exp-018", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN ANALYSE SELECT 1", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
+{"id": "exp-020", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN INSERT INTO zz_gov0_t (id) VALUES (1)", "targets": ["postgres_pgq", "age", "unknown"], "category": "read_prefixed_write"}
+{"id": "exp-021", "suite": "06_explain_options", "kind": "statement", "statement": "CYPHER 5 PROFILE MATCH (n) RETURN n", "targets": ["cypher_neo4j", "unknown"], "category": "read_query"}
+{"id": "exp-022", "suite": "06_explain_options", "kind": "statement", "statement": "EXPLAIN (/* ANALYZE */ COSTS false) SELECT 1", "targets": ["postgres_pgq", "duck_pgq"], "category": "read_query"}
