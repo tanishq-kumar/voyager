@@ -1,3 +1,4 @@
+#![cfg(feature = "serde")]
 //! Live differential checks verifying `OptimizationLevel::None`, `Standard`,
 //! and `Aggressive` produce identical rows on Neo4j 5.26 and embedded DuckPGQ.
 //!
