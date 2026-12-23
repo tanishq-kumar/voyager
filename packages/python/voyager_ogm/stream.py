@@ -14,9 +14,13 @@ The wrappers are format-agnostic: every engine yields the same batch shapes.
 * ``as_format="polars"`` yields ``polars.DataFrame`` batches.
 
 ``iter_rows()`` flattens batches back into one dictionary per row, and
-``to_arrow_reader()`` exposes one long-lived ``pyarrow.RecordBatchReader`` with
-a schema locked from the first batch. Plain iteration yields batches, matching
-the existing ``ExecutionResult.iter_batches()`` contract.
+``to_arrow_reader()`` exposes one long-lived ``pyarrow.RecordBatchReader``.
+Before locking the Arrow schema, the reader probes leading all-null batches
+(up to 64 batches or 65,536 rows) to resolve their column types and reconciles
+only safe widenings (for example ``float64`` accepting ``int64``); incompatible
+drift raises ``SchemaDriftError`` instead of emitting corrupt Arrow. Plain
+iteration yields batches, matching the existing ``ExecutionResult.iter_batches()``
+contract.
 """
 
 from __future__ import annotations
@@ -514,6 +518,7 @@ class ResultStream:
         on_cancel: Callable[[], None] | None = None,
         on_finish: Callable[[int], None] | None = None,
         hidden_columns: Sequence[str] | frozenset[str] | None = None,
+        wrap_error: Callable[[Exception], BaseException | None] | None = None,
     ) -> None:
         """Wraps an already-opened native or bridge stream source.
 
@@ -529,6 +534,8 @@ class ResultStream:
                 exhausted, closed, or dropped.
             hidden_columns: Optional internal column names excluded from
                 ``columns`` and yielded rows/batches.
+            wrap_error: Optional bridge error classifier returning the wrapped
+                ``VoyagerError`` for a driver exception, or ``None`` to re-raise it.
         """
         self._source = source
         self._statement = statement
@@ -538,6 +545,7 @@ class ResultStream:
         self._on_error = on_error
         self._on_cancel = on_cancel
         self._on_finish = on_finish
+        self._wrap_error = wrap_error
         self._hidden_columns: frozenset[str] = frozenset(str(c) for c in (hidden_columns or ()))
         self._rows_yielded = 0
         self._finish_called = False
@@ -735,6 +743,7 @@ class ResultStream:
         if self._cancelled and not callable(getattr(source, "cancel", None)):
             self.close()
             raise VoyagerError("Stream execution cancelled by caller", code="CANCELLED")
+        wrapped_err: BaseException | None = None
         try:
             if self._is_native_sync:
                 chunk = source.next_chunk_sync()
@@ -747,7 +756,12 @@ class ResultStream:
                     self._on_error(exc)
                 except Exception:
                     pass
-            raise
+            if self._wrap_error is not None and isinstance(exc, Exception):
+                wrapped_err = self._wrap_error(exc)
+            if wrapped_err is None:
+                raise
+        if wrapped_err is not None:
+            raise wrapped_err from wrapped_err.__cause__
         if chunk is None:
             self._closed = True
             self._log_summary_notifications()
@@ -791,9 +805,14 @@ class ResultStream:
     def to_arrow_reader(self) -> Any:
         """Returns a schema-locked ``pyarrow.RecordBatchReader`` over the remaining rows.
 
-        The schema is locked from the first batch (or the typed empty schema of
-        a zero-row native stream). Incompatible mid-stream drift raises at the
-        point the offending batch is pulled instead of emitting corrupt Arrow.
+        Before locking the schema, leading all-null batches are probed (up to 64
+        batches or 65,536 rows) so their types resolve from later values and
+        safe widenings (for example ``float64`` accepting ``int64``) are
+        reconciled; only those widenings are allowed. Incompatible drift raises
+        ``SchemaDriftError``: immediately when it appears in the probed head, or
+        at the point the offending remaining batch is pulled from the returned
+        reader instead of emitting corrupt Arrow. A zero-row native stream keeps
+        its typed empty schema.
 
         Raises:
             RuntimeError: If the Arrow C stream was already requested once.
@@ -813,35 +832,24 @@ class ResultStream:
                 pa.schema([(column, pa.null()) for column in self.columns]), []
             )
 
-        if _is_native_sync_source(source):
-            import pyarrow as pa
-
-            inner = pa.RecordBatchReader.from_stream(source)
-            schema = inner.schema
-            hidden = self._hidden_columns
-            if hidden:
-                keep_fields = [f for f in schema if f.name not in hidden]
-                schema = pa.schema(keep_fields, metadata=schema.metadata)
-
-            def native_batches() -> Iterator[Any]:
-                try:
-                    for batch in inner:
-                        yield _drop_batch_hidden(batch, hidden)
-                finally:
-                    try:
-                        self.close()
-                    except BaseException:
-                        pass
-
-            return pa.RecordBatchReader.from_batches(schema, native_batches())
-
         import pyarrow as pa
 
         column_hints = getattr(source, "column_hints", None)
         try:
             first = self._next_chunk()
             if first is None:
-                empty_schema = _empty_batch(self.columns, column_hints=column_hints).schema
+                if _is_native_sync_source(source):
+                    inner = pa.RecordBatchReader.from_stream(source)
+                    empty_schema = inner.schema
+                    if self._hidden_columns:
+                        keep_fields = [
+                            field
+                            for field in empty_schema
+                            if field.name not in self._hidden_columns
+                        ]
+                        empty_schema = pa.schema(keep_fields, metadata=empty_schema.metadata)
+                else:
+                    empty_schema = _empty_batch(self.columns, column_hints=column_hints).schema
                 return pa.RecordBatchReader.from_batches(empty_schema, [])
             first_batch = _drop_batch_hidden(_chunk_to_record_batch(first), self._hidden_columns)
             fields = list(first_batch.schema)
@@ -984,6 +992,7 @@ class AsyncResultStream:
         on_cancel: Callable[[], None] | None = None,
         on_finish: Callable[[int], Any] | None = None,
         hidden_columns: Sequence[str] | frozenset[str] | None = None,
+        wrap_error: Callable[[Exception], BaseException | None] | None = None,
     ) -> None:
         """Creates a lazy async stream that opens on first use.
 
@@ -1000,6 +1009,8 @@ class AsyncResultStream:
                 exhausted, closed, or dropped; may return an awaitable.
             hidden_columns: Optional internal column names excluded from
                 ``columns`` and yielded rows/batches.
+            wrap_error: Optional bridge error classifier returning the wrapped
+                ``VoyagerError`` for a driver exception, or ``None`` to re-raise it.
         """
         self._opener = opener
         self._statement = statement
@@ -1010,6 +1021,7 @@ class AsyncResultStream:
         self._on_error = on_error
         self._on_cancel = on_cancel
         self._on_finish = on_finish
+        self._wrap_error = wrap_error
         self._hidden_columns: frozenset[str] = frozenset(str(c) for c in (hidden_columns or ()))
         self._rows_yielded = 0
         self._finish_called = False
@@ -1241,6 +1253,7 @@ class AsyncResultStream:
         if self._cancelled and not callable(getattr(source, "cancel", None)):
             await self.close()
             raise VoyagerError("Stream execution cancelled by caller", code="CANCELLED")
+        wrapped_err: BaseException | None = None
         try:
             if self._is_native_async:
                 chunk = await source.next_chunk()
@@ -1254,7 +1267,12 @@ class AsyncResultStream:
                     self._on_error(exc)
                 except Exception:
                     pass
-            raise
+            if self._wrap_error is not None and isinstance(exc, Exception):
+                wrapped_err = self._wrap_error(exc)
+            if wrapped_err is None:
+                raise
+        if wrapped_err is not None:
+            raise wrapped_err from wrapped_err.__cause__
         if chunk is None:
             self._closed = True
             self._log_summary_notifications()
@@ -1307,9 +1325,15 @@ class AsyncResultStream:
     async def to_arrow_reader(self) -> Any:
         """Collects remaining batches asynchronously into a schema-locked ``pyarrow.RecordBatchReader``.
 
-        The schema is locked from the first batch (or the typed empty schema of
-        a zero-row stream). Incompatible mid-stream drift raises at the point the
-        offending batch is pulled.
+        Before locking the schema, leading all-null batches are probed (up to 64
+        batches or 65,536 rows) so their types resolve from later values and
+        safe widenings (for example ``float64`` accepting ``int64``) are
+        reconciled; only those widenings are allowed. Remaining batches are then
+        pulled eagerly and closed. Incompatible drift raises
+        ``SchemaDriftError`` immediately when it appears in the probed head, or
+        while consuming the returned reader (after the earlier batches are
+        yielded) for a later batch, rather than emitting corrupt Arrow. A
+        zero-row stream uses its typed empty schema.
 
         Raises:
             RuntimeError: If the Arrow reader was already requested once.
@@ -1324,34 +1348,87 @@ class AsyncResultStream:
 
         if self._source is None and not self._closed:
             await self.open()
-        batches: list[Any] = []
+        column_hints = getattr(self._source, "column_hints", None)
+        first_batch: Any = None
+        fields: list[Any] = []
+        unresolved: set[int] = set()
+        buffered: list[Any] = []
+        total_rows = 0
         schema: Any = None
+        batches: list[Any] = []
+        pending_error: Exception | None = None
         try:
-            while True:
-                chunk = await self._next_chunk()
-                if chunk is None:
-                    break
-                batch = _drop_batch_hidden(_chunk_to_record_batch(chunk), self._hidden_columns)
-                if schema is None:
-                    schema = batch.schema
-                elif batch.schema != schema:
+            first = await self._next_chunk()
+            if first is not None:
+                first_batch = _drop_batch_hidden(
+                    _chunk_to_record_batch(first), self._hidden_columns
+                )
+                fields = list(first_batch.schema)
+                unresolved = {
+                    idx
+                    for idx, field in enumerate(fields)
+                    if _is_unresolved_null_field(field, first_batch.column(idx))
+                }
+                buffered.append(first_batch)
+                total_rows = first_batch.num_rows
+                while (
+                    unresolved
+                    and len(buffered) < _MAX_BRIDGE_PROBE_BATCHES
+                    and total_rows < _MAX_BRIDGE_PROBE_ROWS
+                ):
+                    nxt = await self._next_chunk()
+                    if nxt is None:
+                        break
+                    nxt_batch = _drop_batch_hidden(
+                        _chunk_to_record_batch(nxt), self._hidden_columns
+                    )
+                    buffered.append(nxt_batch)
+                    total_rows += nxt_batch.num_rows
+                    if list(nxt_batch.schema.names) != [f.name for f in fields]:
+                        continue
+                    for idx in range(len(fields)):
+                        nxt_field = nxt_batch.schema.field(idx)
+                        if not _is_unresolved_null_field(nxt_field, nxt_batch.column(idx)):
+                            if idx in unresolved:
+                                fields[idx] = nxt_field
+                                unresolved.discard(idx)
+            if first_batch is None:
+                if _is_native_async_source(self._source):
                     try:
-                        table = pa.Table.from_batches([batch]).cast(schema)
+                        inner = pa.RecordBatchReader.from_stream(self._source)
+                        schema = inner.schema
+                        if self._hidden_columns:
+                            keep_fields = [
+                                field for field in schema if field.name not in self._hidden_columns
+                            ]
+                            schema = pa.schema(keep_fields, metadata=schema.metadata)
+                    except Exception:
+                        schema = _empty_batch(self.columns, column_hints=column_hints).schema
+                else:
+                    schema = _empty_batch(self.columns, column_hints=column_hints).schema
+            else:
+                schema = pa.schema(fields)
+                for batch in buffered:
+                    batches.append(_reconcile_batch_to_schema(batch, schema))
+                while True:
+                    chunk = await self._next_chunk()
+                    if chunk is None:
+                        break
+                    batch = _drop_batch_hidden(_chunk_to_record_batch(chunk), self._hidden_columns)
+                    try:
+                        batches.append(_reconcile_batch_to_schema(batch, schema))
                     except Exception as exc:
-                        raise ValueError(
-                            "Stream schema drift for columns "
-                            f"{list(schema.names)}: locked {schema} but chunk "
-                            f"{batch.schema} cannot be cast; use as_format='dicts' "
-                            "or CAST(...) in the query"
-                        ) from exc
-                    batch = table.combine_chunks().to_batches()[0]
-                batches.append(batch)
+                        pending_error = exc
+                        break
         finally:
             await self.close()
 
-        if schema is None:
-            schema = pa.schema([(column, pa.null()) for column in self.columns])
-        return pa.RecordBatchReader.from_batches(schema, batches)
+        def reader_batches() -> Iterator[Any]:
+            yield from batches
+            if pending_error is not None:
+                raise pending_error
+
+        return pa.RecordBatchReader.from_batches(schema, reader_batches())
 
     async def close(self) -> None:
         """Closes the stream, discarding any unread rows. Idempotent."""

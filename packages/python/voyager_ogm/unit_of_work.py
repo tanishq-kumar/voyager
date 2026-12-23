@@ -48,6 +48,15 @@ class _EntitySnapshot:
 _Snapshot = dict[int, _EntitySnapshot]
 
 
+@dataclass
+class _SavepointSnapshot:
+    """One ordered savepoint occurrence and its in-memory snapshots."""
+
+    name: str
+    snapshot: _Snapshot
+    relationship_snapshot: list[Any]
+
+
 def _key_for_value(mapping: Any, entity: Any) -> tuple[object, ...] | None:
     """Returns the mapping key that currently holds ``entity`` by identity."""
     for key, candidate in list(mapping.items()):
@@ -139,6 +148,7 @@ class UnitOfWork:
         resolved_id = tx_id if tx_id is not None else next(_unit_of_work_counter)
         self._native = NativeUnitOfWorkScope(resolved_id)
         self._session = session
+        self._savepoints: list[_SavepointSnapshot] = []
         self._snapshots: dict[str, _Snapshot] = {}
         self._relationship_snapshots: dict[str, list[Any]] = {}
         self._initial_snapshot: _Snapshot | None = (
@@ -190,8 +200,14 @@ class UnitOfWork:
         """
         self._native.savepoint(name)
         if self._session is not None:
-            self._snapshots[name] = self._capture_snapshot()
-            self._relationship_snapshots[name] = self._session._pending_relationship_snapshot()
+            self._savepoints.append(
+                _SavepointSnapshot(
+                    name=name,
+                    snapshot=self._capture_snapshot(),
+                    relationship_snapshot=self._session._pending_relationship_snapshot(),
+                )
+            )
+            self._sync_snapshot_views()
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Rolls back the active unit of work state to a named savepoint.
@@ -203,12 +219,29 @@ class UnitOfWork:
             ValueError: If the savepoint does not exist or the unit of work is inactive.
         """
         self._native.rollback_to_savepoint(name)
-        snapshot = self._snapshots.get(name)
-        if snapshot is not None:
-            self._restore_snapshot(snapshot)
-        relationship_snapshot = self._relationship_snapshots.get(name)
-        if relationship_snapshot is not None and self._session is not None:
-            self._session._restore_pending_relationships(relationship_snapshot)
+        if self._session is not None:
+            pos = self._last_savepoint_index(name)
+            if pos is not None:
+                entry = self._savepoints[pos]
+                self._restore_snapshot(entry.snapshot)
+                self._session._restore_pending_relationships(entry.relationship_snapshot)
+                del self._savepoints[pos + 1 :]
+                self._sync_snapshot_views()
+
+    def _last_savepoint_index(self, name: str) -> int | None:
+        """Returns the most recent ordered savepoint occurrence for ``name``."""
+        for index in range(len(self._savepoints) - 1, -1, -1):
+            if self._savepoints[index].name == name:
+                return index
+        return None
+
+    def _sync_snapshot_views(self) -> None:
+        """Mirrors the ordered savepoint stack into the name-keyed snapshot views."""
+        self._snapshots.clear()
+        self._relationship_snapshots.clear()
+        for entry in self._savepoints:
+            self._snapshots[entry.name] = entry.snapshot
+            self._relationship_snapshots[entry.name] = entry.relationship_snapshot
 
     def release_savepoint(self, name: str) -> None:
         """Releases a named savepoint from the unit of work.
@@ -220,8 +253,11 @@ class UnitOfWork:
             ValueError: If the savepoint does not exist or the unit of work is inactive.
         """
         self._native.release_savepoint(name)
-        self._snapshots.pop(name, None)
-        self._relationship_snapshots.pop(name, None)
+        if self._session is not None:
+            pos = self._last_savepoint_index(name)
+            if pos is not None:
+                self._savepoints.pop(pos)
+                self._sync_snapshot_views()
 
     def commit(self) -> None:
         """Commits the unit of work, keeping entity state pending for `session.flush()`.
@@ -230,6 +266,7 @@ class UnitOfWork:
             ValueError: If the unit of work is not active.
         """
         self._native.commit()
+        self._savepoints.clear()
         self._snapshots.clear()
         self._relationship_snapshots.clear()
         self._initial_snapshot = None
@@ -246,6 +283,7 @@ class UnitOfWork:
             self._restore_snapshot(self._initial_snapshot)
         if self._initial_relationships is not None and self._session is not None:
             self._session._restore_pending_relationships(self._initial_relationships)
+        self._savepoints.clear()
         self._snapshots.clear()
         self._relationship_snapshots.clear()
         self._initial_snapshot = None
@@ -286,9 +324,9 @@ class UnitOfWork:
             self._initial_snapshot[id(entity)] = self._capture_entity(
                 entity, include_loaded_relationships=False
             )
-        for snapshot in self._snapshots.values():
-            if id(entity) not in snapshot:
-                snapshot[id(entity)] = self._capture_entity(
+        for entry in self._savepoints:
+            if id(entity) not in entry.snapshot:
+                entry.snapshot[id(entity)] = self._capture_entity(
                     entity, include_loaded_relationships=False
                 )
 

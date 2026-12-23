@@ -1408,14 +1408,24 @@ def _invalidate_caches_for_group(
             )
 
 
+def _remove_executed_group(
+    operations: list[_PendingRelationship], group: list[_PendingRelationship]
+) -> None:
+    """Removes successfully executed operations so a retry does not repeat them."""
+    executed = {id(operation) for operation in group}
+    operations[:] = [operation for operation in operations if id(operation) not in executed]
+
+
 def flush_pending_relationships(session: Any, operations: list[_PendingRelationship]) -> list[Any]:
     """Executes staged relationship operations and returns execution results.
 
     Operations on the same source, descriptor, target model and properties are
     coalesced into one batched statement; everything else runs individually.
+    Each successful group is removed from ``operations`` so a retry after a
+    partial failure does not recreate edges that already committed.
     """
     results: list[Any] = []
-    for group in _group_operations(operations):
+    for group in _group_operations(list(operations)):
         if len(group) > 1:
             query = _relationship_query_for_operation(group[0], use_batch=True)
             target_keys = [_relationship_key(op.target)[1] for op in group]
@@ -1425,6 +1435,7 @@ def flush_pending_relationships(session: Any, operations: list[_PendingRelations
             query = _relationship_query_for_operation(group[0], use_batch=False)
             results.append(session.execute(query))
         _invalidate_caches_for_group(group, session=session)
+        _remove_executed_group(operations, group)
     return results
 
 
@@ -1433,7 +1444,7 @@ async def async_flush_pending_relationships(
 ) -> list[Any]:
     """Asynchronously executes staged relationship operations."""
     results: list[Any] = []
-    for group in _group_operations(operations):
+    for group in _group_operations(list(operations)):
         if len(group) > 1:
             query = _relationship_query_for_operation(group[0], use_batch=True)
             target_keys = [_relationship_key(op.target)[1] for op in group]
@@ -1443,4 +1454,5 @@ async def async_flush_pending_relationships(
             query = _relationship_query_for_operation(group[0], use_batch=False)
             results.append(await session.execute(query))
         _invalidate_caches_for_group(group, session=session)
+        _remove_executed_group(operations, group)
     return results

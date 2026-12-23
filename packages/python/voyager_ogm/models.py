@@ -12,6 +12,7 @@ import datetime
 import difflib
 import inspect
 import logging
+import math
 import re
 import sys
 import threading
@@ -802,6 +803,19 @@ class Mapped(Generic[_T]):
                     value,
                     f"{_format_model_prop(owner, prop_name)}: value {value!r} is not numeric",
                 )
+            if isinstance(value, float) and math.isnan(value):
+                c_name = (
+                    "ge"
+                    if self.ge is not None
+                    else ("gt" if self.gt is not None else ("le" if self.le is not None else "lt"))
+                )
+                raise FieldConstraintError(
+                    owner,
+                    prop_name,
+                    c_name,
+                    value,
+                    f"{_format_model_prop(owner, prop_name)}: NaN value {value!r} is not allowed for numeric {c_name} constraint",
+                )
             if self.ge is not None and value < self.ge:
                 raise FieldConstraintError(
                     owner,
@@ -873,6 +887,26 @@ class Mapped(Generic[_T]):
                     "choices",
                     value,
                     f"{_format_model_prop(owner, prop_name)}: value {value!r} is not in choices {list(self.choices)!r}",
+                )
+
+        # bool is a subclass of int in Python; reject it for int/float fields.
+        if isinstance(value, bool):
+            base_types = _extract_base_types(self.type_annotation)
+            if (
+                base_types
+                and not any(issubclass(t, bool) for t in base_types if isinstance(t, type))
+                and any(issubclass(t, (int, float)) for t in base_types if isinstance(t, type))
+            ):
+                expected = ", ".join(sorted(t.__name__ for t in base_types if isinstance(t, type)))
+                raise SchemaValidationError(
+                    f"{_format_model_prop(owner, prop_name)}: bool value {value!r} is not valid for field type {expected}",
+                    code="SCHEMA_VALIDATION_ERROR",
+                    context={
+                        "model": getattr(owner, "__name__", str(owner)),
+                        "field": prop_name,
+                        "expected_type": expected,
+                        "actual_type": "bool",
+                    },
                 )
 
     @property
@@ -2901,6 +2935,15 @@ class Node:
         if name.startswith("_"):
             super().__setattr__(name, value)
         else:
+            descriptor = inspect.getattr_static(type(self), name, None)
+            if isinstance(descriptor, property):
+                setter = descriptor.fset
+                if setter is None:
+                    raise AttributeError(
+                        f"property '{name}' of '{type(self).__name__}' object has no setter"
+                    )
+                setter(self, value)
+                return
             if not hasattr(self, "_values"):
                 self._values = {}
             if not hasattr(self, "_dirty_fields"):
@@ -2909,6 +2952,22 @@ class Node:
                 self._defaulted_fields = set()
             if hasattr(self, "_schema_fields") and name in self._schema_fields:
                 field_desc = self._schema_fields[name]
+                if field_desc.primary_key and (
+                    getattr(self, "_loaded_labels", None) is not None
+                    or getattr(self, "_raw_id", None) is not None
+                    or getattr(self, "_element_id", None) is not None
+                ):
+                    current = self._values.get(name)
+                    if value != current:
+                        raise SchemaValidationError(
+                            f"Cannot change primary key '{name}' on loaded {type(self).__name__}",
+                            code="SCHEMA_VALIDATION_ERROR",
+                            context={
+                                "model": type(self).__name__,
+                                "field": name,
+                                "current": repr(current),
+                            },
+                        )
                 value = _hydrate_field_value(field_desc, value)
                 field_desc.validate_value(value, self.__class__)
             self._values[name] = value
@@ -3392,6 +3451,15 @@ class Relationship:
         if name.startswith("_"):
             super().__setattr__(name, value)
         else:
+            descriptor = inspect.getattr_static(type(self), name, None)
+            if isinstance(descriptor, property):
+                setter = descriptor.fset
+                if setter is None:
+                    raise AttributeError(
+                        f"property '{name}' of '{type(self).__name__}' object has no setter"
+                    )
+                setter(self, value)
+                return
             if not hasattr(self, "_values"):
                 self._values = {}
             if not hasattr(self, "_dirty_fields"):
@@ -3416,6 +3484,22 @@ class Relationship:
                     )
             if hasattr(self, "_schema_fields") and name in self._schema_fields:
                 field_desc = self._schema_fields[name]
+                if field_desc.primary_key and (
+                    getattr(self, "_is_hydrated", False)
+                    or getattr(self, "_raw_id", None) is not None
+                    or getattr(self, "_element_id", None) is not None
+                ):
+                    current = self._values.get(name)
+                    if value != current:
+                        raise SchemaValidationError(
+                            f"Cannot change primary key '{name}' on loaded {type(self).__name__}",
+                            code="SCHEMA_VALIDATION_ERROR",
+                            context={
+                                "model": type(self).__name__,
+                                "field": name,
+                                "current": repr(current),
+                            },
+                        )
                 value = _hydrate_field_value(field_desc, value)
                 field_desc.validate_value(value, self.__class__)
             self._values[name] = value

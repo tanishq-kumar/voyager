@@ -155,6 +155,19 @@ def _check_no_active_transaction(session: Any) -> None:
         )
 
 
+def _prepare_bridge_transaction_error(
+    session: Any,
+    bridge: Any,
+    exc: Exception,
+    statement: str | None = None,
+) -> Any:
+    """Classifies a bridge transaction exception through the parent session."""
+    prepare = getattr(session, "_prepare_fallback_bridge_error", None)
+    if callable(prepare):
+        return prepare(bridge, exc, statement)
+    return None
+
+
 class TransactionSavepoint:
     """Context manager for a real database savepoint.
 
@@ -289,6 +302,24 @@ class Transaction:
                 if not callable(begin):
                     raise _begin_error(self._session, route, bridge)
                 engine = _bridge_engine_name(bridge)
+
+                def _begin_bridge() -> Any:
+                    return call_with_supported_options(
+                        begin,
+                        engine=engine,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                    )
+
+                wrapper = getattr(self._session, "_call_wrapped_fallback", None)
+
+                def _invoke_begin() -> Any:
+                    if callable(wrapper):
+                        return wrapper(bridge, _begin_bridge)
+                    return _begin_bridge()
+
                 if is_single_bridge:
                     with self._session._bridge_tx_lock:
                         owner = self._session._bridge_tx_owner
@@ -297,24 +328,10 @@ class Transaction:
                                 "Session bridge connection is currently held by an active transaction in another thread or task",
                                 backend="bridge",
                             )
-                        self._driver_tx = call_with_supported_options(
-                            begin,
-                            engine=engine,
-                            database=db,
-                            timeout=to,
-                            tx_metadata=meta,
-                            bookmarks=bms,
-                        )
+                        self._driver_tx = _invoke_begin()
                         self._session._bridge_tx_owner = self
                 else:
-                    self._driver_tx = call_with_supported_options(
-                        begin,
-                        engine=engine,
-                        database=db,
-                        timeout=to,
-                        tx_metadata=meta,
-                        bookmarks=bms,
-                    )
+                    self._driver_tx = _invoke_begin()
 
             self._route = route
             self._unit_of_work = UnitOfWork(session=self._session)
@@ -608,6 +625,15 @@ class Transaction:
                 else None
             ),
             hidden_columns=hidden_columns,
+            wrap_error=(
+                lambda exc: (
+                    _prepare_bridge_transaction_error(
+                        self._session, self._driver_tx, exc, statement
+                    )
+                    if self.backend == "bridge"
+                    else None
+                )
+            ),
         )
         self._session._begin_stream()
         track = getattr(self._session, "_track_stream", None)
@@ -818,7 +844,10 @@ class Transaction:
         with self._lock:
             self._ensure_can_execute()
             if self.backend == "bridge":
-                return self._call_bridge_tx(lambda: self._driver_tx.execute_bulk(plan))
+                return self._call_bridge_tx(
+                    lambda: self._driver_tx.execute_bulk(plan),
+                    statement=getattr(plan, "statement", None),
+                )
 
             start_time = time.perf_counter()
             total_batches = 0
@@ -855,14 +884,14 @@ class Transaction:
         if self.backend == "native":
             self._driver_tx.commit_sync()
         else:
-            self._driver_tx.commit()
+            self._call_bridge_tx(lambda: self._driver_tx.commit())
 
     def _rollback_driver(self) -> None:
         """Rolls back on the selected backend's synchronous API."""
         if self.backend == "native":
             self._driver_tx.rollback_sync()
         else:
-            self._driver_tx.rollback()
+            self._call_bridge_tx(lambda: self._driver_tx.rollback())
 
     def commit(self) -> None:
         """Commits the database transaction and the paired unit of work."""
@@ -916,7 +945,7 @@ class Transaction:
             if self.backend == "native":
                 self._driver_tx.savepoint_sync(name)
             else:
-                self._driver_tx.savepoint(name)
+                self._call_bridge_tx(lambda: self._driver_tx.savepoint(name))
             if self._unit_of_work is not None:
                 self._unit_of_work.create_savepoint(name)
 
@@ -929,7 +958,7 @@ class Transaction:
             if self.backend == "native":
                 self._driver_tx.rollback_to_savepoint_sync(name)
             else:
-                self._driver_tx.rollback_to_savepoint(name)
+                self._call_bridge_tx(lambda: self._driver_tx.rollback_to_savepoint(name))
             if self._unit_of_work is not None:
                 self._unit_of_work.rollback_to_savepoint(name)
 
@@ -942,7 +971,7 @@ class Transaction:
             if self.backend == "native":
                 self._driver_tx.release_savepoint_sync(name)
             else:
-                self._driver_tx.release_savepoint(name)
+                self._call_bridge_tx(lambda: self._driver_tx.release_savepoint(name))
             if self._unit_of_work is not None:
                 self._unit_of_work.release_savepoint(name)
 
@@ -1124,6 +1153,27 @@ class AsyncTransaction:
                 and callable(getattr(self._session, "_is_single_connection_bridge", None))
                 and self._session._is_single_connection_bridge(bridge)
             )
+
+            async def _begin_bridge_call() -> Any:
+                result = call_with_supported_options(
+                    begin,
+                    engine=engine,
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                )
+                if inspect.isawaitable(result):
+                    return await result
+                return result
+
+            wrapper = getattr(self._session, "_acall_wrapped_fallback", None)
+
+            async def _invoke_bridge_begin() -> Any:
+                if callable(wrapper):
+                    return await wrapper(bridge, _begin_bridge_call)
+                return await _begin_bridge_call()
+
             if is_single_bridge:
                 with self._session._bridge_tx_lock:
                     owner = self._session._bridge_tx_owner
@@ -1134,14 +1184,7 @@ class AsyncTransaction:
                         )
                     self._session._bridge_tx_owner = self
                 try:
-                    self._driver_tx = await call_with_supported_options(
-                        begin,
-                        engine=engine,
-                        database=db,
-                        timeout=to,
-                        tx_metadata=meta,
-                        bookmarks=bms,
-                    )
+                    self._driver_tx = await _invoke_bridge_begin()
                 except BaseException:
                     with self._session._bridge_tx_lock:
                         if self._session._bridge_tx_owner is self:
@@ -1151,14 +1194,7 @@ class AsyncTransaction:
                 if route == "native":
                     self._driver_tx = await (begin(**opt_kwargs) if opt_kwargs else begin())
                 else:
-                    self._driver_tx = await call_with_supported_options(
-                        begin,
-                        engine=engine,
-                        database=db,
-                        timeout=to,
-                        tx_metadata=meta,
-                        bookmarks=bms,
-                    )
+                    self._driver_tx = await _invoke_bridge_begin()
 
             self._route = route
             self._unit_of_work = UnitOfWork(session=self._session)
@@ -1445,6 +1481,13 @@ class AsyncTransaction:
             ),
             on_finish=_after,
             hidden_columns=hidden_cols,
+            wrap_error=(
+                lambda exc: (
+                    _prepare_bridge_transaction_error(session, self._driver_tx, exc, stmt)
+                    if self.backend == "bridge"
+                    else None
+                )
+            ),
         )
         stream_holder.append(stream)
         track = getattr(session, "_track_stream", None)
@@ -1509,7 +1552,8 @@ class AsyncTransaction:
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
                     in_transaction=True,
-                )
+                ),
+                statement=statement,
             )
 
         stream_obj = AsyncResultStream(
@@ -1527,13 +1571,22 @@ class AsyncTransaction:
             ),
             on_finish=after_hook,
             hidden_columns=hidden_columns,
+            wrap_error=(
+                lambda exc: (
+                    _prepare_bridge_transaction_error(
+                        self._session, self._driver_tx, exc, statement
+                    )
+                    if self.backend == "bridge"
+                    else None
+                )
+            ),
         )
         track = getattr(self._session, "_track_stream", None)
         if callable(track):
             track(stream_obj)
         return stream_obj
 
-    async def _acall_bridge_tx(self, fn: Callable[[], Any]) -> Any:
+    async def _acall_bridge_tx(self, fn: Callable[[], Any], *, statement: str | None = None) -> Any:
         """Awaits a bridge transaction call through the parent session's error boundary."""
         wrapper = getattr(self._session, "_acall_wrapped_fallback", None)
         if callable(wrapper):
@@ -1544,7 +1597,7 @@ class AsyncTransaction:
                     return await result
                 return result
 
-            return await wrapper(self._driver_tx, _invoke)
+            return await wrapper(self._driver_tx, _invoke, statement=statement)
         result = fn()
         if inspect.isawaitable(result):
             return await result
@@ -1586,7 +1639,8 @@ class AsyncTransaction:
                         tx_metadata=tx_metadata,
                         bookmarks=bookmarks,
                         in_transaction=True,
-                    )
+                    ),
+                    statement=statement,
                 )
             except asyncio.CancelledError:
                 self._release()
@@ -1644,7 +1698,8 @@ class AsyncTransaction:
                             tx_metadata=tx_metadata,
                             bookmarks=bookmarks,
                             in_transaction=True,
-                        )
+                        ),
+                        statement=statement,
                     )
                 arrow_execute = resolve_own_bridge_method(self._driver_tx, "execute_to_arrow")
                 if arrow_execute is not None:
@@ -1659,7 +1714,8 @@ class AsyncTransaction:
                             tx_metadata=tx_metadata,
                             bookmarks=bookmarks,
                             in_transaction=True,
-                        )
+                        ),
+                        statement=statement,
                     )
                     return _arrow_table_to_polars(table, hidden_columns)
                 result = await self._acall_bridge_tx(
@@ -1673,7 +1729,8 @@ class AsyncTransaction:
                         tx_metadata=tx_metadata,
                         bookmarks=bookmarks,
                         in_transaction=True,
-                    )
+                    ),
+                    statement=statement,
                 )
                 return _arrow_table_to_polars(_tx_records_to_arrow(result, columns), hidden_columns)
             except asyncio.CancelledError:
@@ -1729,7 +1786,8 @@ class AsyncTransaction:
                             tx_metadata=tx_metadata,
                             bookmarks=bookmarks,
                             in_transaction=True,
-                        )
+                        ),
+                        statement=statement,
                     )
                 result = await self._acall_bridge_tx(
                     lambda: call_with_supported_options(
@@ -1742,7 +1800,8 @@ class AsyncTransaction:
                         tx_metadata=tx_metadata,
                         bookmarks=bookmarks,
                         in_transaction=True,
-                    )
+                    ),
+                    statement=statement,
                 )
                 return _tx_records_to_arrow(result, columns)
             except asyncio.CancelledError:
@@ -1755,7 +1814,10 @@ class AsyncTransaction:
             self._ensure_can_execute()
             try:
                 if self.backend == "bridge":
-                    return await self._acall_bridge_tx(lambda: self._driver_tx.execute_bulk(plan))
+                    return await self._acall_bridge_tx(
+                        lambda: self._driver_tx.execute_bulk(plan),
+                        statement=getattr(plan, "statement", None),
+                    )
 
                 start_time = time.perf_counter()
                 total_batches = 0
@@ -1793,6 +1855,20 @@ class AsyncTransaction:
                 if getattr(self._session, "_bridge_tx_owner", None) is self:
                     self._session._bridge_tx_owner = None
 
+    async def _commit_driver(self) -> None:
+        """Commits on the selected backend's asynchronous API."""
+        if self.backend == "native":
+            await self._driver_tx.commit()
+        else:
+            await self._acall_bridge_tx(lambda: self._driver_tx.commit())
+
+    async def _rollback_driver(self) -> None:
+        """Rolls back on the selected backend's asynchronous API."""
+        if self.backend == "native":
+            await self._driver_tx.rollback()
+        else:
+            await self._acall_bridge_tx(lambda: self._driver_tx.rollback())
+
     async def commit(self) -> None:
         """Commits the database transaction and the paired unit of work."""
         try:
@@ -1801,20 +1877,20 @@ class AsyncTransaction:
                     # Fail closed, but still end the server-side transaction so the
                     # connection (especially psycopg after INERROR) is reusable.
                     try:
-                        await self._driver_tx.rollback()
+                        await self._rollback_driver()
                     except BaseException:
                         pass
                     raise _transaction_error(_ABORTED_MESSAGE, backend=self._route)
                 self._ensure_can_execute()
                 try:
-                    await self._driver_tx.commit()
+                    await self._commit_driver()
                 except asyncio.CancelledError:
                     raise
                 except BaseException:
                     # Best-effort rollback so a failed commit cannot leave an open
                     # server transaction behind. Never mask the original error.
                     try:
-                        await self._driver_tx.rollback()
+                        await self._rollback_driver()
                     except BaseException:
                         pass
                     raise
@@ -1829,7 +1905,7 @@ class AsyncTransaction:
             async with self._lock:
                 try:
                     self._ensure_can_rollback()
-                    await self._driver_tx.rollback()
+                    await self._rollback_driver()
                 finally:
                     if self._unit_of_work is not None:
                         self._unit_of_work.rollback()
@@ -1846,7 +1922,10 @@ class AsyncTransaction:
             self._ensure_can_execute()
             if not self.supports_savepoints:
                 raise _savepoint_error(self._driver_tx)
-            await self._driver_tx.savepoint(name)
+            if self.backend == "native":
+                await self._driver_tx.savepoint(name)
+            else:
+                await self._acall_bridge_tx(lambda: self._driver_tx.savepoint(name))
             if self._unit_of_work is not None:
                 self._unit_of_work.create_savepoint(name)
 
@@ -1856,7 +1935,10 @@ class AsyncTransaction:
             self._ensure_can_rollback()
             if not self.supports_savepoints:
                 raise _savepoint_error(self._driver_tx)
-            await self._driver_tx.rollback_to_savepoint(name)
+            if self.backend == "native":
+                await self._driver_tx.rollback_to_savepoint(name)
+            else:
+                await self._acall_bridge_tx(lambda: self._driver_tx.rollback_to_savepoint(name))
             if self._unit_of_work is not None:
                 self._unit_of_work.rollback_to_savepoint(name)
 
@@ -1866,7 +1948,10 @@ class AsyncTransaction:
             self._ensure_can_execute()
             if not self.supports_savepoints:
                 raise _savepoint_error(self._driver_tx)
-            await self._driver_tx.release_savepoint(name)
+            if self.backend == "native":
+                await self._driver_tx.release_savepoint(name)
+            else:
+                await self._acall_bridge_tx(lambda: self._driver_tx.release_savepoint(name))
             if self._unit_of_work is not None:
                 self._unit_of_work.release_savepoint(name)
 

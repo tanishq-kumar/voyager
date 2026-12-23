@@ -274,10 +274,12 @@ async def test_async_session_stream_bridge_error_does_not_trip_native_circuit() 
 
     session = AsyncSession(_AsyncBridge(), backend="bridge")
     try:
-        with pytest.raises(ConnectionError, match="bridge stream dropped"):
+        with pytest.raises(VoyagerError, match="bridge stream dropped") as exc_info:
             async with session.stream("RETURN 1") as stream:
                 async for _ in stream:
                     pass
+        assert exc_info.value.code == "CONNECTION_FAILED"
+        assert isinstance(exc_info.value.__cause__, ConnectionError)
         assert session.circuit_router.state == "closed"
         assert session.consecutive_native_failures == 0
     finally:

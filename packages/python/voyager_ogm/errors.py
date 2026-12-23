@@ -170,6 +170,26 @@ class FieldConstraintError(SchemaValidationError, ValueError):
         )
 
 
+_ERROR_CLASS_BY_CODE: dict[str, type[VoyagerError]] = {
+    "TRANSACTION_ERROR": VoyagerTransactionError,
+    "READ_ONLY_VIOLATION": ReadOnlyViolation,
+    "INVALID_SCHEMA": SchemaValidationError,
+    "SCHEMA_VALIDATION_ERROR": SchemaValidationError,
+    "AMBIGUOUS_MODEL": AmbiguousModelError,
+    "INVALID_INPUT": VoyagerInputValueError,
+}
+
+
+def _error_class_for_code(code: str) -> type[VoyagerError]:
+    """Returns the Python exception subclass raised for a diagnostic code.
+
+    Shared by ``wrap_driver_error`` (bridge path) and the Rust PyO3 error
+    boundary (native path) so both backends raise the same subclass for every
+    code.
+    """
+    return _ERROR_CLASS_BY_CODE.get(code, VoyagerError)
+
+
 class VoyagerWarning(UserWarning):
     """Base class for all coded Voyager OGM warnings."""
 
@@ -1016,11 +1036,8 @@ def wrap_driver_error(
         raw_summary, _ = _safe_exc_str(exc)
         summary = redact_fn(raw_summary)
     formatted = format_diagnostic(code, summary, cause=cause, fix=fix) if code else summary
-    err: VoyagerError
-    if code == "READ_ONLY_VIOLATION":
-        err = ReadOnlyViolation(formatted, code=code, context=ctx, docs_url=None)
-    else:
-        err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
+    err_class = _error_class_for_code(code)
+    err: VoyagerError = err_class(formatted, code=code, context=ctx, docs_url=None)
     resolved_statement, hint, position = _error_statement_hint_position(exc, statement)
     err.statement = redact_fn(resolved_statement) if resolved_statement is not None else None
     err.hint = redact_fn(hint) if hint is not None else None
