@@ -1092,7 +1092,7 @@
       ]
     },
     "JsonValue": {
-      "description": "Any JSON value, used by the ['lit', value] payload.",
+      "description": "Any JSON value, used by the ['lit', value] payload. Non-finite floats are encoded as the one-key sentinel object {\"$voyager_float\": \"NaN\" | \"Infinity\" | \"-Infinity\"}; the sole-key map shape with key $voyager_float is reserved, and exporting a literal map whose only key is $voyager_float (whatever its value, including nested inside a list or map) is refused with INVALID_INPUT.",
       "oneOf": [
         { "type": "null" },
         { "type": "boolean" },

@@ -48,11 +48,9 @@
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) SET p += $__v0 RETURN p.name $$, %s) AS (\"name\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) SET p += {`age`: $__v0} RETURN p.name $$, %s) AS (\"name\" agtype)",
       "parameters": {
-        "__v0": {
-          "age": 30
-        }
+        "__v0": 30
       }
     },
     "iso_gql": {

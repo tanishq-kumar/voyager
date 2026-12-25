@@ -43,6 +43,18 @@ pub enum SpecValue {
     Object(Vec<(String, SpecValue)>),
 }
 
+fn non_finite_float_token(value: f64) -> Option<&'static str> {
+    if value.is_finite() {
+        None
+    } else if value.is_nan() {
+        Some("NaN")
+    } else if value.is_sign_negative() {
+        Some("-Infinity")
+    } else {
+        Some("Infinity")
+    }
+}
+
 impl SpecValue {
     /// Converts this value into a `serde_json::Value`.
     ///
@@ -54,9 +66,20 @@ impl SpecValue {
             Self::Null => serde_json::Value::Null,
             Self::Bool(value) => serde_json::Value::Bool(*value),
             Self::Int(value) => serde_json::Value::Number((*value).into()),
-            Self::Float(value) => serde_json::Number::from_f64(*value)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
+            Self::Float(value) => {
+                if let Some(token) = non_finite_float_token(*value) {
+                    let mut map = serde_json::Map::with_capacity(1);
+                    map.insert(
+                        "$voyager_float".to_string(),
+                        serde_json::Value::String(token.to_string()),
+                    );
+                    serde_json::Value::Object(map)
+                } else {
+                    serde_json::Number::from_f64(*value)
+                        .map(serde_json::Value::Number)
+                        .unwrap_or(serde_json::Value::Null)
+                }
+            }
             Self::String(value) => serde_json::Value::String(value.clone()),
             Self::Array(items) => {
                 serde_json::Value::Array(items.iter().map(Self::to_json_value).collect())
@@ -87,7 +110,15 @@ impl serde::Serialize for SpecValue {
             Self::Null => serializer.serialize_none(),
             Self::Bool(value) => serializer.serialize_bool(*value),
             Self::Int(value) => serializer.serialize_i64(*value),
-            Self::Float(value) => serializer.serialize_f64(*value),
+            Self::Float(value) => {
+                if let Some(token) = non_finite_float_token(*value) {
+                    let mut map = serializer.serialize_map(Some(1))?;
+                    map.serialize_entry("$voyager_float", token)?;
+                    map.end()
+                } else {
+                    serializer.serialize_f64(*value)
+                }
+            }
             Self::String(value) => serializer.serialize_str(value),
             Self::Array(items) => items.serialize(serializer),
             Self::Object(members) => {
@@ -112,6 +143,9 @@ pub enum SpecExportError {
     },
     /// The AST is structurally invalid or empty.
     Invalid(String),
+    /// The exported document contains a value that cannot be represented without
+    /// ambiguity in Query Spec v1.
+    InvalidInput(String),
 }
 
 impl SpecExportError {
@@ -120,6 +154,7 @@ impl SpecExportError {
         match self {
             Self::Unsupported { .. } => crate::error::ErrorCode::UnsupportedFeature,
             Self::Invalid(_) => crate::error::ErrorCode::InvalidClause,
+            Self::InvalidInput(_) => crate::error::ErrorCode::InvalidInput,
         }
     }
 }
@@ -131,7 +166,7 @@ impl fmt::Display for SpecExportError {
                 f,
                 "Query Spec v1 cannot represent {construct} without changing the query"
             ),
-            Self::Invalid(message) => write!(f, "{message}"),
+            Self::Invalid(message) | Self::InvalidInput(message) => write!(f, "{message}"),
         }
     }
 }
@@ -149,6 +184,10 @@ fn unsupported(construct: impl Into<String>) -> SpecExportError {
 
 fn invalid(message: impl Into<String>) -> SpecExportError {
     SpecExportError::Invalid(message.into())
+}
+
+fn invalid_input(message: impl Into<String>) -> SpecExportError {
+    SpecExportError::InvalidInput(message.into())
 }
 
 fn node(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResult<&AstNode> {
@@ -261,12 +300,19 @@ fn literal_json_value(value: &LiteralValue) -> SpecExportResult<SpecValue> {
                 .map(literal_json_value)
                 .collect::<SpecExportResult<Vec<_>>>()?,
         )),
-        LiteralValue::Map(entries) => Ok(SpecValue::Object(
-            entries
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), literal_json_value(value)?)))
-                .collect::<SpecExportResult<Vec<_>>>()?,
-        )),
+        LiteralValue::Map(entries) => {
+            if entries.len() == 1 && entries[0].0 == "$voyager_float" {
+                return Err(invalid_input(
+                    "Query Spec v1 reserves the literal map key `$voyager_float` for non-finite float sentinels; a literal map whose only key is `$voyager_float` cannot be exported; rename the key or add another key",
+                ));
+            }
+            Ok(SpecValue::Object(
+                entries
+                    .iter()
+                    .map(|(key, value)| Ok((key.clone(), literal_json_value(value)?)))
+                    .collect::<SpecExportResult<Vec<_>>>()?,
+            ))
+        }
         LiteralValue::Date(value)
         | LiteralValue::DateTime(value)
         | LiteralValue::LocalDateTime(value)

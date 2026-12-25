@@ -7,6 +7,8 @@ arithmetic calculations, functions, conditional CASE WHEN expressions, and compr
 from __future__ import annotations
 
 import datetime
+import math
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Union, cast, overload
@@ -48,6 +50,48 @@ def _reject_aggregation(value: Any) -> None:
     """Raises when an aggregation is placed in a non-projection expression."""
     if getattr(value, "_is_aggregation", False):
         raise VoyagerError(AGGREGATION_CONTEXT_MESSAGE, code="INVALID_CLAUSE")
+
+
+def _encode_spec_non_finite(value: Any) -> Any:
+    """Recursively encodes non-finite floats as Query Spec sentinel objects."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            token = "NaN"
+        elif value < 0:
+            token = "-Infinity"
+        else:
+            token = "Infinity"
+        return {"$voyager_float": token}
+    if isinstance(value, tuple):
+        return tuple(_encode_spec_non_finite(item) for item in value)
+    if isinstance(value, list):
+        return [_encode_spec_non_finite(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _encode_spec_non_finite(item) for key, item in value.items()}
+    return value
+
+
+_RESERVED_FLOAT_KEY_MESSAGE = (
+    "Query Spec v1 reserves the literal map key `$voyager_float` for non-finite float "
+    "sentinels; a literal map whose only key is `$voyager_float` cannot be exported; "
+    "rename the key or add another key"
+)
+
+_spec_export_state = threading.local()
+
+
+def _reject_reserved_float_key(value: Any) -> None:
+    """Raises when an exported literal contains the reserved sole-key map shape."""
+    if isinstance(value, dict) and len(value) == 1 and next(iter(value)) == "$voyager_float":
+        from voyager_ogm.errors import VoyagerInputValueError
+
+        raise VoyagerInputValueError(_RESERVED_FLOAT_KEY_MESSAGE)
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_reserved_float_key(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _reject_reserved_float_key(item)
 
 
 def _map_value_expression(value: Any) -> _ExpressionBase:
@@ -105,11 +149,26 @@ class _ExpressionBase:
         raise NotImplementedError
 
     def to_spec_dict(self) -> dict[str, Any]:
-        """Converts this expression into a versioned AST spec dictionary."""
+        """Converts this expression into a versioned AST spec dictionary.
+
+        Non-finite float literals are encoded as
+        ``{"$voyager_float": "NaN" | "Infinity" | "-Infinity"}`` sentinel
+        objects so the dictionary is strict JSON when dumped with
+        ``allow_nan=False``. A literal map or expression map whose only key is
+        the reserved ``$voyager_float`` key (including nested inside a list,
+        map or expression) raises ``VoyagerInputValueError`` with code
+        ``INVALID_INPUT``.
+        """
+        previous = getattr(_spec_export_state, "active", False)
+        _spec_export_state.active = True
+        try:
+            spec = self.to_spec()
+        finally:
+            _spec_export_state.active = previous
         return {
             "spec_version": SPEC_VERSION,
             "spec_revision": SPEC_REVISION,
-            "expr": self.to_spec(),
+            "expr": _encode_spec_non_finite(spec),
         }
 
     def as_(self, alias: str) -> AliasedExpr:
@@ -781,9 +840,20 @@ class LiteralExpr(Expression):
                     self._native_expr = None
 
     def to_spec(self) -> tuple[str, Any]:
-        """Converts this literal value into an AST spec descriptor tuple."""
+        """Converts this literal value into an AST spec descriptor tuple.
+
+        During query construction this returns the raw Python value, including
+        non-finite floats and ordinary maps whose only key happens to be
+        ``$voyager_float``. Only when called inside :meth:`to_spec_dict` (an
+        export context) is a literal map whose only key is the reserved
+        ``$voyager_float`` key refused with ``INVALID_INPUT``; the sentinel
+        encoding itself is applied by :meth:`_ExpressionBase.to_spec_dict` and
+        the native exporters.
+        """
         if self._typed_spec is not None:
             return self._typed_spec
+        if getattr(_spec_export_state, "active", False):
+            _reject_reserved_float_key(self.value)
         return ("lit", self.value)
 
     def __repr__(self) -> str:
@@ -853,7 +923,21 @@ class MapLiteralExpr(Expression):
             self.entries.append((key, expression))
 
     def to_spec(self) -> tuple[str, list[tuple[str, object]]]:
-        """Converts this map literal into an AST spec descriptor tuple."""
+        """Converts this map literal into an AST spec descriptor tuple.
+
+        In an export context (:meth:`to_spec_dict`), a map expression whose only
+        key is the reserved ``$voyager_float`` key is refused with the same
+        ``INVALID_INPUT`` error as a literal map; query construction returns
+        the raw entries.
+        """
+        if (
+            getattr(_spec_export_state, "active", False)
+            and len(self.entries) == 1
+            and self.entries[0][0] == "$voyager_float"
+        ):
+            from voyager_ogm.errors import VoyagerInputValueError
+
+            raise VoyagerInputValueError(_RESERVED_FLOAT_KEY_MESSAGE)
         return ("map", [(key, value.to_spec()) for key, value in self.entries])
 
     def __repr__(self) -> str:
