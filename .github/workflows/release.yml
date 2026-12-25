@@ -410,7 +410,9 @@ jobs:
           # One binary: `voy` is a relative symlink, which tar keeps as a link.
           ln -s voyager "${STAGE}/voy"
           cp LICENSE-MIT LICENSE-APACHE "${STAGE}/"
-          cp crates/voyager-cli/README.md "${STAGE}/README.md"
+          python3 scripts/pin_cli_readme_links.py \
+            --repo "${GITHUB_REPOSITORY}" --tag "${GITHUB_REF_NAME}" \
+            --readme crates/voyager-cli/README.md --output "${STAGE}/README.md"
           tar -C stage -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
 
       - name: Package CLI Archive (Windows)
@@ -429,7 +431,8 @@ jobs:
           # One binary: zip has no symlinks, so `voy` is a shim that runs the
           # voyager.exe next to it with the same arguments and exit code.
           Set-Content -Path "$stage\voy.cmd" -Value "@`"%~dp0voyager.exe`" %*`r`n" -NoNewline -Encoding ascii
-          Copy-Item "crates\voyager-cli\README.md" -Destination "$stage\README.md"
+          python scripts/pin_cli_readme_links.py --repo "$env:GITHUB_REPOSITORY" --tag "$env:GITHUB_REF_NAME" --readme "crates\voyager-cli\README.md" --output "$stage\README.md"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to pin CLI README links" }
           Compress-Archive -Path $stage -DestinationPath "dist\$pkgDir.zip" -Force
 
       - name: Upload CLI Archive Artifact
@@ -598,26 +601,21 @@ jobs:
         shell: python
         run: |
           import os
-          import pathlib
-          import re
+          import subprocess
           import sys
 
-          repo = os.environ["GITHUB_REPOSITORY"]
-          tag = os.environ["GITHUB_REF_NAME"]
-          base = "crates/voyager-cli/docs/"
-          raw = f"https://raw.githubusercontent.com/{repo}/{tag}/{base}"
-          blob = f"https://github.com/{repo}/blob/{tag}/{base}"
-
-          readme = pathlib.Path("crates/voyager-cli/README.md")
-          text = readme.read_text(encoding="utf-8")
-          # Images first (served raw), then every other docs/ link (rendered pages).
-          text, images = re.subn(r"(!\[[^\]]*\]\()docs/", rf"\1{raw}", text)
-          text, links = re.subn(r"(\]\()docs/", rf"\1{blob}", text)
-          leftover = re.findall(r"\]\(\.?/?docs/", text)
-          if leftover:
-              sys.exit(f"ERROR: {len(leftover)} relative docs/ link(s) left in {readme}")
-          readme.write_text(text, encoding="utf-8")
-          print(f"Pinned {images} image(s) and {links} link(s) in {readme} to {tag}.")
+          raise SystemExit(
+              subprocess.call(
+                  [
+                      sys.executable,
+                      "scripts/pin_cli_readme_links.py",
+                      "--repo",
+                      os.environ["GITHUB_REPOSITORY"],
+                      "--tag",
+                      os.environ["GITHUB_REF_NAME"],
+                  ]
+              )
+          )
 
       - name: Build CLI Wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -866,6 +864,11 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
+      - name: Pin CLI README Links to the Release Tag
+        run: |
+          python3 scripts/pin_cli_readme_links.py \
+            --repo "${GITHUB_REPOSITORY}" --tag "${GITHUB_REF_NAME}"
+
       - name: Publish Crates in Dependency Order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -901,7 +904,30 @@ jobs:
               continue
             fi
             echo "Publishing ${crate} ${VERSION}..."
-            cargo publish -p "${crate}" --locked
+            if [[ "${crate}" == "voyager-cli" ]]; then
+              # The README rewrite above updates a tracked file in this checkout.
+              # --allow-dirty is only safe while that README is the sole dirty path.
+              expected_status=" M crates/voyager-cli/README.md"
+              status="$(git status --porcelain)"
+              unexpected=""
+              if [[ -n "${status}" ]]; then
+                unexpected="$(printf '%s\n' "${status}" | grep -Fvx "${expected_status}" || true)"
+              fi
+              if [[ -n "${status}" && "${status}" != "${expected_status}" ]] || [[ -n "${unexpected}" ]]; then
+                echo "::error::Refusing to publish voyager-cli with unexpected working tree changes." >&2
+                if [[ -n "${unexpected}" ]]; then
+                  echo "Unexpected modified or untracked paths:" >&2
+                  printf '%s\n' "${unexpected}" >&2
+                else
+                  echo "Expected only '${expected_status}', got:" >&2
+                  printf '%s\n' "${status}" >&2
+                fi
+                exit 1
+              fi
+              cargo publish -p "${crate}" --locked --allow-dirty
+            else
+              cargo publish -p "${crate}" --locked
+            fi
             # Dependent crates need the newly published version in the index.
             wait_for_crate "${crate}"
           done
