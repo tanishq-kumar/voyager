@@ -16,12 +16,9 @@ use crate::bolt::{
 use crate::engine::{QueryResult, QuerySummary, ResultMode};
 use crate::error::{NetError, Result};
 use crate::redis::resp::RespValue;
-use crate::value::DurationParts;
-use crate::value::Point2D;
-use crate::value::Point3D;
 use crate::value::arrow::values_to_record_batch;
 use crate::value::result::{ResultMap, ResultNode, ResultPath, ResultRelationship, ResultValue};
-use crate::value::{days_to_ymd, ymd_to_days};
+use crate::value::{DurationParts, Point2D, Point3D, days_to_ymd, ymd_to_days};
 
 /// Parsed execution statistics from FalkorDB query execution.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1015,6 +1012,7 @@ fn decode_compact_edge(val: &RespValue, schema: &FalkorGraphSchema) -> Result<Bo
 }
 
 /// Decodes one compact FalkorDB `[scalar_type, value]` cell into a [`BoltValue`].
+#[inline]
 pub fn decode_compact_cell(cell: &RespValue, schema: &FalkorGraphSchema) -> Result<BoltValue> {
     let Some(pair) = cell.as_array() else {
         return Ok(resp_to_bolt_value(cell));
@@ -1612,6 +1610,7 @@ fn decode_compact_typed_value_to_result(
 
 /// Decodes one compact FalkorDB `[scalar_type, value]` cell directly into [`ResultValue`],
 /// avoiding the intermediate [`BoltValue`] enum allocation.
+#[inline]
 pub(crate) fn decode_compact_cell_to_result(
     cell: &RespValue,
     schema: &FalkorGraphSchema,

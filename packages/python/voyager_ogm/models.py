@@ -52,6 +52,7 @@ from voyager_ogm.expressions import (
     PropExpr,
     _ExpressionBase,
     _MapValue,
+    _validate_utf8_string,
     to_expression,
 )
 from voyager_ogm.relationships import (
@@ -1417,6 +1418,8 @@ class BoundField(_BoundFieldBase, Generic[_T]):
 
     def to_spec(self) -> tuple[str, str, str]:
         """Returns the AST property specification tuple `('prop', var, prop)`."""
+        _validate_utf8_string(self.target_alias, "Bound field target")
+        _validate_utf8_string(self.field_name, "Bound field property")
         return ("prop", self.target_alias, self.field_name)
 
     def __hash__(self) -> int:
@@ -1758,6 +1761,9 @@ class PredicateExpr(BinaryExpr):
 
     def to_spec(self) -> tuple[str, str, Any, Any]:
         """Converts to native AST binary expression tuple."""
+        _validate_utf8_string(self.target, "Predicate target")
+        _validate_utf8_string(self.field, "Predicate property")
+        _validate_utf8_string(self.op, "Predicate operator")
         return (
             "bin",
             self.op,

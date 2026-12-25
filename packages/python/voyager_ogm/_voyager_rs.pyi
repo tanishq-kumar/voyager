@@ -722,11 +722,21 @@ class NativeClient:
         acquire_timeout: float | None = None,
     ) -> None: ...
     @staticmethod
+    def connect_with_graph_name(
+        uri: str,
+        graph_name: str,
+        min_idle: int = 1,
+        max_size: int = 10,
+        age: bool = False,
+        acquire_timeout: float | None = None,
+    ) -> NativeClient: ...
+    @staticmethod
     def connect_read_only(
         uri: str,
         max_size: int = 10,
         age: bool = False,
         acquire_timeout: float | None = None,
+        graph_name: str | None = None,
     ) -> NativeClient: ...
     @property
     def read_only(self) -> bool: ...

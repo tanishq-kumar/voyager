@@ -242,19 +242,6 @@ def _is_generic_json_field(field: Any) -> bool:
     )
 
 
-def _json_safe_value(value: Any) -> Any:
-    """Replaces non-finite floats with ``None`` so JSON output stays valid."""
-    import math
-
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {key: _json_safe_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe_value(item) for item in value]
-    return value
-
-
 def _widen_column_to_json_utf8(
     col: Any,
     actual_field: Any,
@@ -277,10 +264,11 @@ def _widen_column_to_json_utf8(
             continue
         encoded.append(
             json.dumps(
-                _json_safe_value(value),
+                value,
                 default=json_default,
                 ensure_ascii=False,
                 separators=(",", ":"),
+                allow_nan=True,
             )
         )
     return pa.array(encoded, type=pa.string())

@@ -132,7 +132,7 @@ def test_pg_jsonb_plain_string_text_and_json_marker(pg19_connections: Any) -> No
         assert cur.fetchone()[0] == "hello"
 
 
-@pytest.mark.parametrize("value", [[], [1, 2], [{}], {"k": [1]}])
+@pytest.mark.parametrize("value", [[], [1, 2], [{}], {"k": [1]}, "text"])
 def test_pg_json_wrapper_matches_psycopg_without_cast(pg19_connections: Any, value: Any) -> None:
     conn, bridge, native = pg19_connections
     from psycopg.types.json import Jsonb
@@ -143,6 +143,20 @@ def test_pg_json_wrapper_matches_psycopg_without_cast(pg19_connections: Any, val
 
     native_value = native.execute("SELECT $v AS v", {"v": Json(value)}).first()["v"]
     bridge_value = bridge.execute("SELECT $v AS v", {"v": Json(value)}).first()["v"]
+    assert _same_value(native_value, expected)
+    assert _same_value(bridge_value, expected)
+
+
+def test_pg_json_wrapper_with_cast_matches_psycopg_for_text(pg19_connections: Any) -> None:
+    conn, bridge, native = pg19_connections
+    from psycopg.types.json import Jsonb
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT %s::jsonb AS v", (Jsonb("text"),))
+        expected = cur.fetchone()[0]
+
+    native_value = native.execute("SELECT $v::jsonb AS v", {"v": Json("text")}).first()["v"]
+    bridge_value = bridge.execute("SELECT $v::jsonb AS v", {"v": Json("text")}).first()["v"]
     assert _same_value(native_value, expected)
     assert _same_value(bridge_value, expected)
 

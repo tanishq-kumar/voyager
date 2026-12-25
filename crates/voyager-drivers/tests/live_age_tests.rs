@@ -133,8 +133,11 @@ async fn test_live_age_graph_lifecycle_and_cypher() {
     match parse_agtype(raw_vertex).unwrap() {
         AgeValue::Vertex(v) => {
             assert_eq!(v.label, "Person");
-            assert_eq!(v.properties.get("name").unwrap(), "Alice");
-            assert_eq!(v.properties.get("age").unwrap(), 30);
+            assert_eq!(
+                v.properties.get("name").unwrap(),
+                &AgeValue::String("Alice".to_string())
+            );
+            assert_eq!(v.properties.get("age").unwrap(), &AgeValue::Integer(30));
         }
         other => panic!("Expected AgeValue::Vertex for raw agtype, got {other:?}"),
     }

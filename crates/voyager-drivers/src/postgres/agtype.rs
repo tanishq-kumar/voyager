@@ -29,7 +29,7 @@ pub struct AgeVertex {
     /// Vertex label / type tag.
     pub label: String,
     /// Key-value vertex property map.
-    pub properties: HashMap<String, serde_json::Value>,
+    pub properties: HashMap<String, AgeValue>,
 }
 
 impl AgeVertex {
@@ -37,7 +37,7 @@ impl AgeVertex {
     pub fn to_bolt_node(&self) -> BoltNode {
         let mut props = HashMap::new();
         for (k, v) in &self.properties {
-            props.insert(k.clone(), from_json_to_bolt_value(v));
+            props.insert(k.clone(), age_value_to_bolt_value(v));
         }
         BoltNode {
             id: self.id,
@@ -60,7 +60,7 @@ pub struct AgeEdge {
     /// End (target) vertex 64-bit identifier.
     pub end_id: i64,
     /// Key-value edge property map.
-    pub properties: HashMap<String, serde_json::Value>,
+    pub properties: HashMap<String, AgeValue>,
 }
 
 impl AgeEdge {
@@ -68,7 +68,7 @@ impl AgeEdge {
     pub fn to_bolt_relationship(&self) -> BoltRelationship {
         let mut props = HashMap::new();
         for (k, v) in &self.properties {
-            props.insert(k.clone(), from_json_to_bolt_value(v));
+            props.insert(k.clone(), age_value_to_bolt_value(v));
         }
         BoltRelationship {
             id: self.id,
@@ -102,7 +102,7 @@ impl AgePath {
             .map(|e| {
                 let mut props = HashMap::new();
                 for (k, v) in &e.properties {
-                    props.insert(k.clone(), from_json_to_bolt_value(v));
+                    props.insert(k.clone(), age_value_to_bolt_value(v));
                 }
                 crate::bolt::BoltUnboundRelationship {
                     id: e.id,
@@ -123,30 +123,26 @@ impl AgePath {
     }
 }
 
-fn from_json_to_bolt_value(val: &serde_json::Value) -> BoltValue {
+fn age_value_to_bolt_value(val: &AgeValue) -> BoltValue {
     match val {
-        serde_json::Value::Null => BoltValue::Null,
-        serde_json::Value::Bool(b) => BoltValue::Boolean(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                BoltValue::Integer(i)
-            } else if let Some(f) = n.as_f64() {
-                BoltValue::Float(f)
-            } else {
-                BoltValue::String(n.to_string())
+        AgeValue::Null => BoltValue::Null,
+        AgeValue::Boolean(b) => BoltValue::Boolean(*b),
+        AgeValue::Integer(i) => BoltValue::Integer(*i),
+        AgeValue::Float(f) => BoltValue::Float(*f),
+        AgeValue::String(s) => BoltValue::String(s.clone()),
+        AgeValue::List(items) => {
+            BoltValue::List(items.iter().map(age_value_to_bolt_value).collect())
+        }
+        AgeValue::Map(map) => {
+            let mut out = HashMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), age_value_to_bolt_value(v));
             }
+            BoltValue::Map(out)
         }
-        serde_json::Value::String(s) => BoltValue::String(s.clone()),
-        serde_json::Value::Array(arr) => {
-            BoltValue::List(arr.iter().map(from_json_to_bolt_value).collect())
-        }
-        serde_json::Value::Object(obj) => {
-            let mut map = HashMap::new();
-            for (k, v) in obj {
-                map.insert(k.clone(), from_json_to_bolt_value(v));
-            }
-            BoltValue::Map(map)
-        }
+        AgeValue::Vertex(v) => BoltValue::Node(v.to_bolt_node()),
+        AgeValue::Edge(e) => BoltValue::Relationship(e.to_bolt_relationship()),
+        AgeValue::Path(p) => BoltValue::Path(p.to_bolt_path()),
     }
 }
 
@@ -228,6 +224,13 @@ pub fn clean_agtype_string(s: &str) -> String {
 /// "properties"}` and paths become `{"kind": "path", "nodes", "relationships",
 /// "sequence"}`. Lists and maps recurse, so a `collect(n)` list contains node
 /// maps and a plain map without an AGE annotation stays a map.
+///
+/// This helper returns a plain `serde_json::Value`, which cannot represent
+/// non-finite IEEE-754 floats; `NaN`, `Infinity` and `-Infinity` therefore
+/// become `serde_json::Value::Null` here. The session and Arrow/Polars result
+/// paths keep them typed through `AgeValue`/`ResultValue`, so callers that
+/// need those values should use the typed result path rather than this
+/// JSON-shape conversion.
 pub fn age_value_to_canonical_json(val: &AgeValue) -> serde_json::Value {
     match val {
         AgeValue::Null => serde_json::Value::Null,
@@ -255,7 +258,7 @@ pub fn age_value_to_canonical_json(val: &AgeValue) -> serde_json::Value {
                 serde_json::Value::Object(
                     v.properties
                         .iter()
-                        .map(|(k, value)| (k.clone(), value.clone()))
+                        .map(|(k, value)| (k.clone(), age_value_to_canonical_json(value)))
                         .collect(),
                 ),
             );
@@ -285,7 +288,7 @@ pub fn age_value_to_canonical_json(val: &AgeValue) -> serde_json::Value {
                 serde_json::Value::Object(
                     e.properties
                         .iter()
-                        .map(|(k, value)| (k.clone(), value.clone()))
+                        .map(|(k, value)| (k.clone(), age_value_to_canonical_json(value)))
                         .collect(),
                 ),
             );
@@ -329,14 +332,6 @@ pub fn age_value_to_canonical_json(val: &AgeValue) -> serde_json::Value {
             serde_json::Value::Object(obj)
         }
     }
-}
-
-fn age_map_to_json_map(map: HashMap<String, AgeValue>) -> HashMap<String, serde_json::Value> {
-    let mut out = HashMap::with_capacity(map.len());
-    for (k, v) in map {
-        out.insert(k, age_value_to_canonical_json(&v));
-    }
-    out
 }
 
 /// Maximum recursion depth allowed when parsing nested agtype or PostgreSQL array values.
@@ -513,7 +508,7 @@ impl<'a> AgtypeParser<'a> {
                 }
             };
             let properties = match map.remove("properties") {
-                Some(AgeValue::Map(props)) => age_map_to_json_map(props),
+                Some(AgeValue::Map(props)) => props,
                 _ => HashMap::new(),
             };
             Ok(AgeValue::Vertex(AgeVertex {
@@ -558,7 +553,7 @@ impl<'a> AgtypeParser<'a> {
                 }
             };
             let properties = match map.remove("properties") {
-                Some(AgeValue::Map(props)) => age_map_to_json_map(props),
+                Some(AgeValue::Map(props)) => props,
                 _ => HashMap::new(),
             };
             Ok(AgeValue::Edge(AgeEdge {
@@ -1558,34 +1553,6 @@ fn parse_pg_interval(raw: &str) -> Option<BoltDuration> {
     })
 }
 
-fn json_to_result_value(val: &serde_json::Value) -> ResultValue {
-    match val {
-        serde_json::Value::Null => ResultValue::Null,
-        serde_json::Value::Bool(b) => ResultValue::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                ResultValue::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                ResultValue::Float(f)
-            } else {
-                ResultValue::Str(n.to_string().into_boxed_str())
-            }
-        }
-        serde_json::Value::String(s) => ResultValue::Str(s.clone().into_boxed_str()),
-        serde_json::Value::Array(arr) => ResultValue::List(
-            arr.iter()
-                .map(json_to_result_value)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
-        serde_json::Value::Object(obj) => ResultValue::Map(
-            obj.iter()
-                .map(|(k, v)| (std::sync::Arc::from(k.as_str()), json_to_result_value(v)))
-                .collect(),
-        ),
-    }
-}
-
 fn hash_map_to_result_map<V>(
     map: HashMap<String, V>,
     mut convert: impl FnMut(V) -> ResultValue,
@@ -1608,7 +1575,7 @@ fn age_vertex_to_result_node(v: AgeVertex) -> ResultNode {
     } else {
         vec![std::sync::Arc::from(v.label)]
     };
-    let properties = hash_map_to_result_map(v.properties, |val| json_to_result_value(&val));
+    let properties = hash_map_to_result_map(v.properties, ResultValue::from);
     ResultNode {
         id: v.id,
         labels,
@@ -1618,7 +1585,7 @@ fn age_vertex_to_result_node(v: AgeVertex) -> ResultNode {
 }
 
 fn age_edge_to_result_rel(e: AgeEdge) -> ResultRelationship {
-    let properties = hash_map_to_result_map(e.properties, |val| json_to_result_value(&val));
+    let properties = hash_map_to_result_map(e.properties, ResultValue::from);
     ResultRelationship {
         id: e.id,
         start_node_id: e.start_id,

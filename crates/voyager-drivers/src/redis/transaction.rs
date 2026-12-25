@@ -127,6 +127,17 @@ fn render_json_cypher_literal(
     }
 }
 
+/// Appends a finite `f64` as a FalkorDB Cypher float literal.
+///
+/// Integral values keep a trailing `.0` so Cypher does not parse them as integers.
+fn push_falkor_float(out: &mut String, value: f64) {
+    let s = value.to_string();
+    out.push_str(&s);
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        out.push_str(".0");
+    }
+}
+
 /// Recursively renders a typed [`ParamValue`] as a Cypher literal for FalkorDB's `CYPHER name=value` prefix.
 ///
 /// Matches [`FalkorDBBridge`]'s `_adapt_falkordb_value` for temporal types (ISO strings) and
@@ -142,11 +153,7 @@ fn render_cypher_literal(val: &ParamValue, out: &mut String, depth: usize) -> Re
         ParamValue::Jsonb(inner) => render_cypher_literal(inner, out, depth + 1),
         ParamValue::Float(f) => {
             if f.is_finite() {
-                let s = f.to_string();
-                out.push_str(&s);
-                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                    out.push_str(".0");
-                }
+                push_falkor_float(out, *f);
                 Ok(())
             } else {
                 Err(NetError::ExecutionError(
@@ -218,9 +225,19 @@ fn render_cypher_literal(val: &ParamValue, out: &mut String, depth: usize) -> Re
                 ));
             }
             if *srid == 4326 {
-                out.push_str(&format!("{{latitude: {y}, longitude: {x}}}"));
+                out.push_str("{latitude: ");
+                push_falkor_float(out, *y);
+                out.push_str(", longitude: ");
+                push_falkor_float(out, *x);
+                out.push('}');
             } else {
-                out.push_str(&format!("{{srid: {srid}, x: {x}, y: {y}}}"));
+                out.push_str("{srid: ");
+                out.push_str(&srid.to_string());
+                out.push_str(", x: ");
+                push_falkor_float(out, *x);
+                out.push_str(", y: ");
+                push_falkor_float(out, *y);
+                out.push('}');
             }
             Ok(())
         }
@@ -231,9 +248,23 @@ fn render_cypher_literal(val: &ParamValue, out: &mut String, depth: usize) -> Re
                 ));
             }
             if *srid == 4979 {
-                out.push_str(&format!("{{latitude: {y}, longitude: {x}, height: {z}}}"));
+                out.push_str("{latitude: ");
+                push_falkor_float(out, *y);
+                out.push_str(", longitude: ");
+                push_falkor_float(out, *x);
+                out.push_str(", height: ");
+                push_falkor_float(out, *z);
+                out.push('}');
             } else {
-                out.push_str(&format!("{{srid: {srid}, x: {x}, y: {y}, z: {z}}}"));
+                out.push_str("{srid: ");
+                out.push_str(&srid.to_string());
+                out.push_str(", x: ");
+                push_falkor_float(out, *x);
+                out.push_str(", y: ");
+                push_falkor_float(out, *y);
+                out.push_str(", z: ");
+                push_falkor_float(out, *z);
+                out.push('}');
             }
             Ok(())
         }

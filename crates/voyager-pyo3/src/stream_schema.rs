@@ -124,6 +124,43 @@ fn format_decimal128_str(val: i128, scale: i8) -> String {
     }
 }
 
+const STREAM_JSON_NAN_SENTINEL: &str = "\u{0}voyager:json:nan";
+const STREAM_JSON_INF_SENTINEL: &str = "\u{0}voyager:json:infinity";
+const STREAM_JSON_NEG_INF_SENTINEL: &str = "\u{0}voyager:json:-infinity";
+
+fn nonfinite_json_value(value: f64) -> serde_json::Value {
+    if value.is_nan() {
+        serde_json::Value::String(STREAM_JSON_NAN_SENTINEL.to_string())
+    } else if value.is_sign_positive() {
+        serde_json::Value::String(STREAM_JSON_INF_SENTINEL.to_string())
+    } else {
+        serde_json::Value::String(STREAM_JSON_NEG_INF_SENTINEL.to_string())
+    }
+}
+
+fn normalize_stream_json_numbers(buf: &[u8]) -> String {
+    const NEEDLES: [(&[u8], &[u8]); 3] = [
+        (br#""\u0000voyager:json:nan""#, b"NaN"),
+        (br#""\u0000voyager:json:-infinity""#, b"-Infinity"),
+        (br#""\u0000voyager:json:infinity""#, b"Infinity"),
+    ];
+    let mut out = Vec::with_capacity(buf.len());
+    let mut index = 0;
+    while index < buf.len() {
+        if let Some((needle, replacement)) = NEEDLES
+            .iter()
+            .find(|(needle, _)| buf[index..].starts_with(needle))
+        {
+            out.extend_from_slice(replacement);
+            index += needle.len();
+            continue;
+        }
+        out.push(buf[index]);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| "null".to_string())
+}
+
 fn arrow_cell_to_json(
     array: &dyn Array,
     field: &Field,
@@ -166,13 +203,13 @@ fn arrow_cell_to_json(
             let v = array.as_primitive::<Float32Type>().value(row) as f64;
             Ok(serde_json::Number::from_f64(v)
                 .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null))
+                .unwrap_or_else(|| nonfinite_json_value(v)))
         }
         DataType::Float64 => {
             let v = array.as_primitive::<Float64Type>().value(row);
             Ok(serde_json::Number::from_f64(v)
                 .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null))
+                .unwrap_or_else(|| nonfinite_json_value(v)))
         }
         DataType::Utf8 => {
             let s = array.as_string::<i32>().value(row);
@@ -409,8 +446,8 @@ fn widen_column_to_json_utf8(
                 format!("JSON serialization failed: {e}"),
             )
         })?;
-        let s = std::str::from_utf8(&buf).unwrap_or("null");
-        builder.append_value(s);
+        let s = normalize_stream_json_numbers(&buf);
+        builder.append_value(&s);
     }
     Ok(Arc::new(builder.finish()))
 }
@@ -828,5 +865,28 @@ mod tests {
         )
         .unwrap();
         assert!(reconcile_batch_to_schema(&bool_chunk, &int_schema).is_err());
+    }
+
+    #[test]
+    fn json_widening_writes_nonfinite_float_tokens() {
+        let actual_field = Field::new("v", DataType::Float64, true);
+        let locked_field = Field::new("v", DataType::Utf8, true).with_metadata({
+            let mut meta = HashMap::new();
+            meta.insert(
+                VOYAGER_META_ENCODING.to_string(),
+                META_ENCODING_JSON.to_string(),
+            );
+            meta
+        });
+        let array = Float64Array::from(vec![
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ]);
+        let widened = widen_column_to_json_utf8(&array, &actual_field, &locked_field, 3).unwrap();
+        let out = widened.as_string::<i32>();
+        assert_eq!(out.value(0), "NaN");
+        assert_eq!(out.value(1), "Infinity");
+        assert_eq!(out.value(2), "-Infinity");
     }
 }

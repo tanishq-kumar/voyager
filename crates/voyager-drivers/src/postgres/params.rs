@@ -237,6 +237,8 @@ fn bind_value(value: &ParamValue, force_json: bool) -> Result<BoundParameter> {
     if let ParamValue::Jsonb(inner) = value {
         return Ok((Some(json_param_text(inner)?), parameter_oids::JSONB));
     }
+    let force_json =
+        force_json && !matches!(value, ParamValue::Json(Value::Null | Value::String(_)));
     if force_json || value_requires_json(value) {
         return Ok((Some(json_param_text(value)?), parameter_oids::JSONB));
     }
@@ -449,6 +451,108 @@ fn rewrite_age_parameter_placeholders(query: &str, tokens: &[Token]) -> String {
 
 /// A bound value and its chosen PostgreSQL type OID (`0` means untyped).
 type BoundParameter = (Option<Vec<u8>>, i32);
+
+/// Reconstructs a rewritten statement together with a boundary map back to the
+/// original character offsets. `replacements` must be sorted by byte span.
+fn rewrite_with_char_map(
+    original: &str,
+    replacements: &[(usize, usize, String)],
+) -> Option<(String, Vec<u64>)> {
+    let mut out = String::with_capacity(original.len());
+    let mut boundary: Vec<u64> = vec![0];
+    let mut orig_char = 0u64;
+    let mut last_byte = 0usize;
+    for (start, end, replacement) in replacements {
+        let unchanged = original.get(last_byte..*start)?;
+        let unchanged_chars = unchanged.chars().count() as u64;
+        out.push_str(unchanged);
+        for offset in 1..=unchanged_chars {
+            boundary.push(orig_char + offset);
+        }
+        orig_char += unchanged_chars;
+        let replacement_span = original.get(*start..*end)?;
+        let span_chars = replacement_span.chars().count() as u64;
+        let start_orig = orig_char;
+        let end_orig = start_orig + span_chars;
+        let replacement_chars = replacement.chars().count() as u64;
+        out.push_str(replacement);
+        for _ in 1..replacement_chars {
+            boundary.push(start_orig);
+        }
+        boundary.push(end_orig);
+        orig_char = end_orig;
+        last_byte = *end;
+    }
+    let tail = original.get(last_byte..)?;
+    let tail_chars = tail.chars().count() as u64;
+    out.push_str(tail);
+    for offset in 1..=tail_chars {
+        boundary.push(orig_char + offset);
+    }
+    Some((out, boundary))
+}
+
+/// Maps a character offset reported by PostgreSQL for a rewritten statement back
+/// to the caller's original SQL (accounting for placeholder rewrites), or returns
+/// `None` when the mapping cannot be established exactly.
+pub(crate) fn remap_offset_to_original(
+    original: &str,
+    rewritten: &str,
+    offset_chars: u64,
+    standard_conforming_strings: bool,
+) -> Option<u64> {
+    if original == rewritten {
+        return (offset_chars <= original.chars().count() as u64).then_some(offset_chars);
+    }
+    let dialect = DialectConfig::sql_postgres_age(standard_conforming_strings);
+    let tokens: Vec<Token> = Lexer::new(original, dialect).non_trivia().collect();
+
+    let mut named_indices: HashMap<&str, usize> = HashMap::new();
+    let mut named_replacements = Vec::new();
+    for token in &tokens {
+        if token.kind != TokenKind::NamedParam {
+            continue;
+        }
+        let name_start = token.span.start as usize + 1;
+        let name = original.get(name_start..token.span.end as usize)?;
+        let index = match named_indices.get(name) {
+            Some(index) => *index,
+            None => {
+                let next = named_indices.len() + 1;
+                named_indices.insert(name, next);
+                next
+            }
+        };
+        named_replacements.push((
+            token.span.start as usize,
+            token.span.end as usize,
+            format!("${index}"),
+        ));
+    }
+    if let Some((expected, boundary)) = rewrite_with_char_map(original, &named_replacements)
+        && expected == rewritten
+    {
+        return boundary.get(offset_chars as usize).copied();
+    }
+
+    let age_replacements: Vec<(usize, usize, String)> = tokens
+        .iter()
+        .filter(|token| token.kind == TokenKind::AgeParamPlaceholder)
+        .map(|token| {
+            (
+                token.span.start as usize,
+                token.span.end as usize,
+                "$1".to_string(),
+            )
+        })
+        .collect();
+    if let Some((expected, boundary)) = rewrite_with_char_map(original, &age_replacements)
+        && expected == rewritten
+    {
+        return boundary.get(offset_chars as usize).copied();
+    }
+    None
+}
 
 /// Rewrites named `$name` placeholders to positional `$1`, `$2`, ... values.
 ///
@@ -1417,6 +1521,44 @@ mod tests {
                 Some(b"[{}]".to_vec()),
                 Some(b"[[]]".to_vec()),
             ]
+        );
+    }
+
+    #[test]
+    fn explicit_json_cast_keeps_null_and_plain_strings_scalar() {
+        let prepared = prepare_postgres_statement(
+            "SELECT $p::jsonb IS NULL, $s::jsonb, $m::jsonb",
+            &HashMap::from([
+                ("p".to_string(), ParamValue::Json(Value::Null)),
+                ("s".to_string(), ParamValue::from("hello")),
+                ("m".to_string(), ParamValue::from("{\"a\":1}")),
+            ]),
+        )
+        .expect("prepare should succeed");
+        assert_eq!(prepared.parameter_oids, vec![0, 0, 0]);
+        assert_eq!(
+            prepared.parameter_values,
+            vec![None, Some(b"hello".to_vec()), Some(b"{\"a\":1}".to_vec())]
+        );
+
+        let wrapped = prepare_postgres_statement(
+            "SELECT $p::jsonb IS NULL, $s::jsonb",
+            &HashMap::from([
+                (
+                    "p".to_string(),
+                    ParamValue::Jsonb(Box::new(ParamValue::Json(Value::Null))),
+                ),
+                (
+                    "s".to_string(),
+                    ParamValue::Jsonb(Box::new(ParamValue::from("hello"))),
+                ),
+            ]),
+        )
+        .expect("prepare should succeed");
+        assert_eq!(wrapped.parameter_oids, vec![3802, 3802]);
+        assert_eq!(
+            wrapped.parameter_values,
+            vec![Some(b"null".to_vec()), Some(br#""hello""#.to_vec())]
         );
     }
 
@@ -2526,6 +2668,132 @@ mod tests {
                 prepare_postgres_statement(query, &param_map).expect("prepare should succeed");
             assert_eq!(&prepared.statement, expected, "query: {query}");
         }
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use super::remap_offset_to_original;
+    use crate::engine::NotificationPosition;
+    use crate::error::DatabaseErrorDetails;
+
+    fn char_offset(text: &str, needle: &str) -> u64 {
+        text[..text.find(needle).expect("needle present")]
+            .chars()
+            .count() as u64
+    }
+
+    #[test]
+    fn remap_named_placeholder_offsets_after_long_names() {
+        let original = "SELECT $very_long_parameter_name + 1";
+        let rewritten = "SELECT $1 + 1";
+        let rewritten_offset = rewritten.chars().position(|c| c == '+').unwrap() as u64;
+        let original_offset = original.chars().position(|c| c == '+').unwrap() as u64;
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, rewritten_offset, true),
+            Some(original_offset)
+        );
+        let before = rewritten.chars().position(|c| c == '$').unwrap() as u64;
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, before, true),
+            Some(original.chars().position(|c| c == '$').unwrap() as u64)
+        );
+    }
+
+    #[test]
+    fn remap_repeated_and_multibyte_placeholder_offsets() {
+        let original = "SELECT 'é', $long_name, $long_name, $other + 2";
+        let rewritten = "SELECT 'é', $1, $1, $2 + 2";
+        let rewritten_offset = rewritten.chars().position(|c| c == '+').unwrap() as u64;
+        let original_offset = original.chars().position(|c| c == '+').unwrap() as u64;
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, rewritten_offset, true),
+            Some(original_offset)
+        );
+        let inside = rewritten.chars().position(|c| c == '2').unwrap() as u64;
+        let original_chars: Vec<char> = original.chars().collect();
+        let needle: Vec<char> = "$other".chars().collect();
+        let original_inside = original_chars
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+            .unwrap() as u64;
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, inside, true),
+            Some(original_inside)
+        );
+    }
+
+    #[test]
+    fn remap_age_percent_placeholder_offsets() {
+        let original = "SELECT * FROM cypher('g', $$ RETURN $p $$, %s) AS (v agtype) WHERE 1 = 1";
+        let rewritten = "SELECT * FROM cypher('g', $$ RETURN $p $$, $1) AS (v agtype) WHERE 1 = 1";
+        let rewritten_offset = rewritten.chars().position(|c| c == 'W').unwrap() as u64;
+        let original_offset = original.chars().position(|c| c == 'W').unwrap() as u64;
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, rewritten_offset, true),
+            Some(original_offset)
+        );
+    }
+
+    #[test]
+    fn remap_refuses_unmatched_rewrite() {
+        assert_eq!(
+            remap_offset_to_original("SELECT $long_name", "SELECT $9", 8, true),
+            None
+        );
+    }
+
+    #[test]
+    fn remap_offsets_at_and_past_the_end() {
+        let original = "SELECT $very_long_parameter_name + 1";
+        let rewritten = "SELECT $1 + 1";
+        let rewritten_chars = rewritten.chars().count() as u64;
+        let original_chars = original.chars().count() as u64;
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, 0, true),
+            Some(0)
+        );
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, rewritten_chars, true),
+            Some(original_chars)
+        );
+        assert_eq!(
+            remap_offset_to_original(original, rewritten, rewritten_chars + 1, true),
+            None
+        );
+
+        let same = "SELECT 1";
+        let same_chars = same.chars().count() as u64;
+        assert_eq!(remap_offset_to_original(same, same, 0, true), Some(0));
+        assert_eq!(
+            remap_offset_to_original(same, same, same_chars, true),
+            Some(same_chars)
+        );
+        assert_eq!(
+            remap_offset_to_original(same, same, same_chars + 1, true),
+            None
+        );
+    }
+
+    #[test]
+    fn remap_multiline_offset_keeps_line_and_column() {
+        let original = "SELECT $very_long_parameter_name,\n       $second_parameter_name\nFROM t\nWHERE bad = $third";
+        let rewritten = "SELECT $1,\n       $2\nFROM t\nWHERE bad = $3";
+        let rewritten_offset = char_offset(rewritten, "bad");
+        let original_offset = char_offset(original, "bad");
+        let mapped =
+            remap_offset_to_original(original, rewritten, rewritten_offset, true).expect("mapped");
+        assert_eq!(mapped, original_offset);
+        let details = DatabaseErrorDetails::new("syntax error")
+            .with_statement(original)
+            .with_position(NotificationPosition {
+                offset: Some(mapped),
+                line: None,
+                column: None,
+            });
+        let position = details.position.expect("position");
+        assert_eq!(position.line, Some(4));
+        assert_eq!(position.column, Some(7));
     }
 }
 
