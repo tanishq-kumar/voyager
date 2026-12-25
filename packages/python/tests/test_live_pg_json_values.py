@@ -90,7 +90,6 @@ def pg19_connections() -> Any:
         [[]],
         [1, 2],
         [1, {"k": 2}],
-        "text",
         3,
         True,
     ],
@@ -107,6 +106,30 @@ def test_pg_jsonb_parameter_matches_psycopg(pg19_connections: Any, value: Any) -
     bridge_value = bridge.execute("SELECT $v::jsonb AS v", {"v": value}).first()["v"]
     assert _same_value(native_value, expected)
     assert _same_value(bridge_value, expected)
+
+
+def test_pg_jsonb_plain_string_text_and_json_marker(pg19_connections: Any) -> None:
+    """A plain string under ::jsonb is raw JSON text; Json(...) sends a JSON string."""
+    conn, bridge, _native = pg19_connections
+    from psycopg.types.json import Jsonb
+
+    with pytest.raises(Exception) as official_exc:
+        with conn.cursor() as cur:
+            cur.execute("SELECT %s::jsonb AS v", ("hello",))
+            cur.fetchone()
+    server_message = str(official_exc.value).splitlines()[0]
+    with pytest.raises(Exception) as bridge_exc:
+        bridge.execute("SELECT $v::jsonb AS v", {"v": "hello"}).first()
+    assert server_message in str(bridge_exc.value)
+
+    assert bridge.execute("SELECT $v::jsonb AS v", {"v": Json("hello")}).first()["v"] == "hello"
+    assert _same_value(
+        bridge.execute("SELECT $v::jsonb AS v", {"v": '"hello"'}).first()["v"],
+        "hello",
+    )
+    with conn.cursor() as cur:
+        cur.execute("SELECT %s::jsonb AS v", (Jsonb("hello"),))
+        assert cur.fetchone()[0] == "hello"
 
 
 @pytest.mark.parametrize("value", [[], [1, 2], [{}], {"k": [1]}])

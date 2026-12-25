@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
-from voyager_ogm.models import Node
+from voyager_ogm.models import Node, get_primary_key_field
 from voyager_ogm.query import CompiledQuery, Query
 from voyager_ogm.session import AsyncSession, Session
 
@@ -330,12 +330,22 @@ class HybridSession:
         target_key = key_field
         if not target_key:
             fields = getattr(node_model, "_schema_fields", {})
-            if "id" in fields:
-                target_key = "id"
-            elif fields:
-                target_key = next(iter(fields.keys()))
-            else:
-                target_key = "id"
+            target_key = get_primary_key_field(node_model)
+            if not target_key:
+                if "id" in fields:
+                    target_key = "id"
+                elif fields:
+                    declared = next(
+                        (
+                            attr
+                            for attr, field in fields.items()
+                            if getattr(field, "primary_key", False)
+                        ),
+                        None,
+                    )
+                    target_key = declared or next(iter(fields.keys()))
+                else:
+                    target_key = "id"
 
         if key_mapping:
             renamed_records = []

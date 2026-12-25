@@ -532,24 +532,6 @@
   },
   {
     "engine": "falkordb",
-    "backend": "bridge",
-    "path": "*",
-    "value_kind": "duration",
-    "category": "limitation",
-    "reason": "Voyager folds Duration months into days differently from official FalkorDB ISO expression round-trip.",
-    "match": "Duration"
-  },
-  {
-    "engine": "falkordb",
-    "backend": "native",
-    "path": "*",
-    "value_kind": "duration",
-    "category": "limitation",
-    "reason": "Voyager folds Duration months into days differently from official FalkorDB ISO expression round-trip.",
-    "match": "Duration"
-  },
-  {
-    "engine": "falkordb",
     "backend": "native_arrow",
     "path": "*",
     "value_kind": "duration",

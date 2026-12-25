@@ -643,6 +643,23 @@ def _strat_datetime_naive(engine: str, _path: str) -> st.SearchStrategy[datetime
                 st.integers(0, 59),
             ),
         )
+    if engine == "memgraph":
+        # Memgraph closes the Bolt connection for pre-1970 naive datetimes with a
+        # non-midnight time component; keep old-date edges at midnight.
+        edges = st.sampled_from(
+            [
+                datetime.datetime(1, 1, 1, 0, 0, 0),
+                datetime.datetime(1600, 1, 1, 0, 0, 0),
+                datetime.datetime(1970, 1, 1, 0, 0, 0),
+                datetime.datetime(2024, 1, 2, 3, 4, 5, 123456),
+                datetime.datetime(2300, 6, 15, 18, 0, 0, 654321),
+                datetime.datetime(9999, 12, 31, 23, 59, 59, 999999),
+            ]
+        )
+        return st.one_of(
+            edges,
+            st.datetimes(min_value=datetime.datetime(1970, 1, 1)),
+        )
     edges = st.sampled_from(
         [
             datetime.datetime(1, 1, 1, 0, 0, 0),

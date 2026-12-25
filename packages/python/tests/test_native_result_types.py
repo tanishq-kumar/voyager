@@ -306,8 +306,9 @@ def test_convert_driver_value_relativedelta() -> None:
         0, 2, 3661, 0
     )
     assert convert_driver_value(relativedelta(years=1, months=2, days=3, hours=4)) == Duration(
-        0, 427, 14_400, 0
+        14, 3, 14_400, 0
     )
+    assert convert_driver_value(relativedelta(months=1, days=2)) == Duration(1, 2, 0, 0)
 
 
 def test_strip_falkordb_utc_recursive() -> None:

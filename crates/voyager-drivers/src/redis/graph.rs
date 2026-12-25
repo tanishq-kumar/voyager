@@ -21,6 +21,7 @@ use crate::value::Point2D;
 use crate::value::Point3D;
 use crate::value::arrow::values_to_record_batch;
 use crate::value::result::{ResultMap, ResultNode, ResultPath, ResultRelationship, ResultValue};
+use crate::value::{days_to_ymd, ymd_to_days};
 
 /// Parsed execution statistics from FalkorDB query execution.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1172,14 +1173,46 @@ pub fn decode_compact_cell(cell: &RespValue, schema: &FalkorGraphSchema) -> Resu
                     "Expected integer payload for FalkorDB DURATION cell (tag 16), got {val:?}"
                 ))
             })?;
-            // Euclidean split so negative totals match falkordb-py's timedelta
-            // normalisation (-93600 s -> -2 days + 79200 s).
-            let days = total_secs.div_euclid(86_400);
-            let secs = total_secs.rem_euclid(86_400);
-            Ok(BoltValue::Duration(BoltDuration::new(0, days, secs, 0)))
+            // Match the official FalkorDB client's relativedelta fields for both
+            // positive and negative totals (-93600 s -> -1 day, -2 hours).
+            let (months, days, secs) = duration_parts_from_total_seconds(total_secs);
+            Ok(BoltValue::Duration(BoltDuration::new(
+                months, days, secs, 0,
+            )))
         }
         _ => Ok(resp_to_bolt_value(val)),
     }
+}
+
+fn duration_parts_from_total_seconds(total_secs: i64) -> (i64, i64, i64) {
+    // Match the official FalkorDB client's relativedelta(timestamp, 1970-01-01)
+    // field decomposition: calendar months relative to January 1970, then signed
+    // days and signed sub-day seconds split toward zero.
+    let day_num = total_secs.div_euclid(86_400);
+    let (year, month, _) = days_to_ymd(day_num);
+    let mut months = (year as i64 - 1970) * 12 + (month as i64 - 1);
+    let month_start = |value: i64| -> i64 {
+        let cycles = value.div_euclid(12);
+        let m = value.rem_euclid(12) as u32 + 1;
+        let y = 1970i64
+            .saturating_add(cycles)
+            .clamp(i32::MIN as i64, i32::MAX as i64);
+        ymd_to_days(y as i32, m, 1)
+    };
+    let mut start_days = month_start(months);
+    if total_secs < 0 {
+        while total_secs > start_days.saturating_mul(86_400) {
+            months += 1;
+            start_days = month_start(months);
+        }
+    }
+    let delta_secs = total_secs.saturating_sub(start_days.saturating_mul(86_400));
+    let sign = if delta_secs < 0 { -1 } else { 1 };
+    let abs = delta_secs.unsigned_abs();
+    let days = (abs / 86_400) as i64 * sign;
+    let rem = abs % 86_400;
+    let subday_secs = (rem / 3_600 * 3_600 + rem % 3_600 / 60 * 60 + rem % 60) as i64 * sign;
+    (months, days, subday_secs)
 }
 
 fn result_map_number(value: &ResultValue) -> Option<f64> {
@@ -1565,10 +1598,9 @@ fn decode_compact_typed_value_to_result(
                     "Expected integer payload for FalkorDB DURATION cell (tag 16), got {val:?}"
                 ))
             })?;
-            let days = total_secs.div_euclid(86_400);
-            let secs = total_secs.rem_euclid(86_400);
+            let (months, days, secs) = duration_parts_from_total_seconds(total_secs);
             Ok(ResultValue::Duration(Box::new(DurationParts {
-                months: 0,
+                months,
                 days,
                 seconds: secs,
                 nanoseconds: 0,

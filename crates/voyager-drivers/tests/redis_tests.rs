@@ -858,7 +858,8 @@ fn test_format_cypher_typed_params_and_compact_temporal_decode() {
             .to_iso_string(),
         "P2DT1H1M1S"
     );
-    // Negative sub-day remainder: split like Python's timedelta (floor division).
+    // Negative sub-day remainder: split like the official relativedelta
+    // fields (-93600 s -> -1 day, -2 hours).
     let neg_dur_cell = RespValue::Array(Some(vec![
         RespValue::Integer(16),
         RespValue::Integer(-93_600),
@@ -869,7 +870,43 @@ fn test_format_cypher_typed_params_and_compact_temporal_decode() {
         .unwrap();
     assert_eq!(
         (neg.months, neg.days, neg.seconds, neg.nanoseconds),
-        (0, -2, 79_200, 0)
+        (0, -1, -7_200, 0)
+    );
+    // Negative month boundary: total seconds covering December 1969.
+    let neg_month_cell = RespValue::Array(Some(vec![
+        RespValue::Integer(16),
+        RespValue::Integer(-2_678_400),
+    ]));
+    let neg_month = *decode_compact_cell(&neg_month_cell, &schema)
+        .unwrap()
+        .as_duration()
+        .unwrap();
+    assert_eq!(
+        (
+            neg_month.months,
+            neg_month.days,
+            neg_month.seconds,
+            neg_month.nanoseconds,
+        ),
+        (-1, 0, 0, 0)
+    );
+    // Positive whole-month total: 1970-12-01 is 11 calendar months after epoch.
+    let month_cell = RespValue::Array(Some(vec![
+        RespValue::Integer(16),
+        RespValue::Integer(28_857_600),
+    ]));
+    let month_dur = *decode_compact_cell(&month_cell, &schema)
+        .unwrap()
+        .as_duration()
+        .unwrap();
+    assert_eq!(
+        (
+            month_dur.months,
+            month_dur.days,
+            month_dur.seconds,
+            month_dur.nanoseconds,
+        ),
+        (11, 0, 0, 0)
     );
 }
 

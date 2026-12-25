@@ -460,7 +460,7 @@ def test_falkordb_live_result_types_and_spurious_utc_fix() -> None:
         for col in n_row:
             _assert_same_type_and_value(n_row[col], b_row[col], f"falkordb.{col}")
         assert n_row["dt"].tzinfo is None and b_row["dt"].tzinfo is None
-        assert n_row["neg_dur"] == Duration(0, -2, 79_200, 0)
+        assert n_row["neg_dur"] == Duration(0, -1, -7_200, 0)
         df = native.execute_to_polars(
             "MATCH (n:ZzFkRes) RETURN n.d AS d, n.t AS t, n.dt AS dt, n.dur AS dur, n.dur_hms AS dur_hms"
         )

@@ -103,7 +103,10 @@ class _AgtypeParser:
         try:
             if "." in number_text or "e" in number_text.lower():
                 return float(number_text)
-            return int(number_text)
+            value = int(number_text)
+            if -(2**63) <= value <= 2**63 - 1:
+                return value
+            return float(number_text)
         except ValueError:
             return number_text
 
