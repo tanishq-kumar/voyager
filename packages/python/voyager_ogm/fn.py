@@ -216,8 +216,11 @@ def floor(expr: Any) -> FunctionExpr:
 def round_(expr: Any, precision: Any | None = None) -> FunctionExpr:
     """Emits `round(expr[, precision])`.
 
-    On SQL/PGQ and DuckPGQ a negative literal precision fails compilation with
-    `EMISSION_ERROR`, and a negative runtime precision raises a database error.
+    On FalkorDB, multi-argument `round(...)` calls fail compilation with
+    `UNSUPPORTED_FEATURE` because FalkorDB's `round()` accepts only one
+    argument. On SQL/PGQ and DuckPGQ a negative literal precision fails
+    compilation with `EMISSION_ERROR`, and a negative runtime precision raises
+    a database error.
     """
     args = [to_expression(expr)]
     if precision is not None:
@@ -449,6 +452,11 @@ def count(subquery_or_expr: Any) -> Expression:
     if _is_query_like(subquery_or_expr):
         return SubqueryExpr("count", subquery_or_expr)
     return FunctionExpr("count", [to_expression(subquery_or_expr)])
+
+
+def count_distinct(expr: Any) -> AggregationExpr:
+    """Emits the `COUNT(DISTINCT expr)` column aggregation in a projection."""
+    return AggregationExpr(to_expression(expr), func="count_distinct")
 
 
 def collect_distinct(expr: Any) -> AggregationExpr:

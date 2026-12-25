@@ -2725,7 +2725,22 @@ fn spec_value_to_py<'py>(py: Python<'py>, value: &SpecValue) -> PyResult<Bound<'
         SpecValue::Null => Ok(py.None().into_bound(py)),
         SpecValue::Bool(value) => Ok(value.into_pyobject(py)?.to_owned().into_any()),
         SpecValue::Int(value) => Ok(value.into_pyobject(py)?.to_owned().into_any()),
-        SpecValue::Float(value) => Ok(value.into_pyobject(py)?.to_owned().into_any()),
+        SpecValue::Float(value) => {
+            if value.is_finite() {
+                Ok(value.into_pyobject(py)?.to_owned().into_any())
+            } else {
+                let token = if value.is_nan() {
+                    "NaN"
+                } else if value.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                };
+                let dict = PyDict::new(py);
+                dict.set_item("$voyager_float", token)?;
+                Ok(dict.into_any())
+            }
+        }
         SpecValue::String(value) => Ok(value.into_pyobject(py)?.to_owned().into_any()),
         SpecValue::Array(items) => {
             let list = PyList::empty(py);
@@ -3896,7 +3911,10 @@ impl PyQueryBuilder {
     ///
     /// Equivalent constructs compile from the returned document exactly like the
     /// fluent query. A construct Query Spec cannot express raises `VoyagerError`
-    /// with code `UNSUPPORTED_FEATURE` naming it.
+    /// with code `UNSUPPORTED_FEATURE` naming it. A literal map whose only key is
+    /// the reserved `$voyager_float` key (whatever its value, including nested
+    /// inside a list or map) raises `VoyagerInputValueError` with code
+    /// `INVALID_INPUT` naming the key.
     fn to_spec_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let (arena, root) = self
             .inner

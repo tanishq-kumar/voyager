@@ -1906,6 +1906,9 @@ class Query:
         statement and parameters as an unoptimised :meth:`compile` for every
         supported dialect.
 
+        Non-finite float literals are returned as ``{"$voyager_float": ...}``
+        sentinel objects.
+
         Returns:
             A Query Spec v1 document with ``spec_version`` and the current
             ``spec_revision`` at the root.
@@ -1918,7 +1921,10 @@ class Query:
                 construct Query Spec v1 cannot represent without changing its
                 meaning, or with ``INVALID_CLAUSE`` when the query cannot be
                 built (for example a pipeline that ends in a procedure call).
-                Dialect limitations are reported by :meth:`compile`, not here.
+            VoyagerInputValueError: With code ``INVALID_INPUT`` when a literal
+                map's only key is the reserved ``$voyager_float`` key (whatever
+                its value, including nested inside a list or map). Dialect
+                limitations are reported by :meth:`compile`, not here.
         """
         return self._native.to_spec_dict()
 
@@ -1933,6 +1939,12 @@ class Query:
     def to_json(self, **json_kwargs: Any) -> str:
         """Serialises this query into a Query Spec v1 JSON string.
 
+        Non-finite floats (``NaN``, ``Infinity``, ``-Infinity``) are encoded as
+        ``{"$voyager_float": ...}`` sentinels so the output is always valid JSON
+        accepted by ``voyager compile`` and ``compile_query_from_spec``. A
+        literal map whose only key is the reserved ``$voyager_float`` key raises
+        :class:`VoyagerInputValueError` with code ``INVALID_INPUT``.
+
         Args:
             **json_kwargs: Keyword arguments forwarded to :func:`json.dumps`.
 
@@ -1941,7 +1953,9 @@ class Query:
         """
         import json
 
-        return json.dumps(self.to_spec(), **json_kwargs)
+        kwargs: dict[str, Any] = {"allow_nan": False}
+        kwargs.update(json_kwargs)
+        return json.dumps(self.to_spec(), **kwargs)
 
     def where_not(self, *predicates: Any) -> Query:
         """Applies negated filter predicates `NOT (pred)` to the current query path.
@@ -2126,21 +2140,49 @@ class Query:
         self._native.detach_delete(names)
         return self
 
-    def remove(self, *properties: BoundField[Any] | str) -> Query:
+    def remove(self, *properties: BoundField[Any] | PropExpr | Mapped[Any] | str) -> Query:
         """Adds a REMOVE clause for one or more property fields.
 
         Args:
-            *properties: BoundField instances or property strings ('var.prop').
+            *properties: BoundField, PropExpr, class-level Mapped fields, or
+                property strings ('var.prop').
 
         Returns:
             The Query instance for fluent chaining.
+
+        Raises:
+            VoyagerError: With code ``INVALID_CLAUSE`` if an argument is not a
+                property reference (for example a non-dotted string or an
+                arbitrary expression).
         """
-        for p in properties:
-            if isinstance(p, BoundField):
-                self._native.remove_property(p.target_alias, p.field_name)
-            elif isinstance(p, str) and "." in p:
-                var, prop = p.split(".", 1)
-                self._native.remove_property(var, prop)
+        for raw_prop in properties:
+            _reject_aggregation(raw_prop)
+            resolved = self._resolve_expr(raw_prop)
+            if isinstance(resolved, (BoundField, PropExpr)):
+                var = resolved.target_alias
+                prop_name = resolved.field_name
+                if not var.strip() or not prop_name.strip():
+                    raise VoyagerError(
+                        f"Invalid argument {raw_prop!r} in remove(): expected a property "
+                        "reference such as p.prop, prop('p', 'prop'), or 'p.prop'.",
+                        code="INVALID_CLAUSE",
+                    )
+                self._native.remove_property(var, prop_name)
+            elif isinstance(resolved, str) and "." in resolved:
+                var, prop_name = resolved.split(".", 1)
+                if not var.strip() or not prop_name.strip():
+                    raise VoyagerError(
+                        f"Invalid argument {raw_prop!r} in remove(): expected a non-empty "
+                        "'var.prop' property reference.",
+                        code="INVALID_CLAUSE",
+                    )
+                self._native.remove_property(var, prop_name)
+            else:
+                raise VoyagerError(
+                    f"Invalid argument {raw_prop!r} in remove(): expected a property "
+                    "reference such as p.prop, prop('p', 'prop'), or 'p.prop'.",
+                    code="INVALID_CLAUSE",
+                )
         return self
 
     def _project_aggregation(self, agg: AggregationExpr, alias: str | None) -> None:

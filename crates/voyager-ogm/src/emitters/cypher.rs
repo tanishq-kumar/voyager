@@ -195,9 +195,11 @@ fn resolve_cypher_function_name<'a>(
 }
 
 /// Returns whether an Apache AGE `IN` list literal can be inlined safely.
-/// Inlining is limited to lists that contain `null` and whose non-null elements
-/// are strings, booleans, or integers within |value| < 2^53, with no floats,
-/// nested lists, maps, or other literal kinds.
+/// Inlining applies to an empty list `[]` (because AGE evaluates `null IN $p`
+/// to `null` when `$p = []`, whereas `null IN []` is `false` so `NOT (x IN [])`
+/// keeps rows with `x IS NULL`) and to lists that contain `null` and whose
+/// non-null elements are strings, booleans, or integers within |value| < 2^53,
+/// with no floats, nested lists, maps, or other literal kinds.
 fn age_in_literal_list_needs_inline(items: &[LiteralValue]) -> bool {
     fn safe_member(value: &LiteralValue) -> bool {
         match value {
@@ -206,7 +208,9 @@ fn age_in_literal_list_needs_inline(items: &[LiteralValue]) -> bool {
             _ => false,
         }
     }
-    items.iter().any(|item| matches!(item, LiteralValue::Null)) && items.iter().all(safe_member)
+    items.is_empty()
+        || (items.iter().any(|item| matches!(item, LiteralValue::Null))
+            && items.iter().all(safe_member))
 }
 
 /// Folds `replace(source, '', replacement)` to the result Neo4j returns.
@@ -1814,6 +1818,12 @@ impl CypherEmitter {
                     self.emit_age_folded_literal(&folded)?;
                     return Ok(());
                 }
+                if self.falkordb && name.eq_ignore_ascii_case("round") && arguments.len() > 1 {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: "falkordb".to_string(),
+                        feature: "multi-argument round(expr, precision) (FalkorDB's round() only accepts one argument)".to_string(),
+                    });
+                }
                 let cypher_func = resolve_cypher_function_name(
                     name,
                     arguments.len(),
@@ -2637,6 +2647,24 @@ impl CypherEmitter {
                     self.buffer.push_str(" += ");
                 } else {
                     self.buffer.push_str(" = ");
+                }
+                if *is_merge && self.dialect_name == "age" {
+                    match arena.get(*value)? {
+                        AstNode::Literal(lit @ LiteralValue::Map(_)) => {
+                            self.emit_inline_literal(lit)?;
+                            return Ok(());
+                        }
+                        AstNode::MapLiteral(_) => {
+                            self.emit_expression(arena, *value, false)?;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(Error::UnsupportedFeature {
+                                dialect: "age".to_string(),
+                                feature: "SET var += <non-literal map> (Apache AGE requires an inline map literal in `SET var += { ... }` and rejects parameters or non-map expressions)".to_string(),
+                            });
+                        }
+                    }
                 }
                 self.emit_expression(arena, *value, false)?;
                 Ok(())

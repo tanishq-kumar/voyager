@@ -1061,6 +1061,9 @@ impl From<crate::spec::export::SpecExportError> for Error {
                 }
             }
             crate::spec::export::SpecExportError::Invalid(message) => Self::InvalidClause(message),
+            crate::spec::export::SpecExportError::InvalidInput(message) => {
+                Self::InvalidInput(message)
+            }
         }
     }
 }
@@ -1088,6 +1091,15 @@ mod spec_conversion_tests {
         assert!(
             converted_invalid.to_string().contains("bad ast"),
             "{converted_invalid}"
+        );
+
+        let invalid_input = SpecExportError::InvalidInput("reserved key".to_string());
+        assert_eq!(invalid_input.code(), ErrorCode::InvalidInput);
+        let converted_input: Error = invalid_input.into();
+        assert_eq!(converted_input.code(), ErrorCode::InvalidInput);
+        assert!(
+            converted_input.to_string().contains("reserved key"),
+            "{converted_input}"
         );
     }
 

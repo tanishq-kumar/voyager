@@ -330,6 +330,15 @@ pub(crate) fn prepare_spec_export_err(error: SpecExportError) -> ConvertedError 
             Vec::new(),
             false,
         ),
+        SpecExportError::InvalidInput(message) => prepare_err(
+            ErrorCode::InvalidInput,
+            message,
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+        ),
     }
 }
 

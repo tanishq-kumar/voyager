@@ -43,6 +43,11 @@ const ENGINE_GUARDS: &[EngineGuard] = &[
         applies_to: falkordb_dialect,
         check: falkordb_union_in_call_guard,
     },
+    EngineGuard {
+        engine: EngineTarget::FalkorDb,
+        applies_to: falkordb_dialect,
+        check: falkordb_multi_arg_round_guard,
+    },
 ];
 
 fn memgraph_dialect(dialect: &Dialect) -> bool {
@@ -519,6 +524,35 @@ fn is_memgraph_supported_duration(value: &str) -> bool {
         }
     }
     true
+}
+
+/// Refuses multi-argument `round(...)` calls when targeting FalkorDB, whose
+/// `round()` function only accepts one argument.
+fn falkordb_multi_arg_round_guard(
+    arena: &QueryAstArena,
+    root: NodeHandle,
+    _engine_version: Option<&str>,
+) -> Option<GuardViolation> {
+    let mut stack: Vec<NodeHandle> = vec![root];
+    while let Some(handle) = stack.pop() {
+        if handle.is_null() {
+            continue;
+        }
+        let node = arena.get(handle).ok()?;
+        if let AstNode::FunctionCall { name, arguments } = node
+            && name.eq_ignore_ascii_case("round")
+            && arguments.len() > 1
+        {
+            return Some(GuardViolation {
+                kind: "multi-argument round()",
+                detail: "FalkorDB's round() only accepts one argument".to_string(),
+            });
+        }
+        let mut children = Vec::new();
+        push_children(node, &mut children);
+        stack.extend(children);
+    }
+    None
 }
 
 /// Runs the engine guard table for `engine` on the optimized AST.
