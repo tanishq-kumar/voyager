@@ -288,6 +288,7 @@ pub struct PostgresStreamCursor {
     pub(crate) query_timeout: Option<Duration>,
     pub(crate) read_only_tx: bool,
     pub(crate) statement: String,
+    pub(crate) sent_statement: String,
 }
 
 impl PostgresStreamCursor {
@@ -345,7 +346,13 @@ impl PostgresStreamCursor {
             query_timeout,
             read_only_tx: false,
             statement,
+            sent_statement: String::new(),
         }
+    }
+
+    fn with_sent_statement(mut self, sent_statement: String) -> Self {
+        self.sent_statement = sent_statement;
+        self
     }
 
     fn streaming(mut self, execute_in_flight: bool) -> Self {
@@ -454,6 +461,15 @@ fn reject_multiple_statements(
 }
 
 fn pg_diag_to_error(diag: &PgDiagnostic, statement: Option<&str>) -> NetError {
+    pg_diag_to_error_remapped(diag, statement, None, true)
+}
+
+fn pg_diag_to_error_remapped(
+    diag: &PgDiagnostic,
+    statement: Option<&str>,
+    sent_statement: Option<&str>,
+    standard_conforming_strings: bool,
+) -> NetError {
     if diag.code == "25006"
         || crate::circuit::is_read_only_rejection(Some(diag.code.as_str()), &diag.message)
     {
@@ -466,16 +482,28 @@ fn pg_diag_to_error(diag: &PgDiagnostic, statement: Option<&str>) -> NetError {
     if let Some(hint) = diag.hint.as_deref().filter(|hint| !hint.is_empty()) {
         details = details.with_hint(hint);
     }
-    if let Some(offset) = diag
+    if let Some(raw_offset) = diag
         .position
         .as_deref()
         .and_then(|position| position.parse::<u64>().ok())
+        .map(|offset| offset.saturating_sub(1))
     {
-        details = details.with_position(NotificationPosition {
-            offset: Some(offset.saturating_sub(1)),
-            line: None,
-            column: None,
-        });
+        let remapped = match sent_statement {
+            Some(sent) if sent != statement => crate::postgres::params::remap_offset_to_original(
+                statement,
+                sent,
+                raw_offset,
+                standard_conforming_strings,
+            ),
+            _ => Some(raw_offset),
+        };
+        if let Some(offset) = remapped {
+            details = details.with_position(NotificationPosition {
+                offset: Some(offset),
+                line: None,
+                column: None,
+            });
+        }
     }
     NetError::DatabaseError(Box::new(details))
 }
@@ -1647,6 +1675,7 @@ impl PostgresConnection {
     async fn execute_extended_inner(
         &mut self,
         prepared: &PreparedPostgresStatement,
+        statement: &str,
         mode: Option<ResultMode>,
         wire_state: &mut PgWireCancelState,
     ) -> Result<QueryResult> {
@@ -1656,6 +1685,7 @@ impl PostgresConnection {
             ));
         }
         self.is_broken = true;
+        let standard_conforming_strings = self.standard_conforming_strings();
 
         let start_time = Instant::now();
         let parameter_count = prepared.parameter_values.len();
@@ -1721,9 +1751,16 @@ impl PostgresConnection {
             write_frontend_messages(&mut self.stream, &messages).await?;
             wire_state.write_finished = true;
 
-            let response =
-                read_extended_response(&mut self.stream, &mut self.read_buf, mode, self.agtype_oid)
-                    .await?;
+            let response = read_extended_response(
+                &mut self.stream,
+                &mut self.read_buf,
+                Some(statement),
+                Some(&prepared.statement),
+                standard_conforming_strings,
+                mode,
+                self.agtype_oid,
+            )
+            .await?;
             self.transaction_status = response.transaction_status;
             self.is_broken = false;
             for (name, value) in response.parameter_status {
@@ -1827,6 +1864,7 @@ impl PostgresConnection {
     async fn execute_extended_with_timeout(
         &mut self,
         prepared: &PreparedPostgresStatement,
+        statement: &str,
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
@@ -1837,7 +1875,7 @@ impl PostgresConnection {
             cancel,
             effective_timeout,
             "Query execution",
-            self.execute_extended_inner(prepared, mode, &mut wire_state)
+            self.execute_extended_inner(prepared, statement, mode, &mut wire_state)
         );
         match outcome {
             Ok(res) => res,
@@ -1855,6 +1893,7 @@ impl PostgresConnection {
     async fn execute_extended_read_only_autocommit_inner(
         &mut self,
         prepared: &PreparedPostgresStatement,
+        statement: &str,
         mode: Option<ResultMode>,
         wire_state: &mut PgWireCancelState,
     ) -> Result<QueryResult> {
@@ -1863,6 +1902,7 @@ impl PostgresConnection {
                 "PostgreSQL connection is closed, broken, or has an active portal".to_string(),
             ));
         }
+        let standard_conforming_strings = self.standard_conforming_strings();
 
         let start_time = Instant::now();
         let parameter_count = prepared.parameter_values.len();
@@ -1929,9 +1969,16 @@ impl PostgresConnection {
             write_frontend_messages(&mut self.stream, &messages).await?;
             wire_state.write_finished = true;
 
-            let response =
-                read_extended_response(&mut self.stream, &mut self.read_buf, mode, self.agtype_oid)
-                    .await?;
+            let response = read_extended_response(
+                &mut self.stream,
+                &mut self.read_buf,
+                Some(statement),
+                Some(&prepared.statement),
+                standard_conforming_strings,
+                mode,
+                self.agtype_oid,
+            )
+            .await?;
             self.transaction_status = response.transaction_status;
             self.is_broken = false;
             for (name, value) in response.parameter_status {
@@ -1992,6 +2039,7 @@ impl PostgresConnection {
     async fn execute_extended_read_only_autocommit_with_timeout(
         &mut self,
         prepared: &PreparedPostgresStatement,
+        statement: &str,
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
@@ -2002,7 +2050,12 @@ impl PostgresConnection {
             cancel,
             effective_timeout,
             "Query execution",
-            self.execute_extended_read_only_autocommit_inner(prepared, mode, &mut wire_state)
+            self.execute_extended_read_only_autocommit_inner(
+                prepared,
+                statement,
+                mode,
+                &mut wire_state
+            )
         );
         match outcome {
             Ok(res) => res,
@@ -2233,7 +2286,12 @@ impl PostgresConnection {
                 BackendMessage::ErrorResponse(diag) => {
                     cursor.decoder.discard_partial_chunk();
                     self.drain_sync_after_error().await?;
-                    return Err(pg_diag_to_error(&diag, Some(&cursor.statement)));
+                    return Err(pg_diag_to_error_remapped(
+                        &diag,
+                        Some(&cursor.statement),
+                        Some(&cursor.sent_statement),
+                        self.standard_conforming_strings(),
+                    ));
                 }
                 other => {
                     return Err(NetError::ProtocolError(format!(
@@ -2331,7 +2389,12 @@ impl PostgresConnection {
                     self.server_parameters.insert(name, value);
                 }
                 BackendMessage::ErrorResponse(diag) => {
-                    lookup_error = Some(pg_diag_to_error(&diag, Some(&cursor.statement)));
+                    lookup_error = Some(pg_diag_to_error_remapped(
+                        &diag,
+                        Some(&cursor.statement),
+                        Some(&cursor.sent_statement),
+                        self.standard_conforming_strings(),
+                    ));
                     break;
                 }
                 other => {
@@ -2445,8 +2508,9 @@ impl PostgresConnection {
         }
 
         let start_time = Instant::now();
+        let standard_conforming_strings = self.standard_conforming_strings();
         let prepared =
-            prepare_postgres_statement_with_scs(query, params, self.standard_conforming_strings())?;
+            prepare_postgres_statement_with_scs(query, params, standard_conforming_strings)?;
         let parameter_count = prepared.parameter_values.len();
         let key = StatementKey::new(&prepared);
         let mut retried_invalid_statement = false;
@@ -2562,7 +2626,8 @@ impl PostgresConnection {
                                 start_time,
                                 stream_timeout,
                                 query.to_string(),
-                            );
+                            )
+                            .with_sent_statement(prepared.statement.clone());
                             let cursor = self
                                 .resolve_open_stream_type_names(
                                     cursor,
@@ -2592,6 +2657,7 @@ impl PostgresConnection {
                             stream_timeout,
                             query.to_string(),
                         )
+                        .with_sent_statement(prepared.statement.clone())
                         .streaming(true);
                         return Ok(StreamCursor::Postgres(cursor));
                     }
@@ -2611,6 +2677,7 @@ impl PostgresConnection {
                             stream_timeout,
                             query.to_string(),
                         )
+                        .with_sent_statement(prepared.statement.clone())
                         .streaming(true);
                         return Ok(StreamCursor::Postgres(cursor));
                     }
@@ -2637,10 +2704,20 @@ impl PostgresConnection {
                                 force_fresh = true;
                                 break;
                             }
-                            return Err(pg_diag_to_error(&diag, Some(query)));
+                            return Err(pg_diag_to_error_remapped(
+                                &diag,
+                                Some(query),
+                                Some(&prepared.statement),
+                                standard_conforming_strings,
+                            ));
                         }
                         if code == SQLSTATE_SYNTAX_ERROR {
-                            let mut err = pg_diag_to_error(&diag, Some(query));
+                            let mut err = pg_diag_to_error_remapped(
+                                &diag,
+                                Some(query),
+                                Some(&prepared.statement),
+                                standard_conforming_strings,
+                            );
                             if let NetError::DatabaseError(details) = &mut err {
                                 details
                                     .message
@@ -2653,7 +2730,12 @@ impl PostgresConnection {
                             }
                             return Err(err);
                         }
-                        return Err(pg_diag_to_error(&diag, Some(query)));
+                        return Err(pg_diag_to_error_remapped(
+                            &diag,
+                            Some(query),
+                            Some(&prepared.statement),
+                            standard_conforming_strings,
+                        ));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -2725,7 +2807,12 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(pg_diag_to_error(&diag, Some(&cursor.statement)));
+                        return Err(pg_diag_to_error_remapped(
+                            &diag,
+                            Some(&cursor.statement),
+                            Some(&cursor.sent_statement),
+                            self.standard_conforming_strings(),
+                        ));
                     }
                     BackendMessage::NoticeResponse(diag) => {
                         cursor
@@ -2955,7 +3042,12 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(pg_diag_to_error(&diag, Some(&cursor.statement)));
+                        return Err(pg_diag_to_error_remapped(
+                            &diag,
+                            Some(&cursor.statement),
+                            Some(&cursor.sent_statement),
+                            self.standard_conforming_strings(),
+                        ));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -3106,7 +3198,9 @@ impl AsyncConnection for PostgresConnection {
         )?;
         if self.needs_autocommit_read_only(&options)? {
             return self
-                .execute_extended_read_only_autocommit_with_timeout(&prepared, None, &options)
+                .execute_extended_read_only_autocommit_with_timeout(
+                    &prepared, query, None, &options,
+                )
                 .await;
         }
         // Read-only connections always use the extended query protocol (even inside an
@@ -3117,7 +3211,7 @@ impl AsyncConnection for PostgresConnection {
                 .execute_simple_with_timeout(&prepared.statement, None, &options)
                 .await;
         }
-        self.execute_extended_with_timeout(&prepared, None, &options)
+        self.execute_extended_with_timeout(&prepared, query, None, &options)
             .await
     }
 
@@ -3157,13 +3251,18 @@ impl AsyncConnection for PostgresConnection {
         let mut result = if self.needs_autocommit_read_only(options)? {
             // Non-parameterized statements also take the extended path: a simple
             // query string could carry `COMMIT; INSERT ...` past the transaction.
-            self.execute_extended_read_only_autocommit_with_timeout(&prepared, Some(mode), options)
-                .await?
+            self.execute_extended_read_only_autocommit_with_timeout(
+                &prepared,
+                query,
+                Some(mode),
+                options,
+            )
+            .await?
         } else if !prepared.is_parameterized() && !effective_ro {
             self.execute_simple_with_timeout(&prepared.statement, Some(mode), options)
                 .await?
         } else {
-            self.execute_extended_with_timeout(&prepared, Some(mode), options)
+            self.execute_extended_with_timeout(&prepared, query, Some(mode), options)
                 .await?
         };
         if !warnings.is_empty() {
@@ -3191,10 +3290,15 @@ impl AsyncConnection for PostgresConnection {
             standard_conforming_strings,
         )?;
         let mut result = if self.needs_autocommit_read_only(options)? {
-            self.execute_extended_read_only_autocommit_with_timeout(&prepared, Some(mode), options)
-                .await?
+            self.execute_extended_read_only_autocommit_with_timeout(
+                &prepared,
+                query,
+                Some(mode),
+                options,
+            )
+            .await?
         } else {
-            self.execute_extended_with_timeout(&prepared, Some(mode), options)
+            self.execute_extended_with_timeout(&prepared, query, Some(mode), options)
                 .await?
         };
         if !warnings.is_empty() {
@@ -3631,6 +3735,9 @@ struct ExtendedResponse {
 async fn read_extended_response<R>(
     reader: &mut R,
     read_buf: &mut BytesMut,
+    statement: Option<&str>,
+    sent_statement: Option<&str>,
+    standard_conforming_strings: bool,
     mode: Option<ResultMode>,
     agtype_oid: Option<i32>,
 ) -> Result<ExtendedResponse>
@@ -3726,7 +3833,12 @@ where
                 // transaction state there.
                 if response.error.is_none() {
                     response.error_code = Some(diag.code.clone());
-                    response.error = Some(pg_diag_to_error(&diag, None));
+                    response.error = Some(pg_diag_to_error_remapped(
+                        &diag,
+                        statement,
+                        sent_statement,
+                        standard_conforming_strings,
+                    ));
                 }
             }
             BackendMessage::NoticeResponse(diag) => {
@@ -4806,11 +4918,23 @@ mod tests {
         first_cycle.extend_from_slice(&ready_frame(b'E')); // failed transaction
         server.write_all(&first_cycle).await.unwrap();
 
-        let first = read_extended_response(&mut client, &mut read_buf, None, None)
-            .await
-            .unwrap();
+        let first = read_extended_response(
+            &mut client,
+            &mut read_buf,
+            Some("SELECT 1"),
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(first.error.is_some());
         assert_eq!(first.error_code.as_deref(), Some("42601"));
+        assert!(matches!(
+            first.error.as_ref(),
+            Some(NetError::DatabaseError(_))
+        ));
         assert!(
             first
                 .error
@@ -4850,9 +4974,17 @@ mod tests {
         second_cycle.extend_from_slice(&ready_frame(b'I'));
         server.write_all(&second_cycle).await.unwrap();
 
-        let second = read_extended_response(&mut client, &mut read_buf, None, None)
-            .await
-            .unwrap();
+        let second = read_extended_response(
+            &mut client,
+            &mut read_buf,
+            Some("SELECT 1"),
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(second.error.is_none());
         assert_eq!(second.transaction_status, TransactionStatus::Idle);
         match &second.payload {
@@ -4999,9 +5131,17 @@ mod tests {
         cycle.extend_from_slice(&ready_frame(b'I'));
         server.write_all(&cycle).await.unwrap();
 
-        let res = read_extended_response(&mut client, &mut read_buf, Some(ResultMode::Rows), None)
-            .await
-            .unwrap();
+        let res = read_extended_response(
+            &mut client,
+            &mut read_buf,
+            Some("DO $$ BEGIN RAISE NOTICE 'zz_drv399 notice'; END $$"),
+            None,
+            true,
+            Some(ResultMode::Rows),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(res.error.is_none());
         assert_eq!(res.summary.notifications.len(), 1);
         let n = &res.summary.notifications[0];

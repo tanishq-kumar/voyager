@@ -1975,6 +1975,14 @@ fn py_any_to_param_value(val: &Bound<'_, PyAny>) -> PyResult<voyager_drivers::Pa
     py_any_to_param_value_depth(val, 0)
 }
 
+pub(crate) fn py_string_to_rust(s: &Bound<'_, PyString>, what: &str) -> PyResult<String> {
+    s.to_str().map(str::to_string).map_err(|_| {
+        crate::errors::make_input_value_err(format!(
+            "{what} contains a lone UTF-16 surrogate, which cannot be encoded as UTF-8"
+        ))
+    })
+}
+
 fn py_any_to_param_value_depth(
     val: &Bound<'_, PyAny>,
     depth: usize,
@@ -2007,7 +2015,7 @@ fn py_any_to_param_value_depth(
         }
     } else if let Ok(s) = val.cast::<PyString>() {
         Ok(ParamValue::Json(serde_json::Value::String(
-            s.to_string_lossy().into_owned(),
+            py_string_to_rust(s, "Parameter string")?,
         )))
     } else if val.hasattr("__voyager_json__")? {
         let inner = val.getattr("value")?;
@@ -2039,7 +2047,7 @@ fn py_any_to_param_value_depth(
         let mut map = HashMap::with_capacity(dict.len());
         for (k, v) in dict {
             let key = if let Ok(s) = k.cast::<PyString>() {
-                s.to_string_lossy().into_owned()
+                py_string_to_rust(s, "Parameter key")?
             } else {
                 k.extract::<String>()?
             };
@@ -2180,7 +2188,7 @@ pub(crate) fn py_dict_to_params(
         params.reserve(dict.len());
         for (k, v) in dict {
             let key = if let Ok(s) = k.cast::<PyString>() {
-                s.to_string_lossy().into_owned()
+                py_string_to_rust(s, "Parameter key")?
             } else {
                 k.extract::<String>()?
             };

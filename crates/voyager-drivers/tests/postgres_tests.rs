@@ -210,8 +210,11 @@ fn test_agtype_vertex_and_edge_parsing() {
     if let AgeValue::Vertex(v) = parsed {
         assert_eq!(v.id, 844424930131969);
         assert_eq!(v.label, "Person");
-        assert_eq!(v.properties.get("name").unwrap(), "Alice");
-        assert_eq!(v.properties.get("age").unwrap(), 30);
+        assert_eq!(
+            v.properties.get("name").unwrap(),
+            &AgeValue::String("Alice".to_string())
+        );
+        assert_eq!(v.properties.get("age").unwrap(), &AgeValue::Integer(30));
 
         let bolt_node = v.to_bolt_node();
         assert_eq!(bolt_node.id, 844424930131969);
@@ -228,7 +231,7 @@ fn test_agtype_vertex_and_edge_parsing() {
         assert_eq!(e.label, "KNOWS");
         assert_eq!(e.start_id, 844424930131969);
         assert_eq!(e.end_id, 844424930131970);
-        assert_eq!(e.properties.get("since").unwrap(), 2022);
+        assert_eq!(e.properties.get("since").unwrap(), &AgeValue::Integer(2022));
 
         let bolt_rel = e.to_bolt_relationship();
         assert_eq!(bolt_rel.id, 1125899906842625);
@@ -258,6 +261,45 @@ fn test_agtype_path_parsing() {
 }
 
 #[test]
+fn test_agtype_vertex_and_edge_nonfinite_properties_stay_typed() {
+    use voyager_drivers::ResultValue;
+
+    let raw = r#"{"id": 1, "label": "N", "properties": {"a": NaN, "b": Infinity, "c": -Infinity}}::vertex"#;
+    let parsed = parse_agtype(raw).unwrap();
+    let AgeValue::Vertex(vertex) = parsed else {
+        panic!("Expected AgeValue::Vertex");
+    };
+    assert!(matches!(
+        vertex.properties.get("a"),
+        Some(AgeValue::Float(value)) if value.is_nan()
+    ));
+    assert!(matches!(
+        vertex.properties.get("b"),
+        Some(AgeValue::Float(value)) if *value == f64::INFINITY
+    ));
+    assert!(matches!(
+        vertex.properties.get("c"),
+        Some(AgeValue::Float(value)) if *value == f64::NEG_INFINITY
+    ));
+    let node = match ResultValue::from(AgeValue::Vertex(vertex)) {
+        ResultValue::Node(node) => *node,
+        other => panic!("Expected ResultValue::Node, got {other:?}"),
+    };
+    assert!(matches!(
+        node.properties.get("a"),
+        Some(ResultValue::Float(value)) if value.is_nan()
+    ));
+    assert!(matches!(
+        node.properties.get("b"),
+        Some(ResultValue::Float(value)) if *value == f64::INFINITY
+    ));
+    assert!(matches!(
+        node.properties.get("c"),
+        Some(ResultValue::Float(value)) if *value == f64::NEG_INFINITY
+    ));
+}
+
+#[test]
 fn test_agtype_list_of_vertices() {
     let raw = r#"[{"id": 1, "label": "Person", "properties": {"name": "Alice"}}::vertex, {"id": 2, "label": "Person", "properties": {"name": "Bob"}}::vertex]"#;
     let parsed = parse_agtype(raw).unwrap();
@@ -266,14 +308,20 @@ fn test_agtype_list_of_vertices() {
         if let AgeValue::Vertex(v1) = &items[0] {
             assert_eq!(v1.id, 1);
             assert_eq!(v1.label, "Person");
-            assert_eq!(v1.properties.get("name").unwrap(), "Alice");
+            assert_eq!(
+                v1.properties.get("name").unwrap(),
+                &AgeValue::String("Alice".to_string())
+            );
         } else {
             panic!("Expected AgeValue::Vertex for items[0]");
         }
         if let AgeValue::Vertex(v2) = &items[1] {
             assert_eq!(v2.id, 2);
             assert_eq!(v2.label, "Person");
-            assert_eq!(v2.properties.get("name").unwrap(), "Bob");
+            assert_eq!(
+                v2.properties.get("name").unwrap(),
+                &AgeValue::String("Bob".to_string())
+            );
         } else {
             panic!("Expected AgeValue::Vertex for items[1]");
         }
@@ -293,7 +341,7 @@ fn test_agtype_list_of_edges() {
             assert_eq!(e.label, "KNOWS");
             assert_eq!(e.start_id, 1);
             assert_eq!(e.end_id, 2);
-            assert_eq!(e.properties.get("since").unwrap(), 2020);
+            assert_eq!(e.properties.get("since").unwrap(), &AgeValue::Integer(2020));
         } else {
             panic!("Expected AgeValue::Edge");
         }
@@ -332,7 +380,10 @@ fn test_agtype_map_containing_vertex() {
         if let Some(AgeValue::Vertex(v)) = map.get("node") {
             assert_eq!(v.id, 1);
             assert_eq!(v.label, "Person");
-            assert_eq!(v.properties.get("name").unwrap(), "Alice");
+            assert_eq!(
+                v.properties.get("name").unwrap(),
+                &AgeValue::String("Alice".to_string())
+            );
         } else {
             panic!("Expected AgeValue::Vertex for key 'node'");
         }
@@ -373,7 +424,10 @@ fn test_agtype_quoted_string_case() {
         r#"{"id": 1, "label": "Person", "properties": {"info": "user::vertex::edge"}}::vertex"#;
     let parsed = parse_agtype(raw_vertex_with_suffix_in_prop).unwrap();
     if let AgeValue::Vertex(v) = parsed {
-        assert_eq!(v.properties.get("info").unwrap(), "user::vertex::edge");
+        assert_eq!(
+            v.properties.get("info").unwrap(),
+            &AgeValue::String("user::vertex::edge".to_string())
+        );
     } else {
         panic!("Expected AgeValue::Vertex");
     }
@@ -612,6 +666,14 @@ fn test_age_value_to_canonical_json_shapes() {
     let canonical = age_value_to_canonical_json(&plain_map);
     assert_eq!(canonical["id"], 1);
     assert!(canonical.get("kind").is_none());
+
+    // Plain serde_json cannot represent non-finite floats; the helper documents
+    // this loss while typed session/Arrow paths keep the values.
+    let nonfinite = parse_agtype(r#"{"a": NaN, "b": Infinity, "c": -Infinity}"#).unwrap();
+    let canonical = age_value_to_canonical_json(&nonfinite);
+    assert_eq!(canonical["a"], serde_json::Value::Null);
+    assert_eq!(canonical["b"], serde_json::Value::Null);
+    assert_eq!(canonical["c"], serde_json::Value::Null);
 }
 
 #[test]

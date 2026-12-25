@@ -1635,6 +1635,25 @@ class _SessionBase:
                 max_size=pool_size,
                 age=age,
                 acquire_timeout=acquire_timeout,
+                graph_name=graph_name,
+            )
+        if graph_name is not None:
+            connect_with_graph_name = getattr(NativeClient, "connect_with_graph_name", None)
+            if callable(connect_with_graph_name):
+                return connect_with_graph_name(
+                    uri,
+                    graph_name,
+                    min_idle=1,
+                    max_size=pool_size,
+                    age=age,
+                    acquire_timeout=acquire_timeout,
+                )
+            return NativeClient(
+                uri,
+                min_idle=1,
+                max_size=pool_size,
+                age=age,
+                acquire_timeout=acquire_timeout,
             )
         return NativeClient(
             uri,

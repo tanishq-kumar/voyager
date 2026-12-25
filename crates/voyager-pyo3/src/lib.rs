@@ -24,7 +24,9 @@ pub(crate) use errors::{
     make_unexpected_option_err, make_voyager_err, net_err_to_py,
     spec_err_to_py as spec_error_to_py, spec_export_err_to_py as map_spec_export_error,
 };
-use values::{py_dict_to_params, record_batch_to_py_dicts, result_rows_to_py_dicts};
+use values::{
+    py_dict_to_params, py_string_to_rust, record_batch_to_py_dicts, result_rows_to_py_dicts,
+};
 
 /// Thread-safe cooperative cancellation handle for native queries, streams, and transactions.
 #[pyclass(name = "CancelHandle", from_py_object)]
@@ -259,6 +261,251 @@ where
     })
 }
 
+/// Extracts a string whose UTF-8 conversion names the offending input on a
+/// lone UTF-16 surrogate. Non-strings fall through to PyO3's original
+/// `String` extraction so its error type and message are preserved.
+fn extract_utf8_string(val: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, what)
+    } else {
+        val.extract::<String>()
+    }
+}
+
+/// Extracts a sequence of strings. Lone-surrogate string elements are rejected
+/// with the shared coded error; any other failure is reported by the original
+/// `Vec<String>` extractor so PyO3's message is unchanged.
+fn extract_utf8_string_list(val: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, what)?;
+        return val.extract::<Vec<String>>();
+    }
+    if val.is_instance_of::<pyo3::types::PyBytes>() {
+        return val.extract::<Vec<String>>();
+    }
+    let items = val.extract::<Vec<Bound<'_, PyAny>>>()?;
+    let mut strings = Vec::with_capacity(items.len());
+    for item in items {
+        match item.cast::<PyString>() {
+            Ok(s) => strings.push(py_string_to_rust(s, what)?),
+            Err(_) => strings.push(item.extract::<String>()?),
+        }
+    }
+    Ok(strings)
+}
+
+/// Custom PyO3 extractor for fluent query-builder string arguments.
+fn extract_query_string(val: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, "Query string")
+    } else {
+        val.extract::<String>()
+    }
+}
+
+/// Custom PyO3 extractor for optional fluent query-builder string arguments.
+fn extract_query_optional_string(val: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        extract_query_string(val).map(Some)
+    }
+}
+
+/// Custom PyO3 extractor for fluent label/type/alias list arguments.
+fn extract_query_string_list(val: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    extract_utf8_string_list(val, "Query string list")
+}
+
+/// Custom PyO3 extractor for optional fluent label/type/alias list arguments.
+fn extract_query_optional_string_list(val: &Bound<'_, PyAny>) -> PyResult<Option<Vec<String>>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        extract_query_string_list(val).map(Some)
+    }
+}
+
+/// Custom PyO3 extractor for schema registration string arguments.
+fn extract_schema_string(val: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, "Schema string")
+    } else {
+        val.extract::<String>()
+    }
+}
+
+/// Custom PyO3 extractor for optional schema registration string arguments.
+fn extract_schema_optional_string(val: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        extract_schema_string(val).map(Some)
+    }
+}
+
+/// Custom PyO3 extractor for schema registration label list arguments.
+fn extract_schema_string_list(val: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    extract_utf8_string_list(val, "Schema label")
+}
+
+/// Extracts a bulk query label string or list of labels.
+fn extract_bulk_labels(labels: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    if let Ok(s) = labels.cast::<PyString>() {
+        return py_string_to_rust(s, "Bulk label").map(|s| vec![s]);
+    }
+    extract_utf8_string_list(labels, "Bulk label")
+}
+
+/// Custom PyO3 extractor for optional schema registration label list arguments.
+fn extract_schema_optional_string_list(val: &Bound<'_, PyAny>) -> PyResult<Option<Vec<String>>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        extract_schema_string_list(val).map(Some)
+    }
+}
+
+/// Extracts a required string at a Query Spec or fluent path position.
+fn extract_required_string(
+    val: &Bound<'_, PyAny>,
+    _path: &SpecPath,
+    expected: &str,
+) -> PyResult<String> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, expected)
+    } else {
+        Err(PyTypeError::new_err(format!(
+            "expected {expected}, got {}",
+            json_type_name(val)
+        )))
+    }
+}
+
+/// Extracts a nullable required string position, preserving `None`.
+fn extract_required_optional_string(
+    val: &Bound<'_, PyAny>,
+    path: &SpecPath,
+    expected: &str,
+) -> PyResult<Option<String>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        extract_required_string(val, path, expected).map(Some)
+    }
+}
+
+/// Extracts a required string-list position at a Query Spec or fluent path.
+fn extract_required_string_list(
+    val: &Bound<'_, PyAny>,
+    _path: &SpecPath,
+    expected: &str,
+) -> PyResult<Vec<String>> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, expected)?;
+    }
+    let items: Vec<Bound<'_, PyString>> = val.extract().map_err(|_| {
+        PyTypeError::new_err(format!("expected {expected}, got {}", json_type_name(val)))
+    })?;
+    items
+        .iter()
+        .map(|s| py_string_to_rust(s, expected))
+        .collect()
+}
+
+/// Extracts an optional string where main used `extract::<String>().ok()`: a
+/// lone-surrogate string is rejected while every other non-string keeps the
+/// previous `None` default.
+fn extract_optional_string_lenient(val: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<String>> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, what).map(Some)
+    } else {
+        Ok(val.extract::<String>().ok())
+    }
+}
+
+/// Extracts a schema string value, propagating the shared surrogate error.
+fn schema_value_string(val: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, what)
+    } else {
+        val.extract::<String>()
+    }
+}
+
+/// Extracts an optional schema string value where main used `extract().ok()`:
+/// lone surrogates are rejected while non-string values keep the previous
+/// lenient `None` fallback.
+fn schema_optional_string_value(val: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<String>> {
+    extract_optional_string_lenient(val, what)
+}
+
+/// Extracts an optional schema string with strict `Option<String>` extraction:
+/// `None` stays `None` while any other non-string keeps PyO3's original
+/// `TypeError` and message.
+fn schema_optional_string_strict_value(
+    val: &Bound<'_, PyAny>,
+    what: &str,
+) -> PyResult<Option<String>> {
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, what).map(Some)
+    } else {
+        val.extract::<Option<String>>()
+    }
+}
+
+/// Materializes a sequence once and converts its string items to Rust strings.
+///
+/// Returns `Ok(None)` when `val` is not a sequence or contains any non-string
+/// item; lone-surrogate strings anywhere in the materialized sequence still
+/// raise the shared `INVALID_INPUT` error.
+fn schema_sequence_strings(val: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<Vec<String>>> {
+    let Ok(items) = val.extract::<Vec<Bound<'_, PyAny>>>() else {
+        return Ok(None);
+    };
+    let mut strings = Vec::with_capacity(items.len());
+    let mut all_strings = true;
+    for item in items {
+        if let Ok(s) = item.cast::<PyString>() {
+            strings.push(py_string_to_rust(s, what)?);
+        } else {
+            all_strings = false;
+        }
+    }
+    if all_strings {
+        Ok(Some(strings))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Extracts a schema string-or-list-of-strings value, rejecting lone surrogates.
+fn schema_string_or_list_value(val: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {
+    if val.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(s) = val.cast::<PyString>() {
+        return py_string_to_rust(s, what).map(|s| vec![s]);
+    }
+    Ok(schema_sequence_strings(val, what)?.unwrap_or_default())
+}
+
+/// Extracts an optional schema string list, propagating surrogate errors while
+/// preserving the previous lenient fallback for non-list values.
+fn schema_optional_string_list_value(
+    val: &Bound<'_, PyAny>,
+    what: &str,
+) -> PyResult<Option<Vec<String>>> {
+    if val.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, what)?;
+        return Ok(None);
+    }
+    schema_sequence_strings(val, what)
+}
+
 use voyager_ogm::ast::{
     AggregationFunc, BinaryOp, Direction, LabelExpression, LiteralValue, MapProjectionElement,
     NodeHandle, QueryAstArena, UnaryOp,
@@ -466,20 +713,51 @@ fn py_to_label_expression(val: &Bound<'_, PyAny>, kind: &str) -> PyResult<LabelE
     voyager_ogm::spec::import::parse_fluent_label_expression(&json, kind).map_err(spec_error_to_py)
 }
 
+/// Extracts an optional property list of `(name, value)` tuples, validating
+/// string names for lone surrogates while preserving PyO3's extraction order.
+type PropertyPairs<'py> = Vec<(String, Bound<'py, PyAny>)>;
+
+fn extract_optional_property_pairs<'py>(
+    val: &Bound<'py, PyAny>,
+) -> PyResult<Option<PropertyPairs<'py>>> {
+    if val.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = val.cast::<PyString>() {
+        py_string_to_rust(s, "Property name")?;
+    }
+    let items: Vec<Bound<'py, PyAny>> = val.extract()?;
+    let mut pairs = Vec::with_capacity(items.len());
+    for item in items {
+        let (name, value): (Bound<'py, PyString>, Bound<'py, PyAny>) = item.extract()?;
+        pairs.push((py_string_to_rust(&name, "Property name")?, value));
+    }
+    Ok(Some(pairs))
+}
+
+fn property_pairs_to_literals(
+    pairs: Option<PropertyPairs<'_>>,
+) -> PyResult<Vec<(String, LiteralValue)>> {
+    let Some(pairs) = pairs else {
+        return Ok(Vec::new());
+    };
+    let mut literals = Vec::with_capacity(pairs.len());
+    for (name, value) in pairs {
+        literals.push((name, py_to_literal(&value)?));
+    }
+    Ok(literals)
+}
+
 /// Converts the fluent label-expression property list into AST literal handles.
 fn label_expr_property_handles(
     builder: &mut QueryBuilder,
-    properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    properties: Option<PropertyPairs<'_>>,
 ) -> PyResult<Vec<(String, NodeHandle)>> {
-    let Some(items) = properties else {
-        return Ok(Vec::new());
-    };
-    let mut handles = Vec::with_capacity(items.len());
-    for (name, value) in items {
-        let literal = py_to_literal(&value)?;
-        handles.push((name, builder.literal(literal)));
-    }
-    Ok(handles)
+    let literals = property_pairs_to_literals(properties)?;
+    Ok(literals
+        .into_iter()
+        .map(|(name, literal)| (name, builder.literal(literal)))
+        .collect())
 }
 
 fn py_to_literal_depth(val: &Bound<'_, PyAny>, depth: usize) -> PyResult<LiteralValue> {
@@ -500,7 +778,10 @@ fn py_to_literal_depth(val: &Bound<'_, PyAny>, depth: usize) -> PyResult<Literal
     } else if let Ok(f) = val.cast::<PyFloat>() {
         Ok(LiteralValue::Float64(f.value()))
     } else if let Ok(s) = val.cast::<PyString>() {
-        Ok(LiteralValue::String(s.to_string_lossy().into_owned()))
+        Ok(LiteralValue::String(py_string_to_rust(
+            s,
+            "Literal string",
+        )?))
     } else if let Ok(list) = val.cast::<PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list {
@@ -517,7 +798,7 @@ fn py_to_literal_depth(val: &Bound<'_, PyAny>, depth: usize) -> PyResult<Literal
         let mut entries = Vec::with_capacity(dict.len());
         for (k, v) in dict {
             let key_str: String = if let Ok(s) = k.cast::<PyString>() {
-                s.to_string_lossy().into_owned()
+                py_string_to_rust(s, "Literal key")?
             } else {
                 k.extract()?
             };
@@ -584,23 +865,21 @@ fn property_list_to_literals(val: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Li
     })?;
     let mut properties = Vec::with_capacity(list.len());
     for item in list {
-        let (name, value): (String, Bound<'_, PyAny>) = item.extract()?;
+        let (name, value): (String, Bound<'_, PyAny>) =
+            match item.extract::<(Bound<'_, PyString>, Bound<'_, PyAny>)>() {
+                Ok((name, value)) => (py_string_to_rust(&name, "Property name")?, value),
+                Err(_) => item.extract::<(String, Bound<'_, PyAny>)>()?,
+            };
         properties.push((name, py_to_literal(&value)?));
     }
     Ok(properties)
 }
 
 fn optional_property_list_to_literals(
-    properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    properties: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<(String, LiteralValue)>> {
     match properties {
-        Some(items) => {
-            let mut literals = Vec::with_capacity(items.len());
-            for (name, value) in items {
-                literals.push((name, py_to_literal(&value)?));
-            }
-            Ok(literals)
-        }
+        Some(items) => property_pairs_to_literals(extract_optional_property_pairs(items)?),
         None => Ok(Vec::new()),
     }
 }
@@ -676,7 +955,10 @@ pub struct PyAstExpr {
 #[pymethods]
 impl PyAstExpr {
     #[staticmethod]
-    fn prop(var: String, prop: String) -> Self {
+    fn prop(
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+    ) -> Self {
         let mut b = QueryBuilder::new();
         let h = b.prop(var, prop);
         Self {
@@ -686,7 +968,7 @@ impl PyAstExpr {
     }
 
     #[staticmethod]
-    fn ident(name: String) -> Self {
+    fn ident(#[pyo3(from_py_with = extract_query_string)] name: String) -> Self {
         let mut b = QueryBuilder::new();
         let h = b.ident(name);
         Self {
@@ -696,7 +978,10 @@ impl PyAstExpr {
     }
 
     #[staticmethod]
-    fn label(variable: String, labels: Vec<String>) -> Self {
+    fn label(
+        #[pyo3(from_py_with = extract_query_string)] variable: String,
+        #[pyo3(from_py_with = extract_query_string_list)] labels: Vec<String>,
+    ) -> Self {
         let mut b = QueryBuilder::new();
         let h = b.label_predicate(variable, labels);
         Self {
@@ -752,32 +1037,34 @@ impl PyAstExpr {
     }
 
     #[staticmethod]
-    fn lit_date(value: String) -> PyResult<Self> {
+    fn lit_date(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_date(value))
     }
 
     #[staticmethod]
-    fn lit_datetime(value: String) -> PyResult<Self> {
+    fn lit_datetime(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_datetime(value))
     }
 
     #[staticmethod]
-    fn lit_localdatetime(value: String) -> PyResult<Self> {
+    fn lit_localdatetime(
+        #[pyo3(from_py_with = extract_query_string)] value: String,
+    ) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_localdatetime(value))
     }
 
     #[staticmethod]
-    fn lit_time(value: String) -> PyResult<Self> {
+    fn lit_time(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_time(value))
     }
 
     #[staticmethod]
-    fn lit_localtime(value: String) -> PyResult<Self> {
+    fn lit_localtime(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_localtime(value))
     }
 
     #[staticmethod]
-    fn lit_duration(value: String) -> PyResult<Self> {
+    fn lit_duration(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_duration(value))
     }
 
@@ -794,7 +1081,11 @@ impl PyAstExpr {
     }
 
     #[staticmethod]
-    fn binary(left: &Bound<'_, PyAny>, op: String, right: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn binary(
+        left: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = extract_query_string)] op: String,
+        right: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
         let op_parsed = parse_binary_op(&op)?;
         let mut b = QueryBuilder::new();
         let left_h = py_to_node_handle_depth(&mut b, left, 0, &SpecPath::fluent())?;
@@ -807,7 +1098,10 @@ impl PyAstExpr {
     }
 
     #[staticmethod]
-    fn unary(op: String, operand: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn unary(
+        #[pyo3(from_py_with = extract_query_string)] op: String,
+        operand: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
         let op_parsed = parse_unary_op(&op)?;
         let mut b = QueryBuilder::new();
         let op_h = py_to_node_handle_depth(&mut b, operand, 0, &SpecPath::fluent())?;
@@ -819,7 +1113,10 @@ impl PyAstExpr {
     }
 
     #[staticmethod]
-    fn function(name: String, args: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
+    fn function(
+        #[pyo3(from_py_with = extract_query_string)] name: String,
+        args: Vec<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
         let mut b = QueryBuilder::new();
         let mut arg_handles = Vec::with_capacity(args.len());
         for arg in &args {
@@ -1416,15 +1713,17 @@ fn parse_step_properties(
     })?;
     let mut properties = Vec::with_capacity(dict.len());
     for (key, value) in dict.iter() {
-        let name: String = key.extract().map_err(|_| {
-            path_error(
+        let name: String = if let Ok(s) = key.cast::<PyString>() {
+            py_string_to_rust(s, "Path step property name")?
+        } else {
+            return Err(path_error(
                 &properties_path,
                 format!(
                     "Invalid {field} properties: property names must be strings, got {}.",
                     json_type_name(&key)
                 ),
-            )
-        })?;
+            ));
+        };
         let value_path = properties_path.key(&name);
         let value_handle = py_to_node_handle_depth(builder, &value, depth, &value_path)?;
         properties.push((name, value_handle));
@@ -1458,14 +1757,16 @@ fn handle_prop_tuple(
         3,
         "[prop, variable, property]",
     )?;
-    let var: String = extract_required(&tuple.get_item(1)?, &path.index(1), "a string variable")?;
+    let var: String =
+        extract_required_string(&tuple.get_item(1)?, &path.index(1), "a string variable")?;
     if var.is_empty() {
         return Err(path_error(
             &path.index(1),
             "Invalid 'prop': the variable must be a non-empty string.",
         ));
     }
-    let prop: String = extract_required(&tuple.get_item(2)?, &path.index(2), "a string property")?;
+    let prop: String =
+        extract_required_string(&tuple.get_item(2)?, &path.index(2), "a string property")?;
     Ok(builder.prop(var, prop))
 }
 
@@ -1476,7 +1777,8 @@ fn handle_ident_tuple(
     path: &SpecPath,
 ) -> PyResult<NodeHandle> {
     check_spec_arity_bounded(tuple, path, "expression 'ident'", 2, 2, "[ident, name]")?;
-    let name: String = extract_required(&tuple.get_item(1)?, &path.index(1), "a string name")?;
+    let name: String =
+        extract_required_string(&tuple.get_item(1)?, &path.index(1), "a string name")?;
     if name.is_empty() {
         return Err(path_error(
             &path.index(1),
@@ -1493,7 +1795,8 @@ fn handle_param_tuple(
     path: &SpecPath,
 ) -> PyResult<NodeHandle> {
     check_spec_arity_bounded(tuple, path, "expression 'param'", 2, 2, "[param, name]")?;
-    let name: String = extract_required(&tuple.get_item(1)?, &path.index(1), "a string name")?;
+    let name: String =
+        extract_required_string(&tuple.get_item(1)?, &path.index(1), "a string name")?;
     let name = strip_leading_dollar(name);
     if name.is_empty() {
         return Err(path_error(
@@ -1550,7 +1853,8 @@ fn handle_lit_temporal_tuple(
         &format!("[{kind}, iso8601]"),
     )?;
     let value_path = path.index(1);
-    let value: String = extract_required(&tuple.get_item(1)?, &value_path, "an ISO-8601 string")?;
+    let value: String =
+        extract_required_string(&tuple.get_item(1)?, &value_path, "an ISO-8601 string")?;
     let result = match kind {
         "lit_date" => builder.lit_date(value),
         "lit_datetime" => builder.lit_datetime(value),
@@ -1619,7 +1923,8 @@ fn handle_fn_tuple(
     path: &SpecPath,
 ) -> PyResult<NodeHandle> {
     check_spec_arity_bounded(tuple, path, "expression 'fn'", 3, 3, "[fn, name, args]")?;
-    let name: String = extract_required(&tuple.get_item(1)?, &path.index(1), "a string name")?;
+    let name: String =
+        extract_required_string(&tuple.get_item(1)?, &path.index(1), "a string name")?;
     let args_path = path.index(2);
     let args_seq = expect_spec_array(&tuple.get_item(2)?, &args_path, "fn args")?;
     let mut arg_handles = Vec::with_capacity(args_seq.len());
@@ -1710,7 +2015,8 @@ fn handle_list_comp_tuple(
         5,
         "[list_comp, variable, list_expr, where_filter, map_expr]",
     )?;
-    let var: String = extract_required(&tuple.get_item(1)?, &path.index(1), "a string variable")?;
+    let var: String =
+        extract_required_string(&tuple.get_item(1)?, &path.index(1), "a string variable")?;
     let list_h = py_to_node_handle_depth(builder, &tuple.get_item(2)?, depth + 1, &path.index(2))?;
     let wh_item = tuple.get_item(3)?;
     let where_filter = if wh_item.is_none() {
@@ -1872,7 +2178,8 @@ fn handle_map_literal_tuple(
         let pair = expect_spec_array(&entry, &entry_path, "map entry")?;
         check_spec_arity_bounded(&pair, &entry_path, "map entry", 2, 2, "[key, expression]")?;
         let key_path = entry_path.index(0);
-        let key: String = extract_required(&pair.get_item(0)?, &key_path, "a string map key")?;
+        let key: String =
+            extract_required_string(&pair.get_item(0)?, &key_path, "a string map key")?;
         validate_py_map_key("map key", &key, &key_path)?;
         if !seen.insert(key.clone()) {
             return Err(path_error(
@@ -1938,7 +2245,7 @@ fn handle_map_projection_tuple(
                 "Invalid map projection element: expected [prop, name], [entry, key, expression] or [all]",
             ));
         }
-        let tag: String = extract_required(
+        let tag: String = extract_required_string(
             &sequence.get_item(0)?,
             &element_path.index(0),
             "a string element tag",
@@ -1954,8 +2261,11 @@ fn handle_map_projection_tuple(
                     "[prop, name]",
                 )?;
                 let name_path = element_path.index(1);
-                let name: String =
-                    extract_required(&sequence.get_item(1)?, &name_path, "a string property name")?;
+                let name: String = extract_required_string(
+                    &sequence.get_item(1)?,
+                    &name_path,
+                    "a string property name",
+                )?;
                 validate_py_map_key("map projection property", &name, &name_path)?;
                 if !seen.insert(name.clone()) {
                     return Err(path_error(
@@ -1977,8 +2287,11 @@ fn handle_map_projection_tuple(
                     "[entry, key, expression]",
                 )?;
                 let key_path = element_path.index(1);
-                let key: String =
-                    extract_required(&sequence.get_item(1)?, &key_path, "a string entry key")?;
+                let key: String = extract_required_string(
+                    &sequence.get_item(1)?,
+                    &key_path,
+                    "a string entry key",
+                )?;
                 validate_py_map_key("map projection key", &key, &key_path)?;
                 if !seen.insert(key.clone()) {
                     return Err(path_error(
@@ -2099,22 +2412,21 @@ fn expression_tag(tuple: &Bound<'_, PyTuple>, path: &SpecPath) -> PyResult<Strin
         ));
     }
     let first = tuple.get_item(0)?;
-    let tag = match first.extract::<String>() {
-        Ok(tag) => tag,
-        Err(_) => {
-            let type_name = json_type_name(&first);
-            let rendered = match render_json_scalar(&first) {
-                Some(value) => format!("got {value} ({type_name})"),
-                None => format!("got {type_name}"),
-            };
-            return Err(path_error(
-                path,
-                format!(
-                    "Invalid expression array: the first element must be a known expression tag string, {rendered}. {}",
-                    EXPRESSION_ARRAY_HINT
-                ),
-            ));
-        }
+    let tag = if let Ok(s) = first.cast::<PyString>() {
+        py_string_to_rust(s, "Expression tag")?
+    } else {
+        let type_name = json_type_name(&first);
+        let rendered = match render_json_scalar(&first) {
+            Some(value) => format!("got {value} ({type_name})"),
+            None => format!("got {type_name}"),
+        };
+        return Err(path_error(
+            path,
+            format!(
+                "Invalid expression array: the first element must be a known expression tag string, {rendered}. {}",
+                EXPRESSION_ARRAY_HINT
+            ),
+        ));
     };
     if tag == "agg" {
         return Err(path_error(
@@ -2161,7 +2473,7 @@ fn handle_expr_sequence(
             )?;
             let op_path = path.index(1);
             let op_str: String =
-                extract_required(&tuple.get_item(1)?, &op_path, "a string operator")?;
+                extract_required_string(&tuple.get_item(1)?, &op_path, "a string operator")?;
             let op =
                 parse_binary_op(&op_str).map_err(|e| path_value_error(&op_path, e.to_string()))?;
             let left =
@@ -2181,7 +2493,7 @@ fn handle_expr_sequence(
             )?;
             let op_path = path.index(1);
             let op_str: String =
-                extract_required(&tuple.get_item(1)?, &op_path, "a string operator")?;
+                extract_required_string(&tuple.get_item(1)?, &op_path, "a string operator")?;
             let op =
                 parse_unary_op(&op_str).map_err(|e| path_value_error(&op_path, e.to_string()))?;
             let operand =
@@ -2207,8 +2519,11 @@ fn handle_expr_sequence(
                 3,
                 "[alias, expression, name]",
             )?;
-            let _: String =
-                extract_required(&tuple.get_item(2)?, &path.index(2), "a string alias name")?;
+            let _: String = extract_required_string(
+                &tuple.get_item(2)?,
+                &path.index(2),
+                "a string alias name",
+            )?;
             py_to_node_handle_depth(builder, &tuple.get_item(1)?, depth + 1, &path.index(1))
         }
         other => Err(path_error(
@@ -2236,57 +2551,60 @@ fn parse_direction(dir_str: &str) -> PyResult<Direction> {
 }
 
 fn relationship_spec_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<String> {
-    dict.get_item(key)?
-        .ok_or_else(|| PyValueError::new_err(format!("Missing required key '{key}'")))?
-        .extract()
+    let value = dict
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("Missing required key '{key}'")))?;
+    extract_utf8_string(&value, "Relationship spec string")
 }
 
 fn relationship_spec_strings(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<String>> {
-    dict.get_item(key)?
-        .ok_or_else(|| PyValueError::new_err(format!("Missing required key '{key}'")))?
-        .extract()
+    let value = dict
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("Missing required key '{key}'")))?;
+    extract_utf8_string_list(&value, "Relationship spec string list")
 }
 
 fn relationship_spec_optional_string(
     dict: &Bound<'_, PyDict>,
     key: &str,
 ) -> PyResult<Option<String>> {
-    Ok(dict.get_item(key)?.and_then(|value| {
-        if value.is_none() {
-            None
-        } else {
-            value.extract().ok()
-        }
-    }))
+    let Some(value) = dict.get_item(key)? else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = value.cast::<PyString>() {
+        return py_string_to_rust(s, "Relationship spec string").map(Some);
+    }
+    Ok(value.extract().ok())
 }
 
 fn selectin_spec_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<String> {
-    dict.get_item(key)?
-        .ok_or_else(|| {
-            make_voyager_err(
-                voyager_ogm::ErrorCode::InvalidSpec,
-                format!("Missing required key '{key}'"),
-            )
-        })?
-        .extract()
+    let value = dict.get_item(key)?.ok_or_else(|| {
+        make_voyager_err(
+            voyager_ogm::ErrorCode::InvalidSpec,
+            format!("Missing required key '{key}'"),
+        )
+    })?;
+    extract_utf8_string(&value, "SelectInLoadSpec string")
 }
 
 fn selectin_spec_strings(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<String>> {
-    dict.get_item(key)?
-        .ok_or_else(|| {
-            make_voyager_err(
-                voyager_ogm::ErrorCode::InvalidSpec,
-                format!("Missing required key '{key}'"),
-            )
-        })?
-        .extract()
+    let value = dict.get_item(key)?.ok_or_else(|| {
+        make_voyager_err(
+            voyager_ogm::ErrorCode::InvalidSpec,
+            format!("Missing required key '{key}'"),
+        )
+    })?;
+    extract_utf8_string_list(&value, "SelectInLoadSpec string list")
 }
 
 fn selectin_spec_optional_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
     match dict.get_item(key)? {
         None => Ok(None),
         Some(value) if value.is_none() => Ok(None),
-        Some(value) => Ok(Some(value.extract()?)),
+        Some(value) => extract_utf8_string(&value, "SelectInLoadSpec string").map(Some),
     }
 }
 
@@ -2316,7 +2634,23 @@ fn selectin_spec_columns(
                 Ok(Vec::new())
             }
         }
-        Some(value) => value.extract(),
+        Some(value) => {
+            if let Ok(s) = value.cast::<PyString>() {
+                py_string_to_rust(s, "SelectInLoadSpec column")?;
+            }
+            let items: Vec<Bound<'_, PyAny>> = value.extract()?;
+            items
+                .into_iter()
+                .map(|item| {
+                    let (name, column): (Bound<'_, PyString>, Bound<'_, PyString>) =
+                        item.extract()?;
+                    Ok((
+                        py_string_to_rust(&name, "SelectInLoadSpec column")?,
+                        py_string_to_rust(&column, "SelectInLoadSpec column")?,
+                    ))
+                })
+                .collect()
+        }
     }
 }
 
@@ -2357,8 +2691,7 @@ fn relationship_spec_properties(dict: &Bound<'_, PyDict>) -> PyResult<Vec<(Strin
     if properties.is_none() {
         return Ok(Vec::new());
     }
-    let properties = properties.extract::<Vec<(String, Bound<'_, PyAny>)>>()?;
-    optional_property_list_to_literals(Some(properties))
+    optional_property_list_to_literals(Some(&properties))
 }
 
 /// The labels or relationship types on one sequence path step.
@@ -2380,7 +2713,7 @@ fn parse_path_step_labels(
             item, kind,
         )?));
     }
-    let labels: Vec<String> = extract_required(
+    let labels: Vec<String> = extract_required_string_list(
         item,
         path,
         "an array of string labels or a LabelExpr object",
@@ -2399,7 +2732,7 @@ fn build_path_steps_into_builder(
         let tuple = expect_spec_array(&step, &step_path, "path step")?;
         let tag_path = step_path.index(0);
         let tag: String =
-            extract_required(&tuple.get_item(0)?, &tag_path, "a string path step tag")?;
+            extract_required_string(&tuple.get_item(0)?, &tag_path, "a string path step tag")?;
         match tag.as_str() {
             "node" => {
                 check_spec_arity(
@@ -2416,7 +2749,7 @@ fn build_path_steps_into_builder(
                     4,
                     "[node, variable, labels, properties]",
                 )?;
-                let var: Option<String> = extract_required(
+                let var: Option<String> = extract_required_optional_string(
                     &tuple.get_item(1)?,
                     &step_path.index(1),
                     "a string or null variable",
@@ -2462,8 +2795,11 @@ fn build_path_steps_into_builder(
                     "[edge, direction, types, variable, min_hops, max_hops, properties]",
                 )?;
                 let dir_path = step_path.index(1);
-                let dir_str: String =
-                    extract_required(&tuple.get_item(1)?, &dir_path, "a string edge direction")?;
+                let dir_str: String = extract_required_string(
+                    &tuple.get_item(1)?,
+                    &dir_path,
+                    "a string edge direction",
+                )?;
                 let dir =
                     parse_direction(&dir_str).map_err(|e| path_error(&dir_path, e.to_string()))?;
                 let edge_types = parse_path_step_labels(
@@ -2472,9 +2808,11 @@ fn build_path_steps_into_builder(
                     "relationship type",
                 )?;
                 let var: Option<String> = match optional_step_item(&tuple, 3)? {
-                    Some(item) => {
-                        extract_required(&item, &step_path.index(3), "a string or null variable")?
-                    }
+                    Some(item) => extract_required_optional_string(
+                        &item,
+                        &step_path.index(3),
+                        "a string or null variable",
+                    )?,
                     None => None,
                 };
                 let min_hops: Option<u32> = match optional_step_item(&tuple, 4)? {
@@ -2490,7 +2828,8 @@ fn build_path_steps_into_builder(
                     Some(item) => {
                         if item.is_none() {
                             Some(Ok(None))
-                        } else if let Ok(s) = item.extract::<String>() {
+                        } else if item.is_instance_of::<PyString>() {
+                            let s = extract_utf8_string(&item, "Path step hop bound")?;
                             if s == "unbounded" {
                                 Some(Err(()))
                             } else {
@@ -2996,15 +3335,21 @@ impl PyQueryBuilder {
         self.inner.last_merged_variable()
     }
 
-    fn is_variable_declared(&self, var: &str) -> bool {
-        self.inner.is_variable_declared(var)
+    fn is_variable_declared(
+        &self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+    ) -> bool {
+        self.inner.is_variable_declared(&var)
     }
 
     fn has_union(&self) -> bool {
         self.inner.has_union()
     }
 
-    fn find_variables_by_labels(&self, labels: Vec<String>) -> Vec<String> {
+    fn find_variables_by_labels(
+        &self,
+        #[pyo3(from_py_with = extract_query_string_list)] labels: Vec<String>,
+    ) -> Vec<String> {
         self.inner.find_variables_by_labels(&labels)
     }
 
@@ -3038,7 +3383,7 @@ impl PyQueryBuilder {
     fn import_match_patterns(
         &mut self,
         other: &Bound<'_, PyQueryBuilder>,
-        seen_vars: Option<Vec<String>>,
+        #[pyo3(from_py_with = extract_query_optional_string_list)] seen_vars: Option<Vec<String>>,
     ) -> PyResult<Vec<String>> {
         let mut other_ref = other.borrow_mut();
         let mut vars_set: std::collections::HashSet<String> =
@@ -3052,16 +3397,12 @@ impl PyQueryBuilder {
     #[pyo3(signature = (variable=None, labels=vec![], properties=None))]
     fn node(
         &mut self,
-        variable: Option<String>,
-        labels: Vec<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        #[pyo3(from_py_with = extract_query_string_list)] labels: Vec<String>,
+        properties: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         if let Some(props) = properties {
-            let mut props_lit = Vec::with_capacity(props.len());
-            for (k, v) in props {
-                let lit = py_to_literal(&v)?;
-                props_lit.push((k, lit));
-            }
+            let props_lit = optional_property_list_to_literals(Some(props))?;
             self.inner.node_with_props(variable, labels, props_lit);
         } else {
             self.inner.node(variable, labels);
@@ -3074,8 +3415,10 @@ impl PyQueryBuilder {
     fn node_label_expr(
         &mut self,
         expr: &Bound<'_, PyAny>,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        #[pyo3(from_py_with = extract_optional_property_pairs)] properties: Option<
+            PropertyPairs<'_>,
+        >,
     ) -> PyResult<()> {
         let label_expr = py_to_label_expression(expr, "node label")?;
         let handles = label_expr_property_handles(&mut self.inner, properties)?;
@@ -3091,16 +3434,12 @@ impl PyQueryBuilder {
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn to(
         &mut self,
-        edge_types: Vec<String>,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_string_list)] edge_types: Vec<String>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        properties: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         if let Some(props) = properties {
-            let mut props_lit = Vec::with_capacity(props.len());
-            for (k, v) in props {
-                let lit = py_to_literal(&v)?;
-                props_lit.push((k, lit));
-            }
+            let props_lit = optional_property_list_to_literals(Some(props))?;
             self.inner.to_with_props(edge_types, variable, props_lit);
         } else {
             self.inner.to(edge_types, variable);
@@ -3113,8 +3452,10 @@ impl PyQueryBuilder {
     fn out_label_expr(
         &mut self,
         expr: &Bound<'_, PyAny>,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        #[pyo3(from_py_with = extract_optional_property_pairs)] properties: Option<
+            PropertyPairs<'_>,
+        >,
     ) -> PyResult<()> {
         let label_expr = py_to_label_expression(expr, "relationship type")?;
         let handles = label_expr_property_handles(&mut self.inner, properties)?;
@@ -3131,16 +3472,12 @@ impl PyQueryBuilder {
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn from_edge(
         &mut self,
-        edge_types: Vec<String>,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_string_list)] edge_types: Vec<String>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        properties: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         if let Some(props) = properties {
-            let mut props_lit = Vec::with_capacity(props.len());
-            for (k, v) in props {
-                let lit = py_to_literal(&v)?;
-                props_lit.push((k, lit));
-            }
+            let props_lit = optional_property_list_to_literals(Some(props))?;
             self.inner.from_with_props(edge_types, variable, props_lit);
         } else {
             self.inner.from(edge_types, variable);
@@ -3153,8 +3490,10 @@ impl PyQueryBuilder {
     fn in_label_expr(
         &mut self,
         expr: &Bound<'_, PyAny>,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        #[pyo3(from_py_with = extract_optional_property_pairs)] properties: Option<
+            PropertyPairs<'_>,
+        >,
     ) -> PyResult<()> {
         let label_expr = py_to_label_expression(expr, "relationship type")?;
         let handles = label_expr_property_handles(&mut self.inner, properties)?;
@@ -3170,16 +3509,12 @@ impl PyQueryBuilder {
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn edge(
         &mut self,
-        edge_types: Vec<String>,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_string_list)] edge_types: Vec<String>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        properties: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         if let Some(props) = properties {
-            let mut props_lit = Vec::with_capacity(props.len());
-            for (k, v) in props {
-                let lit = py_to_literal(&v)?;
-                props_lit.push((k, lit));
-            }
+            let props_lit = optional_property_list_to_literals(Some(props))?;
             self.inner.edge_with_props(edge_types, variable, props_lit);
         } else {
             self.inner.edge(edge_types, variable);
@@ -3192,8 +3527,10 @@ impl PyQueryBuilder {
     fn edge_label_expr(
         &mut self,
         expr: &Bound<'_, PyAny>,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        #[pyo3(from_py_with = extract_optional_property_pairs)] properties: Option<
+            PropertyPairs<'_>,
+        >,
     ) -> PyResult<()> {
         let label_expr = py_to_label_expression(expr, "relationship type")?;
         let handles = label_expr_property_handles(&mut self.inner, properties)?;
@@ -3217,7 +3554,10 @@ impl PyQueryBuilder {
     }
 
     #[pyo3(signature = (variable=None))]
-    fn trail(&mut self, variable: Option<String>) {
+    fn trail(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+    ) {
         self.inner.trail();
         if let Some(v) = variable {
             self.inner.path_variable(v);
@@ -3225,7 +3565,10 @@ impl PyQueryBuilder {
     }
 
     #[pyo3(signature = (variable=None))]
-    fn simple(&mut self, variable: Option<String>) {
+    fn simple(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+    ) {
         self.inner.simple();
         if let Some(v) = variable {
             self.inner.path_variable(v);
@@ -3233,7 +3576,10 @@ impl PyQueryBuilder {
     }
 
     #[pyo3(signature = (variable=None))]
-    fn acyclic(&mut self, variable: Option<String>) {
+    fn acyclic(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+    ) {
         self.inner.acyclic();
         if let Some(v) = variable {
             self.inner.path_variable(v);
@@ -3241,18 +3587,24 @@ impl PyQueryBuilder {
     }
 
     #[pyo3(signature = (variable=None))]
-    fn walk(&mut self, variable: Option<String>) {
+    fn walk(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+    ) {
         self.inner.walk();
         if let Some(v) = variable {
             self.inner.path_variable(v);
         }
     }
 
-    fn path_variable(&mut self, variable: String) {
+    fn path_variable(&mut self, #[pyo3(from_py_with = extract_query_string)] variable: String) {
         self.inner.path_variable(variable);
     }
 
-    fn path_mode(&mut self, mode: String) -> PyResult<()> {
+    fn path_mode(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] mode: String,
+    ) -> PyResult<()> {
         let m = match mode.to_ascii_lowercase().as_str() {
             "trail" => voyager_ogm::ast::PathMode::Trail,
             "simple" => voyager_ogm::ast::PathMode::Simple,
@@ -3280,9 +3632,13 @@ impl PyQueryBuilder {
     }
 
     #[pyo3(signature = (expr, alias=None))]
-    fn select_expr(&mut self, expr: &Bound<'_, PyAny>, alias: Option<String>) -> PyResult<()> {
+    fn select_expr(
+        &mut self,
+        expr: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = extract_query_optional_string)] alias: Option<String>,
+    ) -> PyResult<()> {
         if let Ok(tuple) = expr.cast::<PyTuple>() {
-            let tag: Option<String> = tuple.get_item(0)?.extract().ok();
+            let tag = extract_optional_string_lenient(&tuple.get_item(0)?, "Query string")?;
             if tag.as_deref() == Some("agg") {
                 check_spec_arity_bounded(
                     tuple,
@@ -3292,9 +3648,10 @@ impl PyQueryBuilder {
                     4,
                     "[agg, expression, func, alias]",
                 )?;
-                let func: String = tuple.get_item(2)?.extract()?;
+                let func = extract_utf8_string(&tuple.get_item(2)?, "Aggregation function")?;
                 let agg = parse_aggregation_func(&func)?;
-                let tuple_alias: Option<String> = tuple.get_item(3)?.extract().ok();
+                let tuple_alias =
+                    extract_optional_string_lenient(&tuple.get_item(3)?, "Projection alias")?;
                 let inner = tuple.get_item(1)?;
                 let h = py_to_node_handle(&mut self.inner, &inner)?;
                 self.inner.select_aggregate(h, agg, alias.or(tuple_alias));
@@ -3302,7 +3659,8 @@ impl PyQueryBuilder {
             }
             if tag.as_deref() == Some("alias") {
                 let inner = tuple.get_item(1)?;
-                let tuple_alias: Option<String> = tuple.get_item(2)?.extract().ok();
+                let tuple_alias =
+                    extract_optional_string_lenient(&tuple.get_item(2)?, "Projection alias")?;
                 let inner_h = py_to_node_handle(&mut self.inner, &inner)?;
                 self.inner.select_expr(inner_h, alias.or(tuple_alias));
                 return Ok(());
@@ -3314,7 +3672,11 @@ impl PyQueryBuilder {
     }
 
     #[pyo3(signature = (expr, alias=None))]
-    fn custom_expr(&mut self, expr: &Bound<'_, PyAny>, alias: Option<String>) -> PyResult<()> {
+    fn custom_expr(
+        &mut self,
+        expr: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = extract_query_optional_string)] alias: Option<String>,
+    ) -> PyResult<()> {
         self.select_expr(expr, alias)
     }
 
@@ -3325,9 +3687,9 @@ impl PyQueryBuilder {
 
     fn where_property(
         &mut self,
-        var: String,
-        prop: String,
-        op: String,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        #[pyo3(from_py_with = extract_query_string)] op: String,
         val: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let op_parsed = parse_binary_op(&op)?;
@@ -3336,64 +3698,119 @@ impl PyQueryBuilder {
         Ok(())
     }
 
-    fn where_eq(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_eq(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::Eq, lit);
         Ok(())
     }
 
-    fn where_gt(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_gt(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::Gt, lit);
         Ok(())
     }
 
-    fn where_gte(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_gte(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::Gte, lit);
         Ok(())
     }
 
-    fn where_lt(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_lt(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::Lt, lit);
         Ok(())
     }
 
-    fn where_lte(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_lte(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::Lte, lit);
         Ok(())
     }
 
-    fn where_ne(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_ne(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::Neq, lit);
         Ok(())
     }
 
-    fn where_in(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_in(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::In, lit);
         Ok(())
     }
 
-    fn where_not_in(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn where_not_in(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.where_property(var, prop, BinaryOp::NotIn, lit);
         Ok(())
     }
 
-    fn where_contains(&mut self, var: String, prop: String, val: String) {
+    fn where_contains(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        #[pyo3(from_py_with = extract_query_string)] val: String,
+    ) {
         self.inner.where_contains(var, prop, val);
     }
 
-    fn where_starts_with(&mut self, var: String, prop: String, val: String) {
+    fn where_starts_with(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        #[pyo3(from_py_with = extract_query_string)] val: String,
+    ) {
         self.inner
             .where_property(var, prop, BinaryOp::StartsWith, LiteralValue::String(val));
     }
 
-    fn where_ends_with(&mut self, var: String, prop: String, val: String) {
+    fn where_ends_with(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        #[pyo3(from_py_with = extract_query_string)] val: String,
+    ) {
         self.inner
             .where_property(var, prop, BinaryOp::EndsWith, LiteralValue::String(val));
     }
@@ -3426,37 +3843,42 @@ impl PyQueryBuilder {
         self.inner.merge();
     }
 
-    #[pyo3(signature = (source, rel_type, target, direction="outgoing", variable=None, properties=None))]
+    #[pyo3(signature = (source, rel_type, target, direction="outgoing".to_string(), variable=None, properties=None))]
     fn create_relationship(
         &mut self,
-        source: String,
-        rel_type: String,
-        target: String,
-        direction: &str,
-        variable: Option<String>,
-        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+        #[pyo3(from_py_with = extract_query_string)] source: String,
+        #[pyo3(from_py_with = extract_query_string)] rel_type: String,
+        #[pyo3(from_py_with = extract_query_string)] target: String,
+        #[pyo3(from_py_with = extract_query_string)] direction: String,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
+        #[pyo3(from_py_with = extract_optional_property_pairs)] properties: Option<
+            PropertyPairs<'_>,
+        >,
     ) -> PyResult<()> {
-        let direction = parse_direction(direction)?;
-        let properties = optional_property_list_to_literals(properties)?;
+        let direction = parse_direction(&direction)?;
+        let properties = property_pairs_to_literals(properties)?;
         self.inner
             .create_relationship(source, rel_type, direction, variable, target, properties)
             .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
-    #[pyo3(signature = (source, rel_type, target, direction="outgoing", variable=None, properties=None))]
+    #[pyo3(signature = (source, rel_type, target, direction="outgoing".to_string(), variable=None, properties=None))]
     fn merge_relationship(
         &mut self,
-        source: String,
-        rel_type: String,
-        target: String,
-        direction: &str,
-        variable: Option<String>,
+        #[pyo3(from_py_with = extract_query_string)] source: String,
+        #[pyo3(from_py_with = extract_query_string)] rel_type: String,
+        #[pyo3(from_py_with = extract_query_string)] target: String,
+        #[pyo3(from_py_with = extract_query_string)] direction: String,
+        #[pyo3(from_py_with = extract_query_optional_string)] variable: Option<String>,
         properties: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let direction = parse_direction(direction)?;
+        let direction = parse_direction(&direction)?;
         let mut parts = MergeRelationshipProperties::new();
         if let Some(bundle) = properties {
+            if let Ok(s) = bundle.cast::<PyString>() {
+                py_string_to_rust(s, "Merge relationship properties")?;
+            }
             let bundle = bundle.cast::<PyTuple>().map_err(|_| {
                 PyTypeError::new_err(
                     "merge_relationship properties must be a (key, shared, create_only) tuple of property lists",
@@ -3564,12 +3986,14 @@ impl PyQueryBuilder {
             "edge_element_id_alias",
         ];
         for key in spec.keys() {
-            let key_str: String = key.extract().map_err(|_| {
-                make_voyager_err(
+            let key_str: String = if let Ok(s) = key.cast::<PyString>() {
+                py_string_to_rust(s, "SelectInLoadSpec key")?
+            } else {
+                return Err(make_voyager_err(
                     voyager_ogm::ErrorCode::InvalidSpec,
                     "SelectInLoadSpec keys must be strings",
-                )
-            })?;
+                ));
+            };
             if !ALLOWED_KEYS.contains(&key_str.as_str()) {
                 return Err(make_voyager_err(
                     voyager_ogm::ErrorCode::InvalidSpec,
@@ -3604,13 +4028,23 @@ impl PyQueryBuilder {
         Ok(())
     }
 
-    fn on_create_set(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn on_create_set(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.on_create_set(var, prop, lit);
         Ok(())
     }
 
-    fn on_match_set(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn on_match_set(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.on_match_set(var, prop, lit);
         Ok(())
@@ -3618,8 +4052,8 @@ impl PyQueryBuilder {
 
     fn on_create_and_match_set(
         &mut self,
-        var: String,
-        prop: String,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
         val: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
@@ -3629,8 +4063,8 @@ impl PyQueryBuilder {
 
     fn fold_merge_eq(
         &mut self,
-        variable: String,
-        property: String,
+        #[pyo3(from_py_with = extract_query_string)] variable: String,
+        #[pyo3(from_py_with = extract_query_string)] property: String,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let lit = py_to_literal(value)?;
@@ -3639,53 +4073,83 @@ impl PyQueryBuilder {
             .map_err(errors::core_err_to_py)
     }
 
-    fn set_property(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn set_property(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.set_property(var, prop, lit);
         Ok(())
     }
 
-    fn set_merge(&mut self, var: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn set_merge(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let lit = py_to_literal(val)?;
         self.inner.set_merge(var, lit);
         Ok(())
     }
 
-    fn delete(&mut self, targets: Vec<String>) {
+    fn delete(&mut self, #[pyo3(from_py_with = extract_query_string_list)] targets: Vec<String>) {
         self.inner.delete(targets);
     }
 
-    fn detach_delete(&mut self, targets: Vec<String>) {
+    fn detach_delete(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string_list)] targets: Vec<String>,
+    ) {
         self.inner.detach_delete(targets);
     }
 
-    fn unwind(&mut self, param_name: String, alias: String) -> PyResult<()> {
+    fn unwind(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] param_name: String,
+        #[pyo3(from_py_with = extract_query_string)] alias: String,
+    ) -> PyResult<()> {
         self.inner.unwind_param(param_name, alias);
         self.take_builder_error()
     }
 
     #[pyo3(signature = (url, with_headers=true, alias="row".to_string()))]
-    fn load_csv(&mut self, url: String, with_headers: bool, alias: String) -> PyResult<()> {
+    fn load_csv(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] url: String,
+        with_headers: bool,
+        #[pyo3(from_py_with = extract_query_string)] alias: String,
+    ) -> PyResult<()> {
         self.inner.load_csv(url, with_headers, alias);
         self.take_builder_error()
     }
 
-    fn remove_property(&mut self, var: String, prop: String) {
+    fn remove_property(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+    ) {
         self.inner.remove_property(var, prop);
     }
 
     #[pyo3(signature = (var, prop, alias=None))]
-    fn field(&mut self, var: String, prop: String, alias: Option<String>) {
+    fn field(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        #[pyo3(from_py_with = extract_query_optional_string)] alias: Option<String>,
+    ) {
         self.inner.field(var, prop, alias);
     }
 
     #[pyo3(signature = (var, prop, func, alias=None))]
     fn aggregate(
         &mut self,
-        var: String,
-        prop: String,
-        func: String,
-        alias: Option<String>,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        #[pyo3(from_py_with = extract_query_string)] func: String,
+        #[pyo3(from_py_with = extract_query_optional_string)] alias: Option<String>,
     ) -> PyResult<()> {
         let agg = parse_aggregation_func(&func)?;
         if prop == "*" || prop.is_empty() {
@@ -3701,8 +4165,8 @@ impl PyQueryBuilder {
     fn aggregate_expr(
         &mut self,
         expr: &Bound<'_, PyAny>,
-        func: String,
-        alias: Option<String>,
+        #[pyo3(from_py_with = extract_query_string)] func: String,
+        #[pyo3(from_py_with = extract_query_optional_string)] alias: Option<String>,
     ) -> PyResult<()> {
         let agg = parse_aggregation_func(&func)?;
         let expression = py_to_node_handle(&mut self.inner, expr)?;
@@ -3710,7 +4174,12 @@ impl PyQueryBuilder {
         Ok(())
     }
 
-    fn order_by(&mut self, var: String, prop: String, ascending: bool) {
+    fn order_by(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] var: String,
+        #[pyo3(from_py_with = extract_query_string)] prop: String,
+        ascending: bool,
+    ) {
         if ascending {
             self.inner.order_by_asc(var, prop);
         } else {
@@ -3732,7 +4201,10 @@ impl PyQueryBuilder {
         self.inner.limit(limit);
     }
 
-    fn limit_param(&mut self, name: String) -> PyResult<()> {
+    fn limit_param(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] name: String,
+    ) -> PyResult<()> {
         let name = strip_leading_dollar(name);
         if name.is_empty() {
             return Err(PyValueError::new_err(
@@ -3747,7 +4219,10 @@ impl PyQueryBuilder {
         self.inner.skip(skip);
     }
 
-    fn skip_param(&mut self, name: String) -> PyResult<()> {
+    fn skip_param(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] name: String,
+    ) -> PyResult<()> {
         let name = strip_leading_dollar(name);
         if name.is_empty() {
             return Err(PyValueError::new_err(
@@ -3762,7 +4237,10 @@ impl PyQueryBuilder {
         self.inner.offset(offset);
     }
 
-    fn offset_param(&mut self, name: String) -> PyResult<()> {
+    fn offset_param(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] name: String,
+    ) -> PyResult<()> {
         let name = strip_leading_dollar(name);
         if name.is_empty() {
             return Err(PyValueError::new_err(
@@ -3773,7 +4251,11 @@ impl PyQueryBuilder {
         Ok(())
     }
 
-    fn let_(&mut self, variable: String, expr: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn let_(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string)] variable: String,
+        expr: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let h = py_to_node_handle(&mut self.inner, expr)?;
         self.inner.let_(variable, h);
         self.take_builder_error()
@@ -3797,7 +4279,7 @@ impl PyQueryBuilder {
     #[pyo3(signature = (procedure_name, args=vec![], kwargs=None))]
     fn call_procedure(
         &mut self,
-        procedure_name: String,
+        #[pyo3(from_py_with = extract_query_string)] procedure_name: String,
         args: Vec<Bound<'_, PyAny>>,
         kwargs: Option<Bound<'_, PyDict>>,
     ) -> PyResult<()> {
@@ -3819,7 +4301,10 @@ impl PyQueryBuilder {
         Ok(())
     }
 
-    fn yield_items(&mut self, items: Vec<String>) {
+    fn yield_items(
+        &mut self,
+        #[pyo3(from_py_with = extract_query_string_list)] items: Vec<String>,
+    ) {
         self.inner.yield_items(items);
     }
 
@@ -3835,7 +4320,7 @@ impl PyQueryBuilder {
     fn call_subquery(
         &mut self,
         subquery: &Bound<'_, PyAny>,
-        import_vars: Vec<String>,
+        #[pyo3(from_py_with = extract_query_string_list)] import_vars: Vec<String>,
         in_transactions: bool,
         batch_size: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
@@ -3881,28 +4366,28 @@ impl PyQueryBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (dialect, is_relationship, target_name, falkordb_target, query_string, properties=vec![], yield_node="node", yield_score="score"))]
+    #[pyo3(signature = (dialect, is_relationship, target_name, falkordb_target, query_string, properties=vec![], yield_node="node".to_string(), yield_score="score".to_string()))]
     fn fulltext_search(
         &mut self,
-        dialect: &str,
+        #[pyo3(from_py_with = extract_query_string)] dialect: String,
         is_relationship: bool,
-        target_name: &str,
-        falkordb_target: &str,
-        query_string: &str,
-        properties: Vec<String>,
-        yield_node: &str,
-        yield_score: &str,
+        #[pyo3(from_py_with = extract_query_string)] target_name: String,
+        #[pyo3(from_py_with = extract_query_string)] falkordb_target: String,
+        #[pyo3(from_py_with = extract_query_string)] query_string: String,
+        #[pyo3(from_py_with = extract_query_string_list)] properties: Vec<String>,
+        #[pyo3(from_py_with = extract_query_string)] yield_node: String,
+        #[pyo3(from_py_with = extract_query_string)] yield_score: String,
     ) -> PyResult<()> {
-        let d = DdlDialect::parse_str(dialect).unwrap_or(DdlDialect::Cypher);
+        let d = DdlDialect::parse_str(&dialect).unwrap_or(DdlDialect::Cypher);
         self.inner.fulltext_search(
             d,
             is_relationship,
-            target_name,
-            falkordb_target,
-            query_string,
+            &target_name,
+            &falkordb_target,
+            &query_string,
             &properties,
-            Some(yield_node),
-            Some(yield_score),
+            Some(&yield_node),
+            Some(&yield_score),
         );
         Ok(())
     }
@@ -4589,14 +5074,14 @@ impl PyUnitOfWorkScope {
 /// `labels` accepts either one label string or the full declared label list. The
 /// keyword alias `label` is accepted for callers that used the old parameter name.
 #[pyfunction]
-#[pyo3(signature = (labels=None, properties=None, batch_param="batch", row_alias="row", dialect="cypher", graph_name=None, *, label=None))]
+#[pyo3(signature = (labels=None, properties=None, batch_param="batch".to_string(), row_alias="row".to_string(), dialect="cypher".to_string(), graph_name=None, *, label=None))]
 fn compile_bulk_create<'py>(
     labels: Option<Bound<'py, PyAny>>,
-    properties: Option<Vec<String>>,
-    batch_param: &str,
-    row_alias: &str,
-    dialect: &str,
-    graph_name: Option<String>,
+    #[pyo3(from_py_with = extract_query_optional_string_list)] properties: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_query_string)] batch_param: String,
+    #[pyo3(from_py_with = extract_query_string)] row_alias: String,
+    #[pyo3(from_py_with = extract_query_string)] dialect: String,
+    #[pyo3(from_py_with = extract_query_optional_string)] graph_name: Option<String>,
     label: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let labels = labels.or(label).ok_or_else(|| {
@@ -4606,19 +5091,15 @@ fn compile_bulk_create<'py>(
     let properties = properties.ok_or_else(|| {
         PyTypeError::new_err("compile_bulk_create() missing required argument: 'properties'")
     })?;
-    let label_strings: Vec<String> = if let Ok(single) = labels.extract::<String>() {
-        vec![single]
-    } else {
-        labels.extract::<Vec<String>>()?
-    };
+    let label_strings = extract_bulk_labels(&labels)?;
     let label_refs: Vec<&str> = label_strings.iter().map(String::as_str).collect();
     let prop_refs: Vec<&str> = properties.iter().map(|s| s.as_str()).collect();
     let compiled = voyager_ogm::bulk::compile_bulk_create_with_graph(
         &label_refs,
         &prop_refs,
-        batch_param,
-        row_alias,
-        dialect,
+        &batch_param,
+        &row_alias,
+        &dialect,
         graph_name.as_deref(),
     )
     .map_err(errors::core_err_to_py)?;
@@ -4635,26 +5116,26 @@ fn compile_bulk_create<'py>(
 
 /// Compiles a high-speed bulk upsert / MERGE Cypher/GQL query: `UNWIND $batch AS row MERGE ...`.
 #[pyfunction]
-#[pyo3(signature = (label, key_property, properties, batch_param="batch", row_alias="row", dialect="cypher", graph_name=None))]
+#[pyo3(signature = (label, key_property, properties, batch_param="batch".to_string(), row_alias="row".to_string(), dialect="cypher".to_string(), graph_name=None))]
 fn compile_bulk_merge<'py>(
-    label: String,
-    key_property: String,
+    #[pyo3(from_py_with = extract_query_string)] label: String,
+    #[pyo3(from_py_with = extract_query_string)] key_property: String,
     properties: Bound<'py, PyAny>,
-    batch_param: &str,
-    row_alias: &str,
-    dialect: &str,
-    graph_name: Option<String>,
+    #[pyo3(from_py_with = extract_query_string)] batch_param: String,
+    #[pyo3(from_py_with = extract_query_string)] row_alias: String,
+    #[pyo3(from_py_with = extract_query_string)] dialect: String,
+    #[pyo3(from_py_with = extract_query_optional_string)] graph_name: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let py = properties.py();
-    let prop_strings: Vec<String> = properties.extract()?;
+    let prop_strings: Vec<String> = extract_utf8_string_list(&properties, "Bulk property")?;
     let prop_refs: Vec<&str> = prop_strings.iter().map(|s| s.as_str()).collect();
     let compiled = voyager_ogm::bulk::compile_bulk_merge_with_graph(
         &label,
         &key_property,
         &prop_refs,
-        batch_param,
-        row_alias,
-        dialect,
+        &batch_param,
+        &row_alias,
+        &dialect,
         graph_name.as_deref(),
     )
     .map_err(errors::core_err_to_py)?;
@@ -4671,15 +5152,15 @@ fn compile_bulk_merge<'py>(
 
 /// Compiles a bulk upsert with properties that are assigned only on creation.
 #[pyfunction]
-#[pyo3(signature = (label, key_property, properties, create_only_properties, dialect="cypher", graph_name=None))]
+#[pyo3(signature = (label, key_property, properties, create_only_properties, dialect="cypher".to_string(), graph_name=None))]
 fn compile_bulk_merge_create_only<'py>(
     py: Python<'py>,
-    label: String,
-    key_property: String,
-    properties: Vec<String>,
-    create_only_properties: Vec<String>,
-    dialect: &str,
-    graph_name: Option<String>,
+    #[pyo3(from_py_with = extract_query_string)] label: String,
+    #[pyo3(from_py_with = extract_query_string)] key_property: String,
+    #[pyo3(from_py_with = extract_query_string_list)] properties: Vec<String>,
+    #[pyo3(from_py_with = extract_query_string_list)] create_only_properties: Vec<String>,
+    #[pyo3(from_py_with = extract_query_string)] dialect: String,
+    #[pyo3(from_py_with = extract_query_optional_string)] graph_name: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let prop_refs: Vec<&str> = properties.iter().map(|s| s.as_str()).collect();
     let create_only_refs: Vec<&str> = create_only_properties.iter().map(|s| s.as_str()).collect();
@@ -4692,7 +5173,7 @@ fn compile_bulk_merge_create_only<'py>(
             extra_labels: &[],
             batch_param: "batch",
             row_alias: "row",
-            dialect,
+            dialect: &dialect,
             graph_name: graph_name.as_deref(),
         })
         .map_err(errors::core_err_to_py)?;
@@ -4712,18 +5193,18 @@ fn compile_bulk_merge_create_only<'py>(
 /// Uses the fixed `batch`/`row` names the ingestion plans emit. `extra_labels` are
 /// added only when the node is created.
 #[pyfunction]
-#[pyo3(signature = (label, key_property, properties, create_only_properties, extra_labels, dialect="cypher", graph_name=None))]
+#[pyo3(signature = (label, key_property, properties, create_only_properties, extra_labels, dialect="cypher".to_string(), graph_name=None))]
 fn compile_bulk_merge_labels<'py>(
-    label: String,
-    key_property: String,
+    #[pyo3(from_py_with = extract_query_string)] label: String,
+    #[pyo3(from_py_with = extract_query_string)] key_property: String,
     properties: Bound<'py, PyAny>,
-    create_only_properties: Vec<String>,
-    extra_labels: Vec<String>,
-    dialect: &str,
-    graph_name: Option<String>,
+    #[pyo3(from_py_with = extract_query_string_list)] create_only_properties: Vec<String>,
+    #[pyo3(from_py_with = extract_query_string_list)] extra_labels: Vec<String>,
+    #[pyo3(from_py_with = extract_query_string)] dialect: String,
+    #[pyo3(from_py_with = extract_query_optional_string)] graph_name: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let py = properties.py();
-    let prop_strings: Vec<String> = properties.extract()?;
+    let prop_strings: Vec<String> = extract_utf8_string_list(&properties, "Bulk property")?;
     let prop_refs: Vec<&str> = prop_strings.iter().map(|s| s.as_str()).collect();
     let create_only_refs: Vec<&str> = create_only_properties.iter().map(|s| s.as_str()).collect();
     let extra_label_refs: Vec<&str> = extra_labels.iter().map(String::as_str).collect();
@@ -4736,7 +5217,7 @@ fn compile_bulk_merge_labels<'py>(
             extra_labels: &extra_label_refs,
             batch_param: "batch",
             row_alias: "row",
-            dialect,
+            dialect: &dialect,
             graph_name: graph_name.as_deref(),
         })
         .map_err(errors::core_err_to_py)?;
@@ -4754,19 +5235,19 @@ fn compile_bulk_merge_labels<'py>(
 /// Compiles a high-speed bulk relationship creation query.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (rel_type, properties, from_label, from_key, to_label, to_key, batch_param="batch", row_alias="row", dialect="cypher", graph_name=None))]
+#[pyo3(signature = (rel_type, properties, from_label, from_key, to_label, to_key, batch_param="batch".to_string(), row_alias="row".to_string(), dialect="cypher".to_string(), graph_name=None))]
 fn compile_bulk_create_rel<'py>(
     py: Python<'py>,
-    rel_type: String,
-    properties: Vec<String>,
-    from_label: String,
-    from_key: String,
-    to_label: String,
-    to_key: String,
-    batch_param: &str,
-    row_alias: &str,
-    dialect: &str,
-    graph_name: Option<String>,
+    #[pyo3(from_py_with = extract_query_string)] rel_type: String,
+    #[pyo3(from_py_with = extract_query_string_list)] properties: Vec<String>,
+    #[pyo3(from_py_with = extract_query_string)] from_label: String,
+    #[pyo3(from_py_with = extract_query_string)] from_key: String,
+    #[pyo3(from_py_with = extract_query_string)] to_label: String,
+    #[pyo3(from_py_with = extract_query_string)] to_key: String,
+    #[pyo3(from_py_with = extract_query_string)] batch_param: String,
+    #[pyo3(from_py_with = extract_query_string)] row_alias: String,
+    #[pyo3(from_py_with = extract_query_string)] dialect: String,
+    #[pyo3(from_py_with = extract_query_optional_string)] graph_name: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let prop_refs: Vec<&str> = properties.iter().map(|s| s.as_str()).collect();
     let config = voyager_ogm::bulk::BulkRelConfig {
@@ -4776,9 +5257,9 @@ fn compile_bulk_create_rel<'py>(
         from_key: &from_key,
         to_label: &to_label,
         to_key: &to_key,
-        batch_param,
-        row_alias,
-        dialect,
+        batch_param: &batch_param,
+        row_alias: &row_alias,
+        dialect: &dialect,
         graph_name: graph_name.as_deref(),
     };
     let compiled = voyager_ogm::bulk::compile_bulk_create_rel_with_config(&config)
@@ -4863,7 +5344,10 @@ fn py_spec_to_json_value_depth(
     } else if let Ok(f) = val.cast::<PyFloat>() {
         Ok(json_value_for_float(f.value()))
     } else if let Ok(s) = val.cast::<PyString>() {
-        Ok(serde_json::Value::String(s.to_string_lossy().into_owned()))
+        Ok(serde_json::Value::String(py_string_to_rust(
+            s,
+            "Query Spec string",
+        )?))
     } else if let Ok(list) = val.cast::<PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list {
@@ -4880,7 +5364,7 @@ fn py_spec_to_json_value_depth(
         let mut map = serde_json::Map::with_capacity(dict.len());
         for (k, v) in dict {
             let key = if let Ok(s) = k.cast::<PyString>() {
-                s.to_string_lossy().into_owned()
+                py_string_to_rust(s, "Query Spec key")?
             } else {
                 voyager_ogm::spec::encode_non_string_key(json_type_name(&k))
             };
@@ -5601,6 +6085,7 @@ struct NativeClientBuild {
     test_on_idle_after: Option<f64>,
     acquire_timeout: Option<f64>,
     read_only: bool,
+    graph_name: Option<String>,
 }
 
 impl NativeClientBuild {
@@ -5632,14 +6117,26 @@ impl NativeClientBuild {
                 ));
             }
         }
+        let mut connect_options = voyager_drivers::ConnectOptions {
+            age: self.age,
+            read_only: self.read_only,
+            ..Default::default()
+        };
+        if let Some(graph_name) = self
+            .graph_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let parsed = voyager_drivers::ParsedUri::parse(&self.uri).map_err(net_err_to_py)?;
+            if parsed.protocol == voyager_drivers::DatabaseProtocol::Redis {
+                connect_options.database = Some(graph_name.to_string());
+            }
+        }
         let client = voyager_drivers::NativeClient::new_with_options(
             &self.uri,
             Some(pool_config),
-            voyager_drivers::ConnectOptions {
-                age: self.age,
-                read_only: self.read_only,
-                ..Default::default()
-            },
+            connect_options,
         )
         .map_err(net_err_to_py)?;
         Ok(PyNativeClient {
@@ -5680,6 +6177,35 @@ impl PyNativeClient {
             test_on_idle_after,
             acquire_timeout,
             read_only: false,
+            graph_name: None,
+        }
+        .build()
+    }
+
+    /// Creates a new `NativeClient` targeting an explicit FalkorDB/Redis graph key.
+    ///
+    /// On FalkorDB/Redis URIs, `graph_name` selects the graph key and overrides the URI
+    /// path or `?graph=`; it is ignored for other protocols.
+    #[staticmethod]
+    #[pyo3(signature = (uri, graph_name, min_idle=1, max_size=10, age=false, acquire_timeout=None))]
+    fn connect_with_graph_name(
+        uri: &str,
+        graph_name: String,
+        min_idle: usize,
+        max_size: usize,
+        age: bool,
+        acquire_timeout: Option<f64>,
+    ) -> PyResult<Self> {
+        NativeClientBuild {
+            uri: uri.to_string(),
+            min_idle,
+            max_size,
+            age,
+            test_on_acquire: false,
+            test_on_idle_after: Some(30.0),
+            acquire_timeout,
+            read_only: false,
+            graph_name: Some(graph_name),
         }
         .build()
     }
@@ -5690,12 +6216,13 @@ impl PyNativeClient {
     /// Bolt and any unrecognised or missing product), statements, streams and
     /// transactions reject mutations client-side with `READ_ONLY_VIOLATION`.
     #[staticmethod]
-    #[pyo3(signature = (uri, max_size=10, age=false, acquire_timeout=None))]
+    #[pyo3(signature = (uri, max_size=10, age=false, acquire_timeout=None, graph_name=None))]
     fn connect_read_only(
         uri: &str,
         max_size: usize,
         age: bool,
         acquire_timeout: Option<f64>,
+        graph_name: Option<String>,
     ) -> PyResult<Self> {
         NativeClientBuild {
             uri: uri.to_string(),
@@ -5706,6 +6233,7 @@ impl PyNativeClient {
             test_on_idle_after: Some(30.0),
             acquire_timeout,
             read_only: true,
+            graph_name,
         }
         .build()
     }
@@ -7948,7 +8476,8 @@ fn annotation_field_type_depth(ann: &Bound<'_, PyAny>, depth: usize) -> PyResult
     if ann.is_none() {
         return Ok(FieldType::Any);
     }
-    if let Ok(s) = ann.extract::<String>() {
+    if let Ok(s) = ann.cast::<PyString>() {
+        let s = py_string_to_rust(s, "Schema field annotation")?;
         return Ok(FieldType::parse_str(&s));
     }
     let py = ann.py();
@@ -8007,7 +8536,7 @@ fn annotation_field_type_depth(ann: &Bound<'_, PyAny>, depth: usize) -> PyResult
         }
     }
     if ann.hasattr("__name__")? {
-        let s: String = ann.getattr("__name__")?.extract()?;
+        let s: String = schema_value_string(&ann.getattr("__name__")?, "Schema field annotation")?;
         return Ok(FieldType::parse_str(&s));
     }
     Ok(FieldType::Any)
@@ -8019,7 +8548,7 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             if n.is_none() {
                 name.to_string()
             } else {
-                let s: String = n.extract()?;
+                let s: String = schema_value_string(&n, "Schema field name")?;
                 if s.is_empty() { name.to_string() } else { s }
             }
         } else {
@@ -8071,7 +8600,7 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
                     None
                 }
             } else {
-                let it_str: String = it.extract()?;
+                let it_str: String = schema_value_string(&it, "Schema index type")?;
                 indexed = true;
                 IndexType::parse_str(&it_str)
             }
@@ -8081,24 +8610,25 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             None
         };
 
-        let mut field_type =
-            if let Some(t) = dict.get_item("type")?.or(dict.get_item("field_type")?) {
-                if let Ok(s) = t.extract::<String>() {
-                    FieldType::parse_str(&s)
-                } else if t.hasattr("__name__")? {
-                    let s: String = t.getattr("__name__")?.extract()?;
-                    FieldType::parse_str(&s)
-                } else {
-                    FieldType::Any
-                }
+        let mut field_type = if let Some(t) =
+            dict.get_item("type")?.or(dict.get_item("field_type")?)
+        {
+            if let Ok(s) = t.cast::<PyString>() {
+                FieldType::parse_str(&py_string_to_rust(s, "Schema field type")?)
+            } else if t.hasattr("__name__")? {
+                let s: String = schema_value_string(&t.getattr("__name__")?, "Schema field type")?;
+                FieldType::parse_str(&s)
             } else {
                 FieldType::Any
-            };
+            }
+        } else {
+            FieldType::Any
+        };
         if matches!(field_type, FieldType::List(ref inner) if matches!(inner.as_ref(), FieldType::Any))
             && let Some(et) = dict.get_item("element_type")?
             && !et.is_none()
         {
-            let elem_str: String = et.extract()?;
+            let elem_str: String = schema_value_string(&et, "Schema element type")?;
             field_type = FieldType::List(Box::new(FieldType::parse_str(&elem_str)));
         }
 
@@ -8142,14 +8672,18 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
                 DEFAULT_VECTOR_DIMENSIONS
             };
             let sim_str: String = if let Some(s) = dict.get_item("similarity")? {
-                s.extract().unwrap_or_else(|_| "cosine".to_string())
+                if let Ok(py_s) = s.cast::<PyString>() {
+                    py_string_to_rust(py_s, "Schema similarity")?
+                } else {
+                    s.extract().unwrap_or_else(|_| "cosine".to_string())
+                }
             } else {
                 "cosine".to_string()
             };
             let similarity =
                 VectorSimilarity::parse_str(&sim_str).unwrap_or(VectorSimilarity::Cosine);
             let idx_name: Option<String> = if let Some(n) = dict.get_item("index_name")? {
-                if n.is_none() { None } else { n.extract().ok() }
+                schema_optional_string_value(&n, "Schema index name")?
             } else {
                 None
             };
@@ -8163,11 +8697,7 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
         }
 
         let description = if let Some(d) = dict.get_item("description")? {
-            if d.is_none() {
-                None
-            } else {
-                d.extract::<String>().ok()
-            }
+            schema_optional_string_value(&d, "Schema field description")?
         } else {
             None
         };
@@ -8192,7 +8722,7 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             if n.is_none() {
                 name.to_string()
             } else {
-                let s: String = n.extract()?;
+                let s: String = schema_value_string(&n, "Schema field name")?;
                 if s.is_empty() { name.to_string() } else { s }
             }
         } else {
@@ -8257,7 +8787,7 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
                     None
                 }
             } else {
-                let it_str: String = it.extract()?;
+                let it_str: String = schema_value_string(&it, "Schema index type")?;
                 indexed = true;
                 IndexType::parse_str(&it_str)
             }
@@ -8271,8 +8801,8 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             annotation_field_type(&obj.getattr("type_annotation")?)?
         } else if obj.hasattr("type")? {
             let t = obj.getattr("type")?;
-            if let Ok(s) = t.extract::<String>() {
-                FieldType::parse_str(&s)
+            if let Ok(s) = t.cast::<PyString>() {
+                FieldType::parse_str(&py_string_to_rust(s, "Schema field type")?)
             } else {
                 FieldType::Any
             }
@@ -8322,6 +8852,8 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
                 let s = obj.getattr("similarity")?;
                 if s.is_none() {
                     "cosine".to_string()
+                } else if let Ok(py_s) = s.cast::<PyString>() {
+                    py_string_to_rust(py_s, "Schema similarity")?
                 } else {
                     s.extract::<String>()
                         .unwrap_or_else(|_| "cosine".to_string())
@@ -8333,7 +8865,7 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
                 VectorSimilarity::parse_str(&sim_str).unwrap_or(VectorSimilarity::Cosine);
             let idx_name: Option<String> = if obj.hasattr("index_name")? {
                 let n = obj.getattr("index_name")?;
-                if n.is_none() { None } else { n.extract().ok() }
+                schema_optional_string_value(&n, "Schema index name")?
             } else {
                 None
             };
@@ -8348,11 +8880,7 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
 
         let description = if obj.hasattr("description")? {
             let d = obj.getattr("description")?;
-            if d.is_none() {
-                None
-            } else {
-                d.extract::<String>().ok()
-            }
+            schema_optional_string_value(&d, "Schema field description")?
         } else {
             None
         };
@@ -8474,66 +9002,79 @@ fn node_schema_to_py<'py>(py: Python<'py>, node: &NodeSchema) -> PyResult<Bound<
 
 fn parse_relationship_declaration(val: &Bound<'_, PyAny>) -> PyResult<RelationshipDeclaration> {
     if let Ok(dict) = val.cast::<PyDict>() {
-        let name: String = dict
-            .get_item("name")?
-            .ok_or_else(|| {
-                PyValueError::new_err("Missing required key 'name' in relationship declaration")
-            })?
-            .extract()?;
-        let rel_type: String = dict
+        let name_item = dict.get_item("name")?.ok_or_else(|| {
+            PyValueError::new_err("Missing required key 'name' in relationship declaration")
+        })?;
+        let name = schema_value_string(&name_item, "Relationship declaration name")?;
+        let rel_type_item = dict
             .get_item("rel_type")?
             .or(dict.get_item("type_name")?)
             .or(dict.get_item("type")?)
             .ok_or_else(|| {
                 PyValueError::new_err("Missing required key 'rel_type' in relationship declaration")
-            })?
-            .extract()?;
-        let direction: String = dict
-            .get_item("direction")?
-            .and_then(|v| if v.is_none() { None } else { v.extract().ok() })
-            .unwrap_or_else(|| "outgoing".to_string());
+            })?;
+        let rel_type = schema_value_string(&rel_type_item, "Relationship declaration type")?;
+        let direction: String = match dict.get_item("direction")? {
+            Some(v) => schema_optional_string_value(&v, "Relationship declaration direction")?
+                .unwrap_or_else(|| "outgoing".to_string()),
+            None => "outgoing".to_string(),
+        };
         let direction = parse_direction(&direction)?;
-        let target_model: String = dict
+        let target_item = dict
             .get_item("target_model")?
             .or(dict.get_item("target")?)
             .ok_or_else(|| {
                 PyValueError::new_err(
                     "Missing required key 'target_model' in relationship declaration",
                 )
-            })?
-            .extract()?;
-        let relationship_model: Option<String> = dict
+            })?;
+        let target_model = schema_value_string(&target_item, "Relationship declaration target")?;
+        let relationship_model: Option<String> = match dict
             .get_item("relationship_model")?
             .or(dict.get_item("model")?)
-            .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+        {
+            Some(v) => schema_optional_string_value(&v, "Relationship declaration model")?,
+            None => None,
+        };
         let mut declaration = RelationshipDeclaration::new(name, rel_type, direction, target_model);
         if let Some(model) = relationship_model {
             declaration = declaration.with_relationship_model(model);
         }
         Ok(declaration)
     } else {
-        let name: String = val.getattr("name")?.extract()?;
-        let rel_type: String = if val.hasattr("rel_type")? {
-            val.getattr("rel_type")?.extract()?
+        let name = schema_value_string(&val.getattr("name")?, "Relationship declaration name")?;
+        let rel_type = if val.hasattr("rel_type")? {
+            schema_value_string(&val.getattr("rel_type")?, "Relationship declaration type")?
         } else {
-            val.getattr("type_name")?.extract()?
+            schema_value_string(&val.getattr("type_name")?, "Relationship declaration type")?
         };
         let direction: String = if val.hasattr("direction")? {
-            val.getattr("direction")?.extract()?
+            schema_value_string(
+                &val.getattr("direction")?,
+                "Relationship declaration direction",
+            )?
         } else {
             "outgoing".to_string()
         };
         let direction = parse_direction(&direction)?;
-        let target_model: String = if val.hasattr("target_model")? {
-            val.getattr("target_model")?.extract()?
+        let target_model = if val.hasattr("target_model")? {
+            schema_value_string(
+                &val.getattr("target_model")?,
+                "Relationship declaration target",
+            )?
         } else {
-            val.getattr("target")?.extract()?
+            schema_value_string(&val.getattr("target")?, "Relationship declaration target")?
         };
         let relationship_model: Option<String> = if val.hasattr("relationship_model")? {
-            val.getattr("relationship_model")?
-                .extract::<Option<String>>()?
+            schema_optional_string_strict_value(
+                &val.getattr("relationship_model")?,
+                "Relationship declaration model",
+            )?
         } else if val.hasattr("model")? {
-            val.getattr("model")?.extract::<Option<String>>()?
+            schema_optional_string_strict_value(
+                &val.getattr("model")?,
+                "Relationship declaration model",
+            )?
         } else {
             None
         };
@@ -8599,24 +9140,18 @@ fn relationship_schema_to_py<'py>(
 
 fn parse_fulltext_index_config(val: &Bound<'_, PyAny>) -> PyResult<FullTextIndexConfig> {
     if let Ok(dict) = val.cast::<PyDict>() {
-        let name: String = dict
-            .get_item("name")?
-            .and_then(|v| if v.is_none() { None } else { v.extract().ok() })
-            .unwrap_or_default();
-        let properties: Vec<String> = if let Some(p) = dict.get_item("properties")? {
-            if let Ok(vec) = p.extract::<Vec<String>>() {
-                vec
-            } else if let Ok(s) = p.extract::<String>() {
-                vec![s]
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
+        let name: String = match dict.get_item("name")? {
+            Some(v) => schema_optional_string_value(&v, "Fulltext index name")?.unwrap_or_default(),
+            None => String::new(),
         };
-        let analyzer: Option<String> = dict
-            .get_item("analyzer")?
-            .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+        let properties: Vec<String> = match dict.get_item("properties")? {
+            Some(p) => schema_string_or_list_value(&p, "Fulltext index properties")?,
+            None => Vec::new(),
+        };
+        let analyzer: Option<String> = match dict.get_item("analyzer")? {
+            Some(v) => schema_optional_string_value(&v, "Fulltext index analyzer")?,
+            None => None,
+        };
         let mut cfg = FullTextIndexConfig::new(name, properties);
         if let Some(a) = analyzer {
             cfg = cfg.with_analyzer(a);
@@ -8624,26 +9159,21 @@ fn parse_fulltext_index_config(val: &Bound<'_, PyAny>) -> PyResult<FullTextIndex
         Ok(cfg)
     } else {
         let name: String = if val.hasattr("name")? {
-            val.getattr("name")?
-                .extract::<Option<String>>()?
+            schema_optional_string_strict_value(&val.getattr("name")?, "Fulltext index name")?
                 .unwrap_or_default()
         } else {
             String::new()
         };
         let properties: Vec<String> = if val.hasattr("properties")? {
-            let p = val.getattr("properties")?;
-            if let Ok(vec) = p.extract::<Vec<String>>() {
-                vec
-            } else if let Ok(s) = p.extract::<String>() {
-                vec![s]
-            } else {
-                vec![]
-            }
+            schema_string_or_list_value(&val.getattr("properties")?, "Fulltext index properties")?
         } else {
-            vec![]
+            Vec::new()
         };
         let analyzer: Option<String> = if val.hasattr("analyzer")? {
-            val.getattr("analyzer")?.extract::<Option<String>>()?
+            schema_optional_string_strict_value(
+                &val.getattr("analyzer")?,
+                "Fulltext index analyzer",
+            )?
         } else {
             None
         };
@@ -8671,27 +9201,24 @@ fn extract_fulltext_configs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<FullTextInde
 
 fn extract_node_schema(obj: &Bound<'_, PyAny>) -> PyResult<NodeSchema> {
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let name: String = dict
+        let name_item = dict
             .get_item("name")?
-            .ok_or_else(|| PyValueError::new_err("Missing required key 'name' in node schema"))?
-            .extract()?;
+            .ok_or_else(|| PyValueError::new_err("Missing required key 'name' in node schema"))?;
+        let name = schema_value_string(&name_item, "Node schema name")?;
         let labels: Vec<String> = if let Some(l) = dict.get_item("labels")? {
-            l.extract()?
+            extract_utf8_string_list(&l, "Node schema label")?
         } else {
             vec![name.clone()]
         };
-        let pk: Option<String> = dict
-            .get_item("primary_key")?
-            .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+        let pk: Option<String> = match dict.get_item("primary_key")? {
+            Some(v) => schema_optional_string_value(&v, "Node schema primary key")?,
+            None => None,
+        };
         let mut node = NodeSchema::new(name, labels);
         if let Some(f_obj) = dict.get_item("fields")? {
             if let Ok(f_dict) = f_obj.cast::<PyDict>() {
                 for (k, v) in f_dict {
-                    let field_name: String = if let Ok(s) = k.cast::<PyString>() {
-                        s.to_string_lossy().into_owned()
-                    } else {
-                        k.extract()?
-                    };
+                    let field_name = schema_value_string(&k, "Node schema field key")?;
                     let desc = parse_field_descriptor(&field_name, &v)?;
                     node = node.with_field(desc);
                 }
@@ -8723,7 +9250,7 @@ fn extract_node_schema(obj: &Bound<'_, PyAny>) -> PyResult<NodeSchema> {
         Ok(node)
     } else {
         let name: String = if obj.hasattr("__name__")? {
-            obj.getattr("__name__")?.extract()?
+            schema_value_string(&obj.getattr("__name__")?, "Node schema name")?
         } else {
             return Err(PyTypeError::new_err(
                 "Expected node class or schema dict with '__name__'",
@@ -8731,13 +9258,16 @@ fn extract_node_schema(obj: &Bound<'_, PyAny>) -> PyResult<NodeSchema> {
         };
         let labels: Vec<String> = if obj.hasattr("__labels__")? {
             let l = obj.getattr("__labels__")?;
-            if let Ok(vec) = l.extract::<Vec<String>>() {
+            if let Some(vec) = schema_sequence_strings(&l, "Node schema label")? {
                 if vec.is_empty() {
                     vec![name.clone()]
                 } else {
                     vec
                 }
             } else {
+                if let Ok(s) = l.cast::<PyString>() {
+                    py_string_to_rust(s, "Node schema label")?;
+                }
                 vec![name.clone()]
             }
         } else {
@@ -8748,11 +9278,7 @@ fn extract_node_schema(obj: &Bound<'_, PyAny>) -> PyResult<NodeSchema> {
             let fields_any = obj.getattr("_schema_fields")?;
             if let Ok(fields_dict) = fields_any.cast::<PyDict>() {
                 for (k, v) in fields_dict {
-                    let field_name: String = if let Ok(s) = k.cast::<PyString>() {
-                        s.to_string_lossy().into_owned()
-                    } else {
-                        k.extract()?
-                    };
+                    let field_name = schema_value_string(&k, "Node schema field key")?;
                     let desc = parse_field_descriptor(&field_name, &v)?;
                     node = node.with_field(desc);
                 }
@@ -8789,31 +9315,53 @@ fn extract_node_schema(obj: &Bound<'_, PyAny>) -> PyResult<NodeSchema> {
 
 fn extract_rel_schema(obj: &Bound<'_, PyAny>) -> PyResult<RelationshipSchema> {
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let name: String = dict
-            .get_item("name")?
-            .ok_or_else(|| {
-                PyValueError::new_err("Missing required key 'name' in relationship schema")
-            })?
-            .extract()?;
+        let name_item = dict.get_item("name")?.ok_or_else(|| {
+            PyValueError::new_err("Missing required key 'name' in relationship schema")
+        })?;
+        let name = schema_value_string(&name_item, "Relationship schema name")?;
         let type_name: String = if let Some(t) = dict
             .get_item("type_name")?
             .or(dict.get_item("type_")?)
             .or(dict.get_item("type")?)
         {
-            t.extract()?
+            schema_value_string(&t, "Relationship schema type name")?
         } else {
             name.to_ascii_uppercase()
         };
-        let source_labels: Vec<String> = dict
+        let source_labels: Vec<String> = match dict
             .get_item("source_labels")?
             .or(dict.get_item("from_labels")?)
-            .and_then(|v| if v.is_none() { None } else { v.extract().ok() })
-            .unwrap_or_default();
-        let target_labels: Vec<String> = dict
+        {
+            Some(v) if !v.is_none() => {
+                match schema_sequence_strings(&v, "Relationship schema label")? {
+                    Some(vec) => vec,
+                    None => {
+                        if let Ok(s) = v.cast::<PyString>() {
+                            py_string_to_rust(s, "Relationship schema label")?;
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            _ => Vec::new(),
+        };
+        let target_labels: Vec<String> = match dict
             .get_item("target_labels")?
             .or(dict.get_item("to_labels")?)
-            .and_then(|v| if v.is_none() { None } else { v.extract().ok() })
-            .unwrap_or_default();
+        {
+            Some(v) if !v.is_none() => {
+                match schema_sequence_strings(&v, "Relationship schema label")? {
+                    Some(vec) => vec,
+                    None => {
+                        if let Ok(s) = v.cast::<PyString>() {
+                            py_string_to_rust(s, "Relationship schema label")?;
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            _ => Vec::new(),
+        };
         let directed: bool = dict
             .get_item("directed")?
             .and_then(|v| v.extract::<bool>().ok())
@@ -8824,11 +9372,7 @@ fn extract_rel_schema(obj: &Bound<'_, PyAny>) -> PyResult<RelationshipSchema> {
         if let Some(f_obj) = dict.get_item("fields")? {
             if let Ok(f_dict) = f_obj.cast::<PyDict>() {
                 for (k, v) in f_dict {
-                    let field_name: String = if let Ok(s) = k.cast::<PyString>() {
-                        s.to_string_lossy().into_owned()
-                    } else {
-                        k.extract()?
-                    };
+                    let field_name = schema_value_string(&k, "Relationship schema field key")?;
                     let desc = parse_field_descriptor(&field_name, &v)?;
                     rel = rel.with_field(desc);
                 }
@@ -8847,14 +9391,15 @@ fn extract_rel_schema(obj: &Bound<'_, PyAny>) -> PyResult<RelationshipSchema> {
         Ok(rel)
     } else {
         let name: String = if obj.hasattr("__name__")? {
-            obj.getattr("__name__")?.extract()?
+            schema_value_string(&obj.getattr("__name__")?, "Relationship schema name")?
         } else {
             return Err(PyTypeError::new_err(
                 "Expected relationship class or schema dict with '__name__'",
             ));
         };
         let type_name: String = if obj.hasattr("__type__")? {
-            let t: String = obj.getattr("__type__")?.extract()?;
+            let t =
+                schema_value_string(&obj.getattr("__type__")?, "Relationship schema type name")?;
             if t.is_empty() {
                 name.to_ascii_uppercase()
             } else {
@@ -8864,16 +9409,30 @@ fn extract_rel_schema(obj: &Bound<'_, PyAny>) -> PyResult<RelationshipSchema> {
             name.to_ascii_uppercase()
         };
         let source_labels: Vec<String> = if obj.hasattr("__source_labels__")? {
-            obj.getattr("__source_labels__")?
-                .extract::<Vec<String>>()
-                .unwrap_or_default()
+            let value = obj.getattr("__source_labels__")?;
+            match schema_sequence_strings(&value, "Relationship schema label")? {
+                Some(vec) => vec,
+                None => {
+                    if let Ok(s) = value.cast::<PyString>() {
+                        py_string_to_rust(s, "Relationship schema label")?;
+                    }
+                    Vec::new()
+                }
+            }
         } else {
             vec![]
         };
         let target_labels: Vec<String> = if obj.hasattr("__target_labels__")? {
-            obj.getattr("__target_labels__")?
-                .extract::<Vec<String>>()
-                .unwrap_or_default()
+            let value = obj.getattr("__target_labels__")?;
+            match schema_sequence_strings(&value, "Relationship schema label")? {
+                Some(vec) => vec,
+                None => {
+                    if let Ok(s) = value.cast::<PyString>() {
+                        py_string_to_rust(s, "Relationship schema label")?;
+                    }
+                    Vec::new()
+                }
+            }
         } else {
             vec![]
         };
@@ -8883,11 +9442,7 @@ fn extract_rel_schema(obj: &Bound<'_, PyAny>) -> PyResult<RelationshipSchema> {
             let fields_any = obj.getattr("_schema_fields")?;
             if let Ok(fields_dict) = fields_any.cast::<PyDict>() {
                 for (k, v) in fields_dict {
-                    let field_name: String = if let Ok(s) = k.cast::<PyString>() {
-                        s.to_string_lossy().into_owned()
-                    } else {
-                        k.extract()?
-                    };
+                    let field_name = schema_value_string(&k, "Relationship schema field key")?;
                     let desc = parse_field_descriptor(&field_name, &v)?;
                     rel = rel.with_field(desc);
                 }
@@ -8985,11 +9540,7 @@ impl PyNativeSchemaRegistry {
         }
         if let Ok(dict) = fields.cast::<PyDict>() {
             for (k, v) in dict {
-                let field_name: String = if let Ok(s) = k.cast::<PyString>() {
-                    s.to_string_lossy().into_owned()
-                } else {
-                    k.extract()?
-                };
+                let field_name = schema_value_string(&k, "Node schema field key")?;
                 let desc = parse_field_descriptor(&field_name, &v)?;
                 node_schema = node_schema.with_field(desc);
             }
@@ -9045,11 +9596,7 @@ impl PyNativeSchemaRegistry {
         if let Some(fields_any) = fields {
             if let Ok(dict) = fields_any.cast::<PyDict>() {
                 for (k, v) in dict {
-                    let field_name: String = if let Ok(s) = k.cast::<PyString>() {
-                        s.to_string_lossy().into_owned()
-                    } else {
-                        k.extract()?
-                    };
+                    let field_name = schema_value_string(&k, "Relationship schema field key")?;
                     let desc = parse_field_descriptor(&field_name, &v)?;
                     rel_schema = rel_schema.with_field(desc);
                 }
@@ -9098,12 +9645,12 @@ impl PyNativeSchemaRegistry {
     #[pyo3(signature = (name, labels, fields, primary_key=None, fulltext_indexes=None, description=None))]
     fn register_node(
         &self,
-        name: String,
-        labels: Vec<String>,
+        #[pyo3(from_py_with = extract_schema_string)] name: String,
+        #[pyo3(from_py_with = extract_schema_string_list)] labels: Vec<String>,
         fields: &Bound<'_, PyAny>,
-        primary_key: Option<String>,
+        #[pyo3(from_py_with = extract_schema_optional_string)] primary_key: Option<String>,
         fulltext_indexes: Option<&Bound<'_, PyAny>>,
-        description: Option<String>,
+        #[pyo3(from_py_with = extract_schema_optional_string)] description: Option<String>,
     ) -> PyResult<()> {
         let node_schema = Self::build_node_schema(
             name,
@@ -9126,12 +9673,12 @@ impl PyNativeSchemaRegistry {
     #[pyo3(signature = (model_id, name, labels, fields, fulltext_indexes=None, description=None))]
     fn register_node_with_identity(
         &self,
-        model_id: String,
-        name: String,
-        labels: Vec<String>,
+        #[pyo3(from_py_with = extract_schema_string)] model_id: String,
+        #[pyo3(from_py_with = extract_schema_string)] name: String,
+        #[pyo3(from_py_with = extract_schema_string_list)] labels: Vec<String>,
         fields: &Bound<'_, PyAny>,
         fulltext_indexes: Option<&Bound<'_, PyAny>>,
-        description: Option<String>,
+        #[pyo3(from_py_with = extract_schema_optional_string)] description: Option<String>,
     ) -> PyResult<()> {
         let node_schema = Self::build_node_schema(
             name,
@@ -9154,7 +9701,7 @@ impl PyNativeSchemaRegistry {
     /// declarations, so the node registration argument list stays unchanged.
     fn register_relationship_declarations(
         &self,
-        model_name_or_id: String,
+        #[pyo3(from_py_with = extract_schema_string)] model_name_or_id: String,
         declarations: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let declarations = extract_relationship_declarations(declarations)?;
@@ -9167,18 +9714,19 @@ impl PyNativeSchemaRegistry {
     /// Registers a node schema from a dictionary specification.
     fn register_node_schema(&self, schema: &Bound<'_, PyAny>) -> PyResult<()> {
         if let Ok(dict) = schema.cast::<PyDict>() {
-            let name: String = dict
-                .get_item("name")?
-                .ok_or_else(|| PyValueError::new_err("Missing required key 'name' in node schema"))?
-                .extract()?;
+            let name_item = dict.get_item("name")?.ok_or_else(|| {
+                PyValueError::new_err("Missing required key 'name' in node schema")
+            })?;
+            let name = schema_value_string(&name_item, "Node schema name")?;
             let labels: Vec<String> = if let Some(l) = dict.get_item("labels")? {
-                l.extract()?
+                extract_utf8_string_list(&l, "Node schema label")?
             } else {
                 vec![name.clone()]
             };
-            let pk: Option<String> = dict
-                .get_item("primary_key")?
-                .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+            let pk: Option<String> = match dict.get_item("primary_key")? {
+                Some(v) => schema_optional_string_value(&v, "Node schema primary key")?,
+                None => None,
+            };
             let empty_dict = PyDict::new(schema.py());
             let fields_obj = if let Some(f) = dict.get_item("fields")? {
                 f
@@ -9186,9 +9734,10 @@ impl PyNativeSchemaRegistry {
                 empty_dict.into_any()
             };
             let ft_obj = dict.get_item("fulltext_indexes")?;
-            let description: Option<String> = dict
-                .get_item("description")?
-                .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+            let description: Option<String> = match dict.get_item("description")? {
+                Some(v) => schema_optional_string_value(&v, "Node schema description")?,
+                None => None,
+            };
             let decl_obj = dict.get_item("relationship_declarations")?;
             let node_schema = Self::build_node_schema(
                 name,
@@ -9213,15 +9762,19 @@ impl PyNativeSchemaRegistry {
     #[pyo3(signature = (name, type_name, source_labels=None, target_labels=None, fields=None, directed=true, fulltext_indexes=None, model_id=None, description=None))]
     fn register_relationship(
         &self,
-        name: String,
-        type_name: String,
-        source_labels: Option<Vec<String>>,
-        target_labels: Option<Vec<String>>,
+        #[pyo3(from_py_with = extract_schema_string)] name: String,
+        #[pyo3(from_py_with = extract_schema_string)] type_name: String,
+        #[pyo3(from_py_with = extract_schema_optional_string_list)] source_labels: Option<
+            Vec<String>,
+        >,
+        #[pyo3(from_py_with = extract_schema_optional_string_list)] target_labels: Option<
+            Vec<String>,
+        >,
         fields: Option<&Bound<'_, PyAny>>,
         directed: bool,
         fulltext_indexes: Option<&Bound<'_, PyAny>>,
-        model_id: Option<String>,
-        description: Option<String>,
+        #[pyo3(from_py_with = extract_schema_optional_string)] model_id: Option<String>,
+        #[pyo3(from_py_with = extract_schema_optional_string)] description: Option<String>,
     ) -> PyResult<()> {
         let rel_schema = Self::build_relationship_schema(
             name,
@@ -9245,41 +9798,47 @@ impl PyNativeSchemaRegistry {
     /// Registers a relationship schema from a dictionary specification.
     fn register_relationship_schema(&self, schema: &Bound<'_, PyAny>) -> PyResult<()> {
         if let Ok(dict) = schema.cast::<PyDict>() {
-            let name: String = dict
-                .get_item("name")?
-                .ok_or_else(|| {
-                    PyValueError::new_err("Missing required key 'name' in relationship schema")
-                })?
-                .extract()?;
+            let name_item = dict.get_item("name")?.ok_or_else(|| {
+                PyValueError::new_err("Missing required key 'name' in relationship schema")
+            })?;
+            let name = schema_value_string(&name_item, "Relationship schema name")?;
             let type_name: String = if let Some(t) = dict
                 .get_item("type_name")?
                 .or(dict.get_item("type_")?)
                 .or(dict.get_item("type")?)
             {
-                t.extract()?
+                schema_value_string(&t, "Relationship schema type name")?
             } else {
                 name.to_ascii_uppercase()
             };
-            let source_labels: Option<Vec<String>> = dict
+            let source_labels: Option<Vec<String>> = match dict
                 .get_item("source_labels")?
                 .or(dict.get_item("from_labels")?)
-                .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
-            let target_labels: Option<Vec<String>> = dict
+            {
+                Some(v) => schema_optional_string_list_value(&v, "Relationship schema label")?,
+                None => None,
+            };
+            let target_labels: Option<Vec<String>> = match dict
                 .get_item("target_labels")?
                 .or(dict.get_item("to_labels")?)
-                .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+            {
+                Some(v) => schema_optional_string_list_value(&v, "Relationship schema label")?,
+                None => None,
+            };
             let directed: bool = dict
                 .get_item("directed")?
                 .and_then(|v| v.extract::<bool>().ok())
                 .unwrap_or(true);
             let fields_obj = dict.get_item("fields")?;
             let ft_obj = dict.get_item("fulltext_indexes")?;
-            let model_id: Option<String> = dict
-                .get_item("model_id")?
-                .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
-            let description: Option<String> = dict
-                .get_item("description")?
-                .and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+            let model_id: Option<String> = match dict.get_item("model_id")? {
+                Some(v) => schema_optional_string_value(&v, "Relationship schema model id")?,
+                None => None,
+            };
+            let description: Option<String> = match dict.get_item("description")? {
+                Some(v) => schema_optional_string_value(&v, "Relationship schema description")?,
+                None => None,
+            };
             self.register_relationship(
                 name,
                 type_name,
@@ -9300,8 +9859,12 @@ impl PyNativeSchemaRegistry {
     ///
     /// When a bare class name is shared by several registrations, the most
     /// recently registered schema is returned.
-    fn get_node<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
-        if let Some(node) = self.registry().get_node(name) {
+    fn get_node<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_schema_string)] name: String,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        if let Some(node) = self.registry().get_node(&name) {
             Ok(Some(node_schema_to_py(py, &node)?))
         } else {
             Ok(None)
@@ -9311,8 +9874,11 @@ impl PyNativeSchemaRegistry {
     /// Returns the primary key property name for a node or relationship model.
     ///
     /// The value is derived by the native schema from the field descriptors.
-    fn primary_key_for(&self, model_id: &str) -> Option<String> {
-        self.registry().primary_key_for(model_id)
+    fn primary_key_for(
+        &self,
+        #[pyo3(from_py_with = extract_schema_string)] model_id: String,
+    ) -> Option<String> {
+        self.registry().primary_key_for(&model_id)
     }
 
     /// Resolves the MERGE key property names for a node or relationship model.
@@ -9321,21 +9887,21 @@ impl PyNativeSchemaRegistry {
     /// `defaulted` lists the subset that only carries a declared default.
     fn merge_key_for(
         &self,
-        model_id: &str,
-        supplied: Vec<String>,
-        defaulted: Vec<String>,
+        #[pyo3(from_py_with = extract_schema_string)] model_id: String,
+        #[pyo3(from_py_with = extract_schema_string_list)] supplied: Vec<String>,
+        #[pyo3(from_py_with = extract_schema_string_list)] defaulted: Vec<String>,
     ) -> Option<Vec<String>> {
         self.registry()
-            .merge_key_for(model_id, &supplied, &defaulted)
+            .merge_key_for(&model_id, &supplied, &defaulted)
     }
 
     /// Retrieves a node schema by primary label.
     fn get_node_by_label<'py>(
         &self,
         py: Python<'py>,
-        label: &str,
+        #[pyo3(from_py_with = extract_schema_string)] label: String,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        if let Some(node) = self.registry().get_node_by_label(label) {
+        if let Some(node) = self.registry().get_node_by_label(&label) {
             Ok(Some(node_schema_to_py(py, &node)?))
         } else {
             Ok(None)
@@ -9346,7 +9912,10 @@ impl PyNativeSchemaRegistry {
     ///
     /// Returns ``None`` for an unmapped label set and raises ``AmbiguousModelError``
     /// when two or more models tie on signature size.
-    fn resolve_signature(&self, labels: Vec<String>) -> PyResult<Option<PyModelBinding>> {
+    fn resolve_signature(
+        &self,
+        #[pyo3(from_py_with = extract_schema_string_list)] labels: Vec<String>,
+    ) -> PyResult<Option<PyModelBinding>> {
         let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         self.registry()
             .resolve_signature(&label_refs)
@@ -9358,9 +9927,9 @@ impl PyNativeSchemaRegistry {
     fn get_relationship<'py>(
         &self,
         py: Python<'py>,
-        name: &str,
+        #[pyo3(from_py_with = extract_schema_string)] name: String,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        if let Some(rel) = self.registry().get_relationship(name) {
+        if let Some(rel) = self.registry().get_relationship(&name) {
             Ok(Some(relationship_schema_to_py(py, &rel)?))
         } else {
             Ok(None)
@@ -9371,9 +9940,9 @@ impl PyNativeSchemaRegistry {
     fn get_relationship_by_type<'py>(
         &self,
         py: Python<'py>,
-        type_name: &str,
+        #[pyo3(from_py_with = extract_schema_string)] type_name: String,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        if let Some(rel) = self.registry().get_relationship_by_type(type_name) {
+        if let Some(rel) = self.registry().get_relationship_by_type(&type_name) {
             Ok(Some(relationship_schema_to_py(py, &rel)?))
         } else {
             Ok(None)
@@ -9381,22 +9950,22 @@ impl PyNativeSchemaRegistry {
     }
 
     /// Checks if a node schema is registered by name.
-    fn has_node(&self, name: &str) -> bool {
-        self.registry().has_node(name)
+    fn has_node(&self, #[pyo3(from_py_with = extract_schema_string)] name: String) -> bool {
+        self.registry().has_node(&name)
     }
 
     /// Checks if a relationship schema is registered by name.
-    fn has_relationship(&self, name: &str) -> bool {
-        self.registry().has_relationship(name)
+    fn has_relationship(&self, #[pyo3(from_py_with = extract_schema_string)] name: String) -> bool {
+        self.registry().has_relationship(&name)
     }
 
     /// Removes a node schema by model name, returning it if present.
     fn remove_node<'py>(
         &self,
         py: Python<'py>,
-        name: &str,
+        #[pyo3(from_py_with = extract_schema_string)] name: String,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        if let Some(node) = self.registry().remove_node(name) {
+        if let Some(node) = self.registry().remove_node(&name) {
             Ok(Some(node_schema_to_py(py, &node)?))
         } else {
             Ok(None)
@@ -9407,9 +9976,9 @@ impl PyNativeSchemaRegistry {
     fn remove_relationship<'py>(
         &self,
         py: Python<'py>,
-        name: &str,
+        #[pyo3(from_py_with = extract_schema_string)] name: String,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        if let Some(rel) = self.registry().remove_relationship(name) {
+        if let Some(rel) = self.registry().remove_relationship(&name) {
             Ok(Some(relationship_schema_to_py(py, &rel)?))
         } else {
             Ok(None)

@@ -20,7 +20,7 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 
 use crate::error::{NetError, Result};
-use crate::value::result::{ResultDateTime, ResultTimezone, ResultValue};
+use crate::value::result::{ResultDateTime, ResultMap, ResultTimezone, ResultValue};
 use crate::value::{
     ARROW_EXTENSION_NAME, ARROW_UUID_EXTENSION, DurationParts, META_ENCODING_JSON, META_KIND_NODE,
     META_KIND_PATH, META_KIND_RELATIONSHIP, META_TYPE_DATE, META_TYPE_DATETIME_TZ,
@@ -1548,6 +1548,223 @@ fn build_nested_list_column(
     Ok((child_field, child_array))
 }
 
+fn push_json_string(out: &mut Vec<u8>, value: &str) {
+    let _ = serde_json::to_writer(&mut *out, value);
+}
+
+fn push_json_f64(out: &mut Vec<u8>, value: f64) {
+    if value.is_nan() {
+        out.extend_from_slice(b"NaN");
+    } else if value.is_infinite() {
+        out.extend_from_slice(if value.is_sign_positive() {
+            b"Infinity"
+        } else {
+            b"-Infinity"
+        });
+    } else if let Some(number) = serde_json::Number::from_f64(value) {
+        out.extend_from_slice(number.to_string().as_bytes());
+    } else {
+        out.extend_from_slice(b"null");
+    }
+}
+
+fn push_property_map(out: &mut Vec<u8>, map: &ResultMap) {
+    out.push(b'{');
+    for (index, (key, value)) in map.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        push_json_string(out, key);
+        out.push(b':');
+        write_json_fallback_value(out, value);
+    }
+    out.push(b'}');
+}
+
+/// Writes the canonical JSON fallback representation, keeping non-finite floats as tokens.
+fn write_json_fallback_value(out: &mut Vec<u8>, value: &ResultValue) {
+    match value {
+        ResultValue::Null => out.extend_from_slice(b"null"),
+        ResultValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        ResultValue::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        ResultValue::Float(f) => push_json_f64(out, *f),
+        ResultValue::Bytes(bytes) => {
+            out.push(b'[');
+            for (index, byte) in bytes.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(byte.to_string().as_bytes());
+            }
+            out.push(b']');
+        }
+        ResultValue::Str(s) | ResultValue::Decimal(s) => push_json_string(out, s),
+        ResultValue::Uuid(bytes) => push_json_string(out, &crate::value::format_uuid_bytes(bytes)),
+        ResultValue::Json(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(parsed) => {
+                let _ = serde_json::to_writer(&mut *out, &parsed);
+            }
+            Err(_) => push_json_string(out, raw),
+        },
+        ResultValue::Date(days) => push_json_string(out, &ResultValue::format_date_days(*days)),
+        ResultValue::LocalTime(nanos) => {
+            push_json_string(out, &ResultValue::format_local_time_nanos(*nanos))
+        }
+        ResultValue::Time {
+            nanoseconds,
+            tz_offset_seconds,
+        } => push_json_string(
+            out,
+            &ResultValue::format_time_offset(*nanoseconds, *tz_offset_seconds),
+        ),
+        ResultValue::LocalDateTime {
+            seconds,
+            nanoseconds,
+        } => push_json_string(
+            out,
+            &ResultValue::format_local_datetime(*seconds, *nanoseconds),
+        ),
+        ResultValue::DateTime(dt) => push_json_string(out, &dt.to_iso_string()),
+        ResultValue::Duration(dur) => push_json_string(
+            out,
+            &crate::value::format_iso_duration(dur.months, dur.days, dur.seconds, dur.nanoseconds),
+        ),
+        ResultValue::Point2D(point) => {
+            out.extend_from_slice(b"{\"srid\":");
+            out.extend_from_slice(point.srid.to_string().as_bytes());
+            out.extend_from_slice(b",\"x\":");
+            push_json_f64(out, point.x);
+            out.extend_from_slice(b",\"y\":");
+            push_json_f64(out, point.y);
+            out.push(b'}');
+        }
+        ResultValue::Point3D(point) => {
+            out.extend_from_slice(b"{\"srid\":");
+            out.extend_from_slice(point.srid.to_string().as_bytes());
+            out.extend_from_slice(b",\"x\":");
+            push_json_f64(out, point.x);
+            out.extend_from_slice(b",\"y\":");
+            push_json_f64(out, point.y);
+            out.extend_from_slice(b",\"z\":");
+            push_json_f64(out, point.z);
+            out.push(b'}');
+        }
+        ResultValue::List(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_json_fallback_value(out, item);
+            }
+            out.push(b']');
+        }
+        ResultValue::Map(map) => push_property_map(out, map),
+        ResultValue::Node(node) => {
+            out.extend_from_slice(b"{\"kind\":\"node\",\"id\":");
+            out.extend_from_slice(node.id.to_string().as_bytes());
+            out.extend_from_slice(b",\"element_id\":");
+            match &node.element_id {
+                Some(eid) => push_json_string(out, eid),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.extend_from_slice(b",\"labels\":[");
+            let mut labels: Vec<&str> = node.labels.iter().map(AsRef::as_ref).collect();
+            labels.sort_unstable();
+            for (index, label) in labels.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                push_json_string(out, label);
+            }
+            out.extend_from_slice(b"],\"properties\":");
+            push_property_map(out, &node.properties);
+            out.push(b'}');
+        }
+        ResultValue::Relationship(rel) => {
+            out.extend_from_slice(b"{\"kind\":\"relationship\",\"id\":");
+            out.extend_from_slice(rel.id.to_string().as_bytes());
+            out.extend_from_slice(b",\"element_id\":");
+            match &rel.element_id {
+                Some(eid) => push_json_string(out, eid),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.extend_from_slice(b",\"type\":");
+            push_json_string(out, &rel.rel_type);
+            out.extend_from_slice(b",\"start_id\":");
+            out.extend_from_slice(rel.start_node_id.to_string().as_bytes());
+            out.extend_from_slice(b",\"end_id\":");
+            out.extend_from_slice(rel.end_node_id.to_string().as_bytes());
+            out.extend_from_slice(b",\"properties\":");
+            push_property_map(out, &rel.properties);
+            if let Some(start_eid) = &rel.start_element_id {
+                out.extend_from_slice(b",\"start_element_id\":");
+                push_json_string(out, start_eid);
+            }
+            if let Some(end_eid) = &rel.end_element_id {
+                out.extend_from_slice(b",\"end_element_id\":");
+                push_json_string(out, end_eid);
+            }
+            out.push(b'}');
+        }
+        ResultValue::Path(path) => {
+            out.extend_from_slice(b"{\"kind\":\"path\",\"nodes\":[");
+            for (index, node) in path.nodes.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_json_fallback_value(out, &ResultValue::Node(Box::new(node.clone())));
+            }
+            out.extend_from_slice(b"],\"relationships\":[");
+            for (index, rel) in path.relationships.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_json_fallback_value(out, &ResultValue::Relationship(Box::new(rel.clone())));
+            }
+            out.extend_from_slice(b"]}");
+        }
+        ResultValue::Structure(structure) => {
+            out.extend_from_slice(b"{\"tag\":");
+            out.extend_from_slice(structure.tag.to_string().as_bytes());
+            out.extend_from_slice(b",\"fields\":[");
+            for (index, field) in structure.fields.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_json_fallback_value(out, field);
+            }
+            out.extend_from_slice(b"]}");
+        }
+        ResultValue::TypedText(text) => push_json_string(out, &text.text),
+    }
+}
+
+fn write_pg_mixed_array_json(out: &mut Vec<u8>, value: &ResultValue) {
+    match value {
+        ResultValue::Decimal(s) => {
+            if let Ok(integer) = s.parse::<i64>() {
+                out.extend_from_slice(integer.to_string().as_bytes());
+            } else if let Ok(float) = s.parse::<f64>() {
+                push_json_f64(out, float);
+            } else {
+                push_json_string(out, s);
+            }
+        }
+        ResultValue::List(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_pg_mixed_array_json(out, item);
+            }
+            out.push(b']');
+        }
+        other => write_json_fallback_value(out, other),
+    }
+}
+
 fn build_json_column(
     name: &str,
     values: &[Option<&ResultValue>],
@@ -1566,13 +1783,9 @@ fn build_json_column(
             Some(ResultValue::Json(raw)) => builder.append_value(&**raw),
             Some(other) => {
                 json_buf.clear();
-                match serde_json::to_writer(&mut json_buf, &other.as_canonical_json()) {
-                    Ok(()) => {
-                        let s = std::str::from_utf8(&json_buf).unwrap_or("null");
-                        builder.append_value(s);
-                    }
-                    Err(_) => builder.append_value("null"),
-                }
+                write_json_fallback_value(&mut json_buf, other);
+                let s = std::str::from_utf8(&json_buf).unwrap_or("null");
+                builder.append_value(s);
             }
         }
     }
@@ -1602,40 +1815,6 @@ fn build_json_column(
     ))
 }
 
-struct PgMixedArrayJson<'a>(&'a ResultValue);
-
-impl serde::Serialize for PgMixedArrayJson<'_> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        match self.0 {
-            ResultValue::Decimal(s) => {
-                if let Ok(i) = s.parse::<i64>() {
-                    serializer.serialize_i64(i)
-                } else if let Ok(f) = s.parse::<f64>() {
-                    if f.is_finite() {
-                        serializer.serialize_f64(f)
-                    } else {
-                        serializer.serialize_unit()
-                    }
-                } else {
-                    serializer.serialize_str(s)
-                }
-            }
-            ResultValue::List(items) => {
-                let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items.iter() {
-                    seq.serialize_element(&PgMixedArrayJson(item))?;
-                }
-                seq.end()
-            }
-            other => other.as_canonical_json().serialize(serializer),
-        }
-    }
-}
-
 fn build_pg_mixed_array_column(
     name: &str,
     values: &[Option<&ResultValue>],
@@ -1649,13 +1828,9 @@ fn build_pg_mixed_array_column(
             None => builder.append_null(),
             Some(other) => {
                 json_buf.clear();
-                match serde_json::to_writer(&mut json_buf, &PgMixedArrayJson(other)) {
-                    Ok(()) => {
-                        let s = std::str::from_utf8(&json_buf).unwrap_or("null");
-                        builder.append_value(s);
-                    }
-                    Err(_) => builder.append_value("null"),
-                }
+                write_pg_mixed_array_json(&mut json_buf, other);
+                let s = std::str::from_utf8(&json_buf).unwrap_or("null");
+                builder.append_value(s);
             }
         }
     }
@@ -2342,5 +2517,30 @@ mod tests {
                 other => panic!("unexpected type {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn json_fallback_keeps_nonfinite_float_tokens() {
+        let mixed = ResultValue::List(
+            vec![
+                ResultValue::Int(1),
+                ResultValue::Float(f64::NAN),
+                ResultValue::Float(f64::INFINITY),
+                ResultValue::Float(f64::NEG_INFINITY),
+                ResultValue::Str("x".into()),
+            ]
+            .into_boxed_slice(),
+        );
+        let (_, array) =
+            build_json_column("v", &[Some(&mixed)], Some(META_TYPE_JSON), 0, 0, 0, 1).unwrap();
+        let text = array.as_string::<i32>().value(0);
+        assert_eq!(text, "[1,NaN,Infinity,-Infinity,\"x\"]");
+
+        let decimal_list =
+            ResultValue::List(vec![ResultValue::Decimal("NaN".into())].into_boxed_slice());
+        let (_, decimal_array) =
+            build_pg_mixed_array_column("v", &[Some(&decimal_list)], Some(META_TYPE_DECIMAL))
+                .unwrap();
+        assert_eq!(decimal_array.as_string::<i32>().value(0), "[NaN]");
     }
 }

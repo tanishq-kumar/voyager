@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import math
 import threading
+from collections import UserDict, UserList
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Union, cast, overload
@@ -50,6 +51,75 @@ def _reject_aggregation(value: Any) -> None:
     """Raises when an aggregation is placed in a non-projection expression."""
     if getattr(value, "_is_aggregation", False):
         raise VoyagerError(AGGREGATION_CONTEXT_MESSAGE, code="INVALID_CLAUSE")
+
+
+def _validate_utf8_string(value: object, what: str) -> None:
+    """Rejects a Python string with a lone UTF-16 surrogate using the shared Rust helper."""
+    if not isinstance(value, str):
+        return
+    if HAS_VOYAGER_RS and AstExpr is not None:
+        try:
+            AstExpr.ident(value)
+        except Exception as exc:
+            if getattr(exc, "code", None) == "INVALID_INPUT":
+                from voyager_ogm.errors import VoyagerInputValueError
+
+                raise VoyagerInputValueError(
+                    f"{what} contains a lone UTF-16 surrogate, which cannot be encoded as UTF-8"
+                ) from None
+        else:
+            return
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        from voyager_ogm.errors import VoyagerInputValueError
+
+        raise VoyagerInputValueError(
+            f"{what} contains a lone UTF-16 surrogate, which cannot be encoded as UTF-8"
+        ) from None
+
+
+def _validate_literal_strings(value: object, what: str) -> None:
+    """Validates strings nested in a literal value for lone surrogates.
+
+    Walks concrete ``dict``/``collections.UserDict`` (keys and values),
+    ``list``/``tuple``/``collections.UserList`` and ``set``/``frozenset``
+    containers and their subclasses iteratively so cyclic or deeply nested
+    containers neither recurse nor are visited more than once. Other objects
+    (including arbitrary ``collections.abc`` mappings, sequences and sets) are
+    never iterated.
+    """
+    stack: list[tuple[object, str]] = [(value, what)]
+    seen: set[int] = set()
+    while stack:
+        item, label = stack.pop()
+        if isinstance(item, str):
+            _validate_utf8_string(item, label)
+        elif isinstance(item, (bytes, bytearray)):
+            continue
+        elif isinstance(item, (dict, UserDict)):
+            container_id = id(item)
+            if container_id in seen:
+                continue
+            seen.add(container_id)
+            key_label = f"{label} key"
+            for key, nested in item.items():
+                stack.append((nested, label))
+                stack.append((key, key_label))
+        elif isinstance(item, (list, tuple, UserList)):
+            container_id = id(item)
+            if container_id in seen:
+                continue
+            seen.add(container_id)
+            for nested in item:
+                stack.append((nested, label))
+        elif isinstance(item, (set, frozenset)):
+            container_id = id(item)
+            if container_id in seen:
+                continue
+            seen.add(container_id)
+            for nested in item:
+                stack.append((nested, label))
 
 
 def _encode_spec_non_finite(value: Any) -> Any:
@@ -478,6 +548,9 @@ class AggregationExpr(Expression):
         self,
     ) -> tuple[str, object, str, None] | tuple[str, str, str, str, None]:
         """Converts this aggregation into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.target, "Aggregation target")
+        _validate_utf8_string(self.field, "Aggregation property")
+        _validate_utf8_string(self.func, "Aggregation function")
         if self.expr is not None:
             return ("agg", self.expr.to_spec(), self.func, None)
         return ("agg", self.target, self.field, self.func, None)
@@ -513,6 +586,8 @@ class PropExpr(Expression):
 
     def to_spec(self) -> tuple[str, str, str]:
         """Converts this property access into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.target_alias, "Property target")
+        _validate_utf8_string(self.field_name, "Property name")
         return ("prop", self.target_alias, self.field_name)
 
     def __repr__(self) -> str:
@@ -532,6 +607,7 @@ class IdentExpr(Expression):
 
     def to_spec(self) -> tuple[str, str]:
         """Converts this identifier into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.name, "Identifier")
         return ("ident", self.name)
 
     def project(
@@ -620,6 +696,9 @@ class LabelPredicateExpr(Expression):
 
     def to_spec(self) -> tuple[str, str, list[str]]:
         """Converts this label predicate into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.variable, "Label predicate variable")
+        for label_name in self.labels:
+            _validate_utf8_string(label_name, "Label predicate label")
         return ("label", self.variable, list(self.labels))
 
     def __repr__(self) -> str:
@@ -689,6 +768,7 @@ class LabelExpr:
     def to_spec(self) -> dict[str, object]:
         """Returns the Query Spec ``LabelExpr`` object for this expression."""
         if self._kind == "label":
+            _validate_utf8_string(self._label or "", "Label")
             return {"label": self._label if self._label is not None else ""}
         if self._kind == "wildcard":
             return {"wildcard": True}
@@ -733,6 +813,7 @@ class ParamExpr(Expression):
 
     def to_spec(self) -> tuple[str, str]:
         """Converts this parameter reference into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.name, "Parameter")
         return ("param", self.name)
 
     def __repr__(self) -> str:
@@ -852,6 +933,13 @@ class LiteralExpr(Expression):
         """
         if self._typed_spec is not None:
             return self._typed_spec
+        _validate_literal_strings(self.value, "Literal string")
+        if HAS_VOYAGER_RS and AstExpr is not None and self._native_expr is None:
+            try:
+                AstExpr.literal(self.value)
+            except Exception as exc:
+                if getattr(exc, "code", None) == "INVALID_INPUT":
+                    raise
         if getattr(_spec_export_state, "active", False):
             _reject_reserved_float_key(self.value)
         return ("lit", self.value)
@@ -930,6 +1018,8 @@ class MapLiteralExpr(Expression):
         ``INVALID_INPUT`` error as a literal map; query construction returns
         the raw entries.
         """
+        for key, _value in self.entries:
+            _validate_utf8_string(key, "Map key")
         if (
             getattr(_spec_export_state, "active", False)
             and len(self.entries) == 1
@@ -995,6 +1085,10 @@ class MapProjectionExpr(Expression):
 
     def to_spec(self) -> tuple[str, object, list[object]]:
         """Converts this map projection into an AST spec descriptor tuple."""
+        for prop in self.props:
+            _validate_utf8_string(prop, "Map projection property")
+        for key, _value in self.computed:
+            _validate_utf8_string(key, "Map projection key")
         elements: list[object] = [("prop", prop) for prop in self.props]
         if self.all_properties:
             elements.append(("all",))
@@ -1090,6 +1184,7 @@ class BinaryExpr(Expression):
 
     def to_spec(self) -> tuple[str, str, Any, Any]:
         """Converts this binary expression into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.op, "Binary operator")
         op_norm = self.op.lower().replace(" ", "_")
         return ("bin", op_norm, self.left.to_spec(), self.right.to_spec())
 
@@ -1115,6 +1210,7 @@ class UnaryExpr(Expression):
 
     def to_spec(self) -> tuple[str, str, Any]:
         """Converts this unary expression into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.op, "Unary operator")
         return ("unary", self.op, self.operand.to_spec())
 
     def __repr__(self) -> str:
@@ -1144,6 +1240,7 @@ class FunctionExpr(Expression):
 
     def to_spec(self) -> tuple[str, str, list[Any]]:
         """Converts this function invocation into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.name, "Function name")
         return ("fn", self.name, [a.to_spec() for a in self.args])
 
     def __repr__(self) -> str:
@@ -1226,6 +1323,7 @@ class ListCompExpr(Expression):
 
     def to_spec(self) -> tuple[str, str, Any, Any, Any]:
         """Converts this list comprehension into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.var, "List comprehension variable")
         where_spec = self.where.to_spec() if self.where is not None else None
         map_spec = self.map_expr.to_spec() if self.map_expr is not None else None
         return ("list_comp", self.var, self.list_expr.to_spec(), where_spec, map_spec)
@@ -1260,6 +1358,7 @@ class PatternCompExpr(Expression):
             path_spec = self.path.to_spec()
         else:
             path_spec = self.path
+        _validate_literal_strings(path_spec, "Pattern comprehension path")
         where_spec = self.where.to_spec() if self.where is not None else None
         return ("pattern_comp", path_spec, where_spec, self.proj.to_spec())
 
@@ -1292,6 +1391,7 @@ class SubqueryExpr(Expression):
 
     def to_spec(self) -> tuple[str, Any]:
         """Converts this subquery into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.kind, "Subquery kind")
         if _has_mutations(self.subquery):
             raise ValueError("Subqueries do not support mutating clauses (CREATE/MERGE/SET/DELETE)")
         to_native = getattr(self.subquery, "_to_native_builder", None)
@@ -1301,6 +1401,7 @@ class SubqueryExpr(Expression):
             sub_spec = self.subquery.to_spec()
         else:
             sub_spec = self.subquery
+        _validate_literal_strings(sub_spec, "Subquery")
         return (self.kind, sub_spec)
 
     def __repr__(self) -> str:
@@ -1316,6 +1417,7 @@ class AliasedExpr(Expression):
 
     def to_spec(self) -> tuple[str, Any, str]:
         """Converts the inner aliased expression into an AST spec descriptor tuple."""
+        _validate_utf8_string(self.alias, "Alias")
         return ("alias", self.expr.to_spec(), self.alias)
 
     def __repr__(self) -> str:

@@ -858,56 +858,43 @@ fn test_format_cypher_typed_params_and_compact_temporal_decode() {
             .to_iso_string(),
         "P2DT1H1M1S"
     );
-    // Negative sub-day remainder: split like the official relativedelta
-    // fields (-93600 s -> -1 day, -2 hours).
-    let neg_dur_cell = RespValue::Array(Some(vec![
-        RespValue::Integer(16),
-        RespValue::Integer(-93_600),
-    ]));
-    let neg = *decode_compact_cell(&neg_dur_cell, &schema)
-        .unwrap()
-        .as_duration()
-        .unwrap();
-    assert_eq!(
-        (neg.months, neg.days, neg.seconds, neg.nanoseconds),
-        (0, -1, -7_200, 0)
-    );
-    // Negative month boundary: total seconds covering December 1969.
-    let neg_month_cell = RespValue::Array(Some(vec![
-        RespValue::Integer(16),
-        RespValue::Integer(-2_678_400),
-    ]));
-    let neg_month = *decode_compact_cell(&neg_month_cell, &schema)
-        .unwrap()
-        .as_duration()
-        .unwrap();
-    assert_eq!(
-        (
-            neg_month.months,
-            neg_month.days,
-            neg_month.seconds,
-            neg_month.nanoseconds,
-        ),
-        (-1, 0, 0, 0)
-    );
-    // Positive whole-month total: 1970-12-01 is 11 calendar months after epoch.
-    let month_cell = RespValue::Array(Some(vec![
-        RespValue::Integer(16),
-        RespValue::Integer(28_857_600),
-    ]));
-    let month_dur = *decode_compact_cell(&month_cell, &schema)
-        .unwrap()
-        .as_duration()
-        .unwrap();
-    assert_eq!(
-        (
-            month_dur.months,
-            month_dur.days,
-            month_dur.seconds,
-            month_dur.nanoseconds,
-        ),
-        (11, 0, 0, 0)
-    );
+    // Compact durations follow the official relativedelta(timestamp, epoch) split
+    // for both positive and negative totals.
+    let calendar_cases = [
+        (-2_678_400, (-1, 0, 0, 0)),
+        (-93_600, (0, -1, -7_200, 0)),
+        (-86_400, (0, -1, 0, 0)),
+        (-5_270_400, (-2, 0, 0, 0)),
+        (-2_592_000, (0, -30, 0, 0)),
+        (-5_270_399, (-1, -29, -86_399, 0)),
+        (-34_819_200, (-13, -7, 0, 0)),
+        (-31_536_000, (-12, 0, 0, 0)),
+        (2_851_200, (1, 2, 0, 0)),
+        (28_857_600, (11, 0, 0, 0)),
+        (31_536_000, (12, 0, 0, 0)),
+        (31_622_400, (12, 1, 0, 0)),
+        (31_622_401, (12, 1, 1, 0)),
+    ];
+    for (total_secs, expected) in calendar_cases {
+        let cell = RespValue::Array(Some(vec![
+            RespValue::Integer(16),
+            RespValue::Integer(total_secs),
+        ]));
+        let duration = *decode_compact_cell(&cell, &schema)
+            .unwrap()
+            .as_duration()
+            .unwrap();
+        assert_eq!(
+            (
+                duration.months,
+                duration.days,
+                duration.seconds,
+                duration.nanoseconds
+            ),
+            expected,
+            "compact duration {total_secs}"
+        );
+    }
 }
 
 #[test]
@@ -941,7 +928,7 @@ fn test_format_cypher_float_specials_and_spatial_points() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("p3={srid: 9157, x: 1, y: 2, z: 3}"),
+        rendered.contains("p3={srid: 9157, x: 1.0, y: 2.0, z: 3.0}"),
         "{rendered}"
     );
 
