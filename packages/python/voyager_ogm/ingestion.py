@@ -580,7 +580,24 @@ def create_bulk_create_plan(
     )
     statement = compiled["statement"]
 
-    return BulkIngestionPlan(
+    primary_key = next(
+        (
+            attr_to_db.get(attr_name, attr_name)
+            for attr_name, field in fields.items()
+            if getattr(field, "primary_key", False)
+        ),
+        None,
+    )
+    if primary_key is None:
+        primary_key = next(
+            (
+                db_name
+                for attr_name, db_name in attr_to_db.items()
+                if attr_name == "id" or db_name == "id"
+            ),
+            None,
+        )
+    plan = BulkIngestionPlan(
         statement=statement,
         total_records=total_records,
         batch_size=batch_size,
@@ -589,6 +606,9 @@ def create_bulk_create_plan(
         batch_statements=[statement] * len(batches),
         column_types=_duckdb_column_types(fields),
     )
+    if primary_key is not None:
+        plan.__dict__["_duckdb_primary_key"] = primary_key
+    return plan
 
 
 def create_bulk_merge_plan(
@@ -721,7 +741,7 @@ def create_bulk_merge_plan(
         )
         first_statement = compiled["statement"]
 
-    return BulkIngestionPlan(
+    plan = BulkIngestionPlan(
         statement=first_statement,
         total_records=total_records,
         batch_size=batch_size,
@@ -730,6 +750,8 @@ def create_bulk_merge_plan(
         batch_statements=batch_statements,
         column_types=_duckdb_column_types(fields),
     )
+    plan.__dict__["_duckdb_primary_key"] = key_db
+    return plan
 
 
 def create_bulk_create_rel_plan(

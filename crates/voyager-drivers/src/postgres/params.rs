@@ -1452,6 +1452,34 @@ mod tests {
     }
 
     #[test]
+    fn function_call_parentheses_do_not_force_json_binding() {
+        let query = "SELECT array_to_json($a)::jsonb, coalesce($c)::jsonb, \
+                     lower($l)::jsonb, ROW($r)::jsonb, f(($n))::jsonb";
+        let prepared = prepare_postgres_statement(
+            query,
+            &params(&[
+                ("a", json!([1, 2])),
+                ("c", json!([3, 4])),
+                ("l", json!([5, 6])),
+                ("r", json!([7, 8])),
+                ("n", json!([9, 10])),
+            ]),
+        )
+        .expect("prepare should succeed");
+
+        assert_eq!(
+            prepared.parameter_oids,
+            vec![
+                parameter_oids::INT8_ARRAY,
+                parameter_oids::INT8_ARRAY,
+                parameter_oids::INT8_ARRAY,
+                parameter_oids::INT8_ARRAY,
+                parameter_oids::INT8_ARRAY,
+            ]
+        );
+    }
+
+    #[test]
     fn explicit_json_wrapper_binds_json_null_and_non_finite_floats() {
         let query = "SELECT $null::jsonb, $inf, $map";
         let mut p = HashMap::new();

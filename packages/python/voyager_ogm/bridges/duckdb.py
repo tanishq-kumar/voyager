@@ -92,6 +92,244 @@ _BULK_RELATIONSHIP_PATTERN = re.compile(
 _BULK_FROM_PATTERN = re.compile(r"row\.from_([A-Za-z0-9_]+)", re.IGNORECASE)
 _BULK_TO_PATTERN = re.compile(r"row\.to_([A-Za-z0-9_]+)", re.IGNORECASE)
 
+#: Bulk MERGE clause marker.
+_BULK_MERGE_PATTERN = re.compile(r"\bMERGE\s*\(", re.IGNORECASE)
+
+
+def _bulk_statement_tokens(statement: str) -> list[tuple[str, str]]:
+    """Tokenizes a compiled bulk plan into identifiers and symbols.
+
+    Identifiers follow the compiler's Unicode rule and accept backtick- or
+    double-quote-quoted names with doubled-quote escapes.
+    """
+    tokens: list[tuple[str, str]] = []
+    index = 0
+    length = len(statement)
+    while index < length:
+        char = statement[index]
+        if char.isspace():
+            index += 1
+            continue
+        if char in ("`", '"'):
+            quote = char
+            end = index + 1
+            name: list[str] = []
+            while end < length:
+                if statement[end] == quote:
+                    if end + 1 < length and statement[end + 1] == quote:
+                        name.append(quote)
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                name.append(statement[end])
+                end += 1
+            tokens.append(("ident", "".join(name)))
+            index = end
+            continue
+        if char == "'":
+            end = index + 1
+            while end < length:
+                if statement[end] == "'":
+                    if end + 1 < length and statement[end + 1] == "'":
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                end += 1
+            tokens.append(("string", statement[index:end]))
+            index = end
+            continue
+        if char == "_" or char.isalpha():
+            end = index + 1
+            while end < length and (statement[end] == "_" or statement[end].isalnum()):
+                end += 1
+            tokens.append(("ident", statement[index:end]))
+            index = end
+            continue
+        if char.isdigit():
+            end = index + 1
+            while end < length and (statement[end].isalnum() or statement[end] in "._"):
+                end += 1
+            tokens.append(("number", statement[index:end]))
+            index = end
+            continue
+        tokens.append(("sym", char))
+        index += 1
+    return tokens
+
+
+def _bulk_is_ident(tokens: Sequence[tuple[str, str]], index: int, word: str) -> bool:
+    return (
+        0 <= index < len(tokens)
+        and tokens[index][0] == "ident"
+        and tokens[index][1].upper() == word.upper()
+    )
+
+
+def _bulk_is_sym(tokens: Sequence[tuple[str, str]], index: int, symbol: str) -> bool:
+    return 0 <= index < len(tokens) and tokens[index] == ("sym", symbol)
+
+
+def _bulk_split_top_level(
+    tokens: Sequence[tuple[str, str]], separator: str = ","
+) -> list[list[tuple[str, str]]]:
+    segments: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    depth = 0
+    for token in tokens:
+        kind, value = token
+        if kind == "sym" and value in "([{":
+            depth += 1
+        elif kind == "sym" and value in ")]}":
+            depth = max(0, depth - 1)
+        elif kind == "sym" and value == separator and depth == 0:
+            segments.append(current)
+            current = []
+            continue
+        current.append(token)
+    segments.append(current)
+    return segments
+
+
+def _bulk_last_ident(tokens: Sequence[tuple[str, str]]) -> str | None:
+    for kind, value in reversed(tokens):
+        if kind == "ident":
+            return value
+    return None
+
+
+def _bulk_clause_boundary(tokens: Sequence[tuple[str, str]], index: int) -> bool:
+    if index > 0 and tokens[index - 1] == ("sym", "."):
+        return False
+    if _bulk_is_sym(tokens, index, "$") and _bulk_is_sym(tokens, index + 1, "$"):
+        return True
+    return _bulk_is_ident(tokens, index, "RETURN") or (
+        _bulk_is_ident(tokens, index, "ON")
+        and (
+            _bulk_is_ident(tokens, index + 1, "CREATE")
+            or _bulk_is_ident(tokens, index + 1, "MATCH")
+        )
+    )
+
+
+def _bulk_node_label(statement: str) -> str | None:
+    """Returns the storage label from a compiled bulk node upsert statement."""
+    tokens = _bulk_statement_tokens(statement)
+    for index in range(len(tokens) - 2):
+        if not (
+            (
+                _bulk_is_ident(tokens, index, "MERGE")
+                or _bulk_is_ident(tokens, index, "CREATE")
+                or _bulk_is_ident(tokens, index, "INSERT")
+                or _bulk_is_ident(tokens, index, "UPSERT")
+            )
+            and _bulk_is_sym(tokens, index + 1, "(")
+        ):
+            continue
+        cursor = index + 2
+        if (
+            cursor < len(tokens)
+            and tokens[cursor][0] == "ident"
+            and not _bulk_is_sym(tokens, cursor + 1, "(")
+        ):
+            cursor += 1
+        if not _bulk_is_sym(tokens, cursor, ":"):
+            continue
+        cursor += 1
+        if cursor < len(tokens) and tokens[cursor][0] == "ident":
+            return tokens[cursor][1]
+    return None
+
+
+def _bulk_merge_properties(statement: str) -> tuple[list[str], list[str]]:
+    """Returns the MERGE key columns and ON MATCH SET properties from a bulk plan."""
+    tokens = _bulk_statement_tokens(statement)
+    merge_key_cols: list[str] = []
+    on_match_cols: list[str] = []
+    for index in range(len(tokens) - 1):
+        if not (_bulk_is_ident(tokens, index, "MERGE") and _bulk_is_sym(tokens, index + 1, "(")):
+            continue
+        depth = 1
+        cursor = index + 2
+        while cursor < len(tokens) and depth > 0:
+            if _bulk_is_sym(tokens, cursor, "("):
+                depth += 1
+            elif _bulk_is_sym(tokens, cursor, ")"):
+                depth -= 1
+            elif depth == 1 and _bulk_is_sym(tokens, cursor, "{"):
+                brace_depth = 1
+                end = cursor + 1
+                while end < len(tokens) and brace_depth > 0:
+                    if _bulk_is_sym(tokens, end, "{"):
+                        brace_depth += 1
+                    elif _bulk_is_sym(tokens, end, "}"):
+                        brace_depth -= 1
+                    end += 1
+                for segment in _bulk_split_top_level(tokens[cursor + 1 : end - 1]):
+                    colon = next(
+                        (pos for pos, token in enumerate(segment) if token == ("sym", ":")),
+                        None,
+                    )
+                    if colon is None:
+                        continue
+                    prop = _bulk_last_ident(segment[:colon])
+                    rhs = segment[colon + 1 :]
+                    if (
+                        prop is not None
+                        and len(rhs) == 3
+                        and _bulk_is_ident(rhs, 0, "row")
+                        and _bulk_is_sym(rhs, 1, ".")
+                        and rhs[2][0] == "ident"
+                        and prop == rhs[2][1]
+                        and prop not in merge_key_cols
+                    ):
+                        merge_key_cols.append(prop)
+                cursor = end
+                continue
+            cursor += 1
+        break
+    for index in range(len(tokens) - 2):
+        if not (
+            _bulk_is_ident(tokens, index, "ON")
+            and _bulk_is_ident(tokens, index + 1, "MATCH")
+            and _bulk_is_ident(tokens, index + 2, "SET")
+        ):
+            continue
+        cursor = index + 3
+        clause_depth = 0
+        clause: list[tuple[str, str]] = []
+        while cursor < len(tokens):
+            if clause_depth == 0 and _bulk_clause_boundary(tokens, cursor):
+                break
+            kind, value = tokens[cursor]
+            if kind == "sym" and value in "([{":
+                clause_depth += 1
+            elif kind == "sym" and value in ")]}":
+                clause_depth = max(0, clause_depth - 1)
+            clause.append(tokens[cursor])
+            cursor += 1
+        for segment in _bulk_split_top_level(clause):
+            depth = 0
+            equals = None
+            for pos, (kind, value) in enumerate(segment):
+                if kind == "sym":
+                    if value in "([{":
+                        depth += 1
+                    elif value in ")]}":
+                        depth = max(0, depth - 1)
+                    elif value == "=" and depth == 0:
+                        equals = pos
+                        break
+            if equals is None:
+                continue
+            prop = _bulk_last_ident(segment[:equals])
+            if prop is not None and prop not in on_match_cols:
+                on_match_cols.append(prop)
+        break
+    return merge_key_cols, on_match_cols
+
+
 #: Bound parameters: a mapping of names, or a sequence for DB-API positional ``?``.
 DuckDbParameters = Mapping[str, Any] | Sequence[Any]
 
@@ -1004,6 +1242,7 @@ class DuckDbBridge:
         total_records = 0
         total_batches = 0
 
+        self._fallback_primary_key = None
         if isinstance(plan_or_statement, str):
             statement = plan_or_statement
             batch_list = batches or []
@@ -1030,6 +1269,7 @@ class DuckDbBridge:
         else:
             statement = plan_or_statement.statement
             column_types = getattr(plan_or_statement, "column_types", None)
+            self._fallback_primary_key = getattr(plan_or_statement, "_duckdb_primary_key", None)
             for batch_item in plan_or_statement:
                 total_batches += 1
                 batch_data = batch_item.parameters.get("batch", [])
@@ -1069,33 +1309,88 @@ class DuckDbBridge:
             return
         import pyarrow as pa
 
+        primary_key = getattr(self, "_fallback_primary_key", None)
+
         relationship = _BULK_RELATIONSHIP_PATTERN.search(statement)
         if relationship is not None:
             self._fallback_bulk_ingest_relationships(statement, relationship.group(1), batch_data)
             return
 
-        match = re.search(r":([A-Za-z0-9_]+)", statement)
-        table_name = match.group(1) if match else "entities"
+        table_name = _bulk_node_label(statement) or "entities"
         tbl = pa.Table.from_pylist(batch_data)
         self.con.register("_voyager_temp_batch", tbl)
+        is_merge = bool(_BULK_MERGE_PATTERN.search(statement))
+        merge_key_cols, on_match_cols = _bulk_merge_properties(statement) if is_merge else ([], [])
+        if merge_key_cols:
+            pk_cols = merge_key_cols
+        elif primary_key:
+            pk_cols = [primary_key]
+        elif "id" in tbl.column_names:
+            pk_cols = ["id"]
+        else:
+            pk_cols = []
+        batch_cols = set(tbl.column_names)
+        table_pk_cols = [col for col in pk_cols if col in batch_cols]
+        declared = column_types or {}
+        table_ident = _duckdb_quote_identifier(table_name)
         try:
             tables = [r[0] for r in self.con.execute("SHOW TABLES").fetchall()]
             if table_name not in tables:
                 # Use the model's declared field types so integers, floats and
                 # booleans stay comparable in SQL; undeclared columns stay text.
-                declared = column_types or {}
                 col_defs = []
                 for col in tbl.column_names:
                     col_type = declared.get(col, "VARCHAR")
-                    if col == "id":
-                        col_defs.append(f"{col} {col_type} PRIMARY KEY")
+                    col_ident = _duckdb_quote_identifier(col)
+                    if len(table_pk_cols) == 1 and col == table_pk_cols[0]:
+                        col_defs.append(f"{col_ident} {col_type} PRIMARY KEY")
                     else:
-                        col_defs.append(f"{col} {col_type}")
-                self.con.execute(f"CREATE TABLE IF NOT EXISTS {table_name} ({', '.join(col_defs)})")
+                        col_defs.append(f"{col_ident} {col_type}")
+                if len(table_pk_cols) > 1:
+                    pk_list = ", ".join(_duckdb_quote_identifier(col) for col in table_pk_cols)
+                    col_defs.append(f"PRIMARY KEY ({pk_list})")
+                self.con.execute(
+                    f"CREATE TABLE IF NOT EXISTS {table_ident} ({', '.join(col_defs)})"
+                )
+            else:
+                existing_cols = {
+                    str(row[0]).lower()
+                    for row in self.con.execute(f"DESCRIBE {table_ident}").fetchall()
+                }
+                for col in tbl.column_names:
+                    if col.lower() not in existing_cols:
+                        col_type = declared.get(col, "VARCHAR")
+                        col_ident = _duckdb_quote_identifier(col)
+                        self.con.execute(
+                            f"ALTER TABLE {table_ident} ADD COLUMN {col_ident} {col_type}"
+                        )
+                        existing_cols.add(col.lower())
 
-            self.con.execute(
-                f"INSERT OR REPLACE INTO {table_name} BY NAME SELECT * FROM _voyager_temp_batch"
-            )
+            if is_merge and merge_key_cols:
+                update_cols = [col for col in on_match_cols if col in batch_cols]
+                conflict_target = ", ".join(_duckdb_quote_identifier(col) for col in merge_key_cols)
+                if update_cols:
+                    set_clause = ", ".join(
+                        f"{_duckdb_quote_identifier(col)} = EXCLUDED.{_duckdb_quote_identifier(col)}"
+                        for col in update_cols
+                    )
+                    self.con.execute(
+                        f"INSERT INTO {table_ident} BY NAME SELECT * FROM _voyager_temp_batch "
+                        f"ON CONFLICT ({conflict_target}) DO UPDATE SET {set_clause}"
+                    )
+                else:
+                    self.con.execute(
+                        f"INSERT INTO {table_ident} BY NAME SELECT * FROM _voyager_temp_batch "
+                        f"ON CONFLICT ({conflict_target}) DO NOTHING"
+                    )
+            elif table_pk_cols:
+                self.con.execute(
+                    f"INSERT OR REPLACE INTO {table_ident} BY NAME SELECT * FROM _voyager_temp_batch"
+                )
+            else:
+                self.con.execute(
+                    f"INSERT INTO {table_ident} BY NAME SELECT * FROM _voyager_temp_batch"
+                )
         finally:
             self.con.unregister("_voyager_temp_batch")
 

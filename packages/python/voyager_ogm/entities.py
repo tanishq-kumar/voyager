@@ -461,19 +461,108 @@ def _extract_properties(obj: Any) -> dict[str, Any]:
     return {}
 
 
+class _NanoTemporalText(str):
+    """Exact ISO text for a sub-microsecond Neo4j temporal, carrying Arrow data."""
+
+    arrow_kind: str
+    arrow_nanos: int
+    arrow_epoch_nanos: int | None
+    arrow_tz: str | None
+
+
+def _nano_temporal_text(
+    text: str,
+    *,
+    kind: str,
+    nanos: int = 0,
+    epoch_nanos: int | None = None,
+    tz: str | None = None,
+) -> str:
+    """Returns a string-compatible temporal value with lossless nanosecond metadata."""
+    value = _NanoTemporalText(text)
+    value.arrow_kind = kind
+    value.arrow_nanos = nanos
+    value.arrow_epoch_nanos = epoch_nanos
+    value.arrow_tz = tz
+    return value
+
+
+def _naive_datetime_seconds(
+    year: int, month: int, day: int, hour: int, minute: int, second: int
+) -> int:
+    """Returns seconds from the naive Unix epoch for a wall-clock datetime."""
+    delta = datetime.datetime(year, month, day, hour, minute, second) - datetime.datetime(
+        1970, 1, 1
+    )
+    return delta.days * 86_400 + delta.seconds
+
+
+def _format_neo4j_named_zone_datetime(
+    local: datetime.datetime,
+    nanos: int,
+    offset: datetime.timedelta,
+    zone_name: str,
+) -> str:
+    """Formats a named-zone datetime with the exact offset and nanosecond fraction."""
+    total_seconds = int(offset.total_seconds())
+    sign = "+" if total_seconds >= 0 else "-"
+    abs_seconds = abs(total_seconds)
+    hours, remainder = divmod(abs_seconds, 3_600)
+    minutes, seconds = divmod(remainder, 60)
+    offset_text = (
+        f"{sign}{hours:02d}:{minutes:02d}"
+        if seconds == 0
+        else f"{sign}{hours:02d}:{minutes:02d}:{seconds:02d}"
+    )
+    base_time = f"{local.hour:02d}:{local.minute:02d}:{local.second:02d}"
+    if nanos == 0:
+        time_text = base_time
+    elif nanos % 1_000_000 == 0:
+        time_text = f"{base_time}.{nanos // 1_000_000:03d}"
+    elif nanos % 1_000 == 0:
+        time_text = f"{base_time}.{nanos // 1_000:06d}"
+    else:
+        time_text = f"{base_time}.{nanos:09d}"
+    return (
+        f"{local.year:04d}-{local.month:02d}-{local.day:02d}T{time_text}{offset_text}[{zone_name}]"
+    )
+
+
 def _format_neo4j_datetime_iso(value: Any) -> str:
     """Formats a driver datetime with a numeric offset and an optional ``[Zone/Name]`` suffix.
 
     ``neo4j.time.DateTime.iso_format`` emits the numeric UTC offset but drops
-    the named zone. A value too precise for :class:`datetime.datetime` must
-    fall back to text, so this keeps the exact nanoseconds and re-attaches the
-    zone identifier to match the native driver's fallback form. A zero UTC
-    offset is labeled `UTC` because the driver cannot distinguish `+00:00`
-    from `UTC`.
+    the named zone. The Python driver's pytz zone table truncates historical
+    LMT offsets to whole minutes and shifts those wall-clock fields, so a named
+    zone is reformatted from the preserved UTC instant with ``zoneinfo``. A
+    value too precise for :class:`datetime.datetime` must fall back to text,
+    so this keeps the exact nanoseconds and re-attaches the zone identifier to
+    match the native driver's fallback form. A zero UTC offset is labeled
+    ``UTC`` because the driver cannot distinguish ``+00:00`` from ``UTC``.
     """
-    text = str(value.iso_format())
     tzinfo = getattr(value, "tzinfo", None)
     zone_name = getattr(tzinfo, "zone", None) or getattr(tzinfo, "key", None)
+    if isinstance(zone_name, str) and zone_name:
+        try:
+            offset = value.utcoffset()
+            if isinstance(offset, datetime.timedelta):
+                wall = datetime.datetime(
+                    int(value.year),
+                    int(value.month),
+                    int(value.day),
+                    int(value.hour),
+                    int(value.minute),
+                    int(value.second),
+                    tzinfo=datetime.timezone(offset),
+                )
+                local = wall.astimezone(zoneinfo.ZoneInfo(zone_name))
+                local_offset = local.utcoffset()
+                if isinstance(local_offset, datetime.timedelta):
+                    nanos = int(getattr(value, "nanosecond", 0)) % 1_000_000_000
+                    return _format_neo4j_named_zone_datetime(local, nanos, local_offset, zone_name)
+        except Exception:
+            pass
+    text = str(value.iso_format())
     if not isinstance(zone_name, str) or not zone_name:
         try:
             offset = value.utcoffset()
@@ -502,9 +591,15 @@ def _convert_neo4j_temporal(value: Any) -> Any:
 
     if type_name == "Time":
         nanos = int(getattr(value, "nanosecond", 0))
-        if nanos % 1_000 != 0:
-            return str(value.iso_format())
         tzinfo = getattr(value, "tzinfo", None)
+        if nanos % 1_000 != 0:
+            text = str(value.iso_format())
+            if tzinfo is None:
+                nanos_of_day = (
+                    int(value.hour) * 3_600 + int(value.minute) * 60 + int(value.second)
+                ) * 1_000_000_000 + nanos
+                return _nano_temporal_text(text, kind="local_time", nanos=nanos_of_day)
+            return _nano_temporal_text(text, kind="time_tz")
         if tzinfo is None:
             return datetime.time(value.hour, value.minute, value.second, nanos // 1_000)
         offset = value.utcoffset()
@@ -520,8 +615,46 @@ def _convert_neo4j_temporal(value: Any) -> Any:
     if type_name == "DateTime":
         year = value.year
         nanos = int(getattr(value, "nanosecond", 0))
-        if not (1 <= year <= 9999) or nanos % 1_000 != 0:
+        if not (1 <= year <= 9999):
             return _format_neo4j_datetime_iso(value)
+        if nanos % 1_000 != 0:
+            text = _format_neo4j_datetime_iso(value)
+            tzinfo = getattr(value, "tzinfo", None)
+            local_seconds = _naive_datetime_seconds(
+                int(year),
+                int(value.month),
+                int(value.day),
+                int(value.hour),
+                int(value.minute),
+                int(value.second),
+            )
+            if tzinfo is None:
+                return _nano_temporal_text(
+                    text,
+                    kind="local_datetime",
+                    epoch_nanos=local_seconds * 1_000_000_000 + nanos,
+                )
+            zone_name = getattr(tzinfo, "zone", None) or getattr(tzinfo, "key", None)
+            offset = value.utcoffset()
+            if isinstance(zone_name, str) and zone_name:
+                epoch_nanos = None
+                if isinstance(offset, datetime.timedelta):
+                    utc_seconds = local_seconds - int(offset.total_seconds())
+                    epoch_nanos = utc_seconds * 1_000_000_000 + nanos
+                return _nano_temporal_text(
+                    text, kind="datetime_zone", epoch_nanos=epoch_nanos, tz=zone_name
+                )
+            if not isinstance(offset, datetime.timedelta) or abs(offset) >= datetime.timedelta(
+                days=1
+            ):
+                return _nano_temporal_text(text, kind="datetime_offset", tz=None)
+            utc_seconds = local_seconds - int(offset.total_seconds())
+            epoch_nanos = utc_seconds * 1_000_000_000 + nanos
+            if offset == datetime.timedelta(0):
+                return _nano_temporal_text(
+                    text, kind="datetime_offset", epoch_nanos=epoch_nanos, tz="UTC"
+                )
+            return _nano_temporal_text(text, kind="datetime_offset", tz=None)
         tzinfo = getattr(value, "tzinfo", None)
         if tzinfo is None:
             return datetime.datetime(
@@ -711,9 +844,21 @@ def convert_driver_value(value: Any) -> Any:
     if mod.startswith("neo4j.time"):
         return _convert_neo4j_temporal(value)
     if mod.startswith("dateutil.relativedelta"):
-        epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
-        td = (epoch + value) - epoch
-        return Duration.from_timedelta(td)
+        years = int(getattr(value, "years", 0) or 0)
+        months = int(getattr(value, "months", 0) or 0)
+        days = int(getattr(value, "days", 0) or 0)
+        seconds = (
+            int(getattr(value, "hours", 0) or 0) * 3_600
+            + int(getattr(value, "minutes", 0) or 0) * 60
+            + int(getattr(value, "seconds", 0) or 0)
+        )
+        nanoseconds = int(getattr(value, "microseconds", 0) or 0) * 1_000
+        return Duration(
+            months=years * 12 + months,
+            days=days,
+            seconds=seconds,
+            nanoseconds=nanoseconds,
+        )
     if not mod.startswith("neo4j"):
         if hasattr(value, "months") and hasattr(value, "seconds") and hasattr(value, "nanoseconds"):
             return Duration(

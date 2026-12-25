@@ -679,6 +679,20 @@ def _neo4j_read_access_mode() -> Any:
         return "READ"
 
 
+def _consume_bolt_result(result: Any) -> None:
+    """Consumes a Bolt result so deferred server errors surface before the session closes."""
+    consume_fn = getattr(result, "consume", None)
+    if callable(consume_fn):
+        consume_fn()
+
+
+async def _consume_bolt_result_async(result: Any) -> None:
+    """Consumes an async Bolt result so deferred server errors surface."""
+    consume_fn = getattr(result, "consume", None)
+    if callable(consume_fn):
+        await _await_if_needed(consume_fn())
+
+
 def _bolt_execute(
     runner: Any,
     statement: str,
@@ -1230,14 +1244,18 @@ class Neo4jBoltBridge:
                 for b in batch_list:
                     batch_data = b.get("batch", [])
                     total_records += len(batch_data)
-                    session.run(statement, _adapt_bolt_parameters(b))
+                    _consume_bolt_result(session.run(statement, _adapt_bolt_parameters(b)))
             else:
                 statement = plan_or_statement.statement
                 for batch_item in plan_or_statement:
                     total_batches += 1
                     batch_data = batch_item.parameters.get("batch", [])
                     total_records += len(batch_data)
-                    session.run(batch_item.statement, _adapt_bolt_parameters(batch_item.parameters))
+                    _consume_bolt_result(
+                        session.run(
+                            batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
+                        )
+                    )
 
         return BulkExecutionResult(
             total_batches=total_batches,
@@ -1673,7 +1691,7 @@ class Neo4jBoltTransaction:
                         product=self._read_only_product,
                     )
                     total_records += len(b.get("batch", []))
-                    self._tx.run(statement, _adapt_bolt_parameters(b))
+                    _consume_bolt_result(self._tx.run(statement, _adapt_bolt_parameters(b)))
             else:
                 statement = plan_or_statement.statement
                 for batch_item in plan_or_statement:
@@ -1684,8 +1702,10 @@ class Neo4jBoltTransaction:
                     )
                     total_batches += 1
                     total_records += len(batch_item.parameters.get("batch", []))
-                    self._tx.run(
-                        batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
+                    _consume_bolt_result(
+                        self._tx.run(
+                            batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
+                        )
                     )
         except ReadOnlyViolation:
             raise
@@ -2273,15 +2293,19 @@ class AsyncNeo4jBoltBridge:
                 for b in batch_list:
                     batch_data = b.get("batch", [])
                     total_records += len(batch_data)
-                    await session.run(statement, _adapt_bolt_parameters(b))
+                    await _consume_bolt_result_async(
+                        await session.run(statement, _adapt_bolt_parameters(b))
+                    )
             else:
                 statement = plan_or_statement.statement
                 for batch_item in plan_or_statement:
                     total_batches += 1
                     batch_data = batch_item.parameters.get("batch", [])
                     total_records += len(batch_data)
-                    await session.run(
-                        batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
+                    await _consume_bolt_result_async(
+                        await session.run(
+                            batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
+                        )
                     )
 
         return BulkExecutionResult(
@@ -2832,7 +2856,9 @@ class AsyncNeo4jBoltTransaction:
                         product=self._read_only_product,
                     )
                     total_records += len(b.get("batch", []))
-                    await self._tx.run(statement, _adapt_bolt_parameters(b))
+                    await _consume_bolt_result_async(
+                        await self._tx.run(statement, _adapt_bolt_parameters(b))
+                    )
             else:
                 statement = plan_or_statement.statement
                 for batch_item in plan_or_statement:
@@ -2843,8 +2869,10 @@ class AsyncNeo4jBoltTransaction:
                     )
                     total_batches += 1
                     total_records += len(batch_item.parameters.get("batch", []))
-                    await self._tx.run(
-                        batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
+                    await _consume_bolt_result_async(
+                        await self._tx.run(
+                            batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
+                        )
                     )
         except ReadOnlyViolation:
             raise

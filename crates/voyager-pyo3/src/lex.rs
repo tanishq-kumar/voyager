@@ -932,6 +932,26 @@ mod tests {
     }
 
     #[test]
+    fn json_cast_detection_ignores_function_call_parentheses() {
+        let names = bound_set(&["a", "c", "l", "r", "n"]);
+        let (_, _, bound) = rewrite(
+            "SELECT array_to_json($a)::jsonb, coalesce($c)::jsonb, lower($l)::jsonb, \
+             ROW($r)::jsonb, f(($n))::jsonb",
+            &names,
+        );
+        assert_eq!(
+            bound,
+            vec![
+                ("a".to_string(), false),
+                ("c".to_string(), false),
+                ("l".to_string(), false),
+                ("r".to_string(), false),
+                ("n".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
     fn keeps_literal_cypher_text_on_plain_postgres() {
         let names = bound_set(&["x"]);
         let (mode, sql, bound) = rewrite("SELECT 'cypher(' AS s, $x::int AS v", &names);

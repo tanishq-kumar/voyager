@@ -9,7 +9,7 @@ import itertools
 import json
 import threading
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -64,6 +64,119 @@ def _bulk_read_only_error() -> ReadOnlyViolation:
         code="READ_ONLY_VIOLATION",
         context={"engine": "postgres", "layer": "bridge"},
     )
+
+
+_PG_TEXT_SCALAR_OIDS = frozenset({26, 650, 869})
+_PG_TEXT_ARRAY_OIDS = frozenset({651, 1028, 1041})
+_PG_TEXT_LOADER_TYPES = ("inet", "cidr", "oid")
+_PG_CANCEL_TIMEOUT = 5.0
+
+
+class _PgCancelToken:
+    """Cancellation state for one PostgreSQL bridge operation."""
+
+    __slots__ = ("lock", "event", "state", "cancel_sent", "cancel_done")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.event = threading.Event()
+        self.state = "pending"
+        self.cancel_sent = False
+        self.cancel_done = threading.Event()
+
+
+def _pg_is_query_canceled(exc: BaseException | None) -> bool:
+    """Returns whether an exception is PostgreSQL's query-canceled error."""
+    if exc is None:
+        return False
+    if getattr(exc, "sqlstate", None) == "57014" or getattr(exc, "pgcode", None) == "57014":
+        return True
+    return type(exc).__name__ in ("QueryCanceled", "QueryCanceledError")
+
+
+async def _run_pg_async_cancelable(fn: Callable[[], Any], bridge: Any) -> Any:
+    """Runs blocking psycopg work off-loop and cancels the server query on task cancellation."""
+    loop = asyncio.get_running_loop()
+    token = bridge._new_cancel_token()
+    started = threading.Event()
+
+    def _worker() -> Any:
+        started.set()
+        try:
+            with bridge._operation_scope(token):
+                return fn()
+        finally:
+            bridge._release_cancel_token(token)
+
+    try:
+        worker = loop.run_in_executor(None, _worker)
+    except BaseException:
+        bridge._release_cancel_token(token)
+        raise
+
+    def _release_unstarted(_future: Any) -> None:
+        if not started.is_set():
+            bridge._release_cancel_token(token)
+
+    worker.add_done_callback(_release_unstarted)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        try:
+            _, send_cancel, in_flight = bridge._mark_cancel_token(token)
+        except Exception:
+            send_cancel, in_flight = False, False
+        cancel_timed_out = False
+        if send_cancel:
+            try:
+                cancel_future = loop.run_in_executor(None, bridge._complete_server_cancel, token)
+            except BaseException:
+                token.cancel_done.set()
+            else:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(cancel_future), timeout=_PG_CANCEL_TIMEOUT
+                    )
+                except TimeoutError:
+                    cancel_timed_out = True
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+        if cancel_timed_out:
+            bridge._release_cancel_token(token)
+            raise
+        if not started.is_set():
+            worker.cancel()
+        elif in_flight and not worker.done():
+            deadline = loop.time() + _PG_CANCEL_TIMEOUT
+            while not worker.done():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker), timeout=remaining)
+                    break
+                except TimeoutError:
+                    break
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+        bridge._release_cancel_token(token)
+        raise
+    finally:
+        if not started.is_set() and worker.done():
+            bridge._release_cancel_token(token)
+
+
+def _stringify_pg_text_array(value: Any) -> Any:
+    """Converts a decoded PostgreSQL text-like array into plain strings."""
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return [_stringify_pg_text_array(item) for item in value]
+    return value if isinstance(value, str) else str(value)
 
 
 @contextmanager
@@ -455,16 +568,25 @@ _PG_FORMAT_CACHE_LIMIT = 256
 def _encode_pg_parameter(value: Any, *, force_json: bool) -> Any:
     """Chooses the PostgreSQL parameter encoding for one value.
 
-    The rule matches the native driver and psycopg: ``Json(...)`` wrappers and
-    maps bind as ``jsonb``; an explicit ``::json``/``::jsonb`` cast forces the
-    whole value into one JSON document (including empty and nested lists, so
-    ``[]`` becomes ``[]``, never ``{}``). Without a cast a list stays a SQL
-    array: a list of dicts becomes ``jsonb[]``, a list of scalars a typed array,
-    and nested lists a multidimensional array. An empty list therefore remains
-    an empty array literal for array-typed slots.
+    The rule matches psycopg: ``Json(...)`` wrappers and
+    maps bind as ``jsonb``; an explicit ``::json``/``::jsonb`` cast forces
+    containers and non-string scalars into one JSON document (including empty
+    and nested lists, so ``[]`` becomes ``[]``, never ``{}``), while ``None``
+    stays SQL ``NULL`` and a plain string stays text for the server to parse as
+    JSON (so invalid JSON text raises the server's error), matching psycopg.
+    Without a cast a list stays a SQL array: a list of dicts becomes
+    ``jsonb[]``, a list of scalars a typed array, and nested lists a
+    multidimensional array. An empty list therefore remains an empty array
+    literal for array-typed slots.
     """
     explicit, unwrapped = unwrap_json_marker(value)
-    if explicit or force_json or isinstance(unwrapped, Mapping):
+    if explicit:
+        return _pg_json_adapter(unwrapped)
+    if force_json:
+        if unwrapped is None or isinstance(unwrapped, str):
+            return unwrapped
+        return _pg_json_adapter(unwrapped)
+    if isinstance(unwrapped, Mapping):
         return _pg_json_adapter(unwrapped)
     if isinstance(value, (list, tuple)):
         # Use the original list so nested ``Json(...)`` markers keep their JSON
@@ -530,7 +652,7 @@ def format_pg_statement_for_psycopg(
 
 
 def _configure_pg_adapters(cursor: Any) -> bool:
-    """Registers per-cursor ``interval`` loader and ``Duration`` dumper on psycopg 3 cursors."""
+    """Registers per-cursor interval/text loaders and the ``Duration`` dumper on psycopg 3 cursors."""
     adapters = getattr(cursor, "adapters", None)
     if adapters is None:
         return False
@@ -560,8 +682,14 @@ def _configure_pg_adapters(cursor: Any) -> bool:
         def dump(self, obj: Duration) -> bytes:
             return _format_pg_duration_text(obj).encode("utf-8")
 
+    class _VoyagerTextLoader(Loader):
+        def load(self, data: Any) -> str:
+            return bytes(data).decode("utf-8", errors="replace")
+
     adapters.register_loader("interval", _VoyagerIntervalLoader)
     adapters.register_dumper(Duration, _VoyagerDurationDumper)
+    for type_name in _PG_TEXT_LOADER_TYPES:
+        adapters.register_loader(type_name, _VoyagerTextLoader)
     return True
 
 
@@ -722,7 +850,8 @@ class PostgresBridge:
         else:
             self._agtype_oid = _postgres_agtype_oid(self.conn) if is_age_initialized else None
         self._cancel_lock = threading.Lock()
-        self._active_cancel_events: list[threading.Event] = []
+        self._active_cancel_tokens: list[_PgCancelToken] = []
+        self._cancel_thread_state = threading.local()
         # Compiled statement text repeats across executions; the rewrite result
         # depends only on the text and the GUC. The referenced names are cached
         # with it so a hit can still refuse a map that lost one of them, and the
@@ -780,42 +909,160 @@ class PostgresBridge:
             with self.conn.cursor() as cur:
                 cur.execute("COMMIT")
 
+    def _new_cancel_token(self) -> _PgCancelToken:
+        """Registers one operation token before its worker can start."""
+        token = _PgCancelToken()
+        with self._cancel_lock:
+            self._active_cancel_tokens.append(token)
+        return token
+
+    def _release_cancel_token(self, token: _PgCancelToken) -> None:
+        """Marks an operation token finished and removes it from active tracking."""
+        with token.lock:
+            token.state = "finished"
+        with self._cancel_lock:
+            try:
+                self._active_cancel_tokens.remove(token)
+            except ValueError:
+                pass
+
+    @contextmanager
+    def _operation_scope(
+        self, token: _PgCancelToken | None = None
+    ) -> Generator[_PgCancelToken, None, None]:
+        """Binds a cancellation token for this thread, registering it when needed."""
+        if token is None:
+            token = getattr(self._cancel_thread_state, "token", None)
+        created = False
+        if token is None:
+            token = self._new_cancel_token()
+            created = True
+        previous = getattr(self._cancel_thread_state, "token", None)
+        self._cancel_thread_state.token = token
+        try:
+            yield token
+        finally:
+            self._cancel_thread_state.token = previous
+            if created:
+                self._release_cancel_token(token)
+
+    @contextmanager
+    def _cancel_operation(self, timeout: float | None) -> Generator[_PgCancelToken, None, None]:
+        """Tracks one bridge operation and maps cancellation errors to CANCELLED."""
+        engine = self._pg_engine_name()
+        with self._operation_scope() as token:
+            try:
+                yield token
+            except Exception as exc:
+                if token.event.is_set() and getattr(exc, "code", None) not in (
+                    "TIMEOUT",
+                    "CANCELLED",
+                ):
+                    raise wrap_driver_error(
+                        exc, code="CANCELLED", engine=engine, backend="bridge"
+                    ) from exc
+                raise
+
+    @contextmanager
+    def _io_guard(
+        self, token: _PgCancelToken, timeout: float | None
+    ) -> Generator[None, None, None]:
+        """Marks server I/O in flight and drains any stale cancel before reuse."""
+        engine = self._pg_engine_name()
+        with _pg_cancel_timer(self.conn, timeout, engine):
+            with token.lock:
+                if token.event.is_set():
+                    raise VoyagerRuntimeError(
+                        "operation cancelled by cancel()",
+                        code="CANCELLED",
+                        context={"engine": engine, "backend": "bridge"},
+                    )
+                token.state = "in_flight"
+            error: BaseException | None = None
+            normal = False
+            try:
+                yield
+                normal = True
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                with token.lock:
+                    token.state = "pending"
+                    cancel_sent = token.cancel_sent
+                if cancel_sent:
+                    token.cancel_done.wait(timeout=_PG_CANCEL_TIMEOUT)
+                    if normal or not _pg_is_query_canceled(error):
+                        self._drain_stale_cancel()
+
+    def _send_server_cancel(self) -> None:
+        """Sends a server cancellation, waiting for PostgreSQL when libpq supports it."""
+        cancel_safe = getattr(self.conn, "cancel_safe", None)
+        if callable(cancel_safe):
+            cancel_safe(timeout=_PG_CANCEL_TIMEOUT)
+            return
+        cancel_fn = getattr(self.conn, "cancel", None)
+        if callable(cancel_fn):
+            cancel_fn()
+
+    def _complete_server_cancel(self, token: _PgCancelToken) -> None:
+        """Sends the server cancel and signals that it finished, even on error."""
+        try:
+            self._send_server_cancel()
+        finally:
+            token.cancel_done.set()
+
+    def _drain_stale_cancel(self) -> None:
+        """Runs a harmless statement to absorb a cancel request that missed its query."""
+        for _ in range(3):
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                return
+            except Exception as exc:
+                if _pg_is_query_canceled(exc):
+                    continue
+                return
+
+    def _mark_cancel_token(self, token: _PgCancelToken) -> tuple[bool, bool, bool]:
+        """Flags cancellation and reports whether to send a server cancel and I/O state."""
+        with token.lock:
+            if token.state == "finished":
+                return False, False, False
+            token.event.set()
+            if token.state != "in_flight":
+                return True, False, False
+            send_cancel = not token.cancel_sent
+            if send_cancel:
+                token.cancel_sent = True
+                token.cancel_done.clear()
+            return True, send_cancel, True
+
+    def _request_cancel_token(self, token: _PgCancelToken) -> bool:
+        """Requests cancellation for one operation, sending server cancel only if in flight."""
+        triggered, send_cancel, _ = self._mark_cancel_token(token)
+        if send_cancel:
+            self._complete_server_cancel(token)
+        return triggered
+
     @contextmanager
     def _track_cancel(self, timeout: float | None) -> Generator[threading.Event, None, None]:
         """Tracks an in-flight psycopg operation so `cancel()` can abort it cleanly."""
-        cancel_ev = threading.Event()
-        with self._cancel_lock:
-            self._active_cancel_events.append(cancel_ev)
-        engine = self._pg_engine_name()
-        try:
-            with _pg_cancel_timer(self.conn, timeout, engine):
-                yield cancel_ev
-        except Exception as exc:
-            if cancel_ev.is_set() and getattr(exc, "code", None) not in ("TIMEOUT", "CANCELLED"):
-                raise wrap_driver_error(
-                    exc, code="CANCELLED", engine=engine, backend="bridge"
-                ) from exc
-            raise
-        finally:
-            with self._cancel_lock:
-                try:
-                    self._active_cancel_events.remove(cancel_ev)
-                except ValueError:
-                    pass
+        with self._cancel_operation(timeout) as token:
+            with self._io_guard(token, timeout):
+                yield token.event
 
     def cancel(self) -> bool:
         """Signals cancellation to active psycopg operations on this bridge's connection."""
         with self._cancel_lock:
-            events = list(self._active_cancel_events)
-        if not events:
+            tokens = list(self._active_cancel_tokens)
+        if not tokens:
             return False
-        for ev in events:
-            ev.set()
-        cancel_fn = getattr(self.conn, "cancel", None)
-        if not callable(cancel_fn):
-            return False
-        cancel_fn()
-        return True
+        triggered = False
+        for token in tokens:
+            if self._request_cancel_token(token):
+                triggered = True
+        return triggered
 
     @contextmanager
     def _collect_notices(
@@ -845,23 +1092,63 @@ class PostgresBridge:
                 except Exception:
                     pass
 
-    def _decode_row(
-        self, cursor: Any, row: Sequence[Any], *, convert_timedelta: bool = False
-    ) -> tuple[Any, ...]:
-        """Decodes PostgreSQL ``agtype`` columns and normalizes fallback intervals."""
+    def _pg_decode_plan(
+        self, description: Sequence[Any] | None
+    ) -> tuple[list[int], list[int], list[int]]:
+        """Classifies result columns once per cursor for agtype and text-like OIDs."""
         agtype_indices: list[int] = []
-        if self._agtype_oid is not None and cursor.description:
+        text_indices: list[int] = []
+        text_array_indices: list[int] = []
+        if self._agtype_oid is not None and description:
             agtype_indices = [
                 index
-                for index, description in enumerate(cursor.description)
-                if _description_type_oid(description) == self._agtype_oid
+                for index, item in enumerate(description)
+                if _description_type_oid(item) == self._agtype_oid
             ]
-        if not agtype_indices and not convert_timedelta:
+        if description:
+            for index, item in enumerate(description):
+                if index in agtype_indices:
+                    continue
+                type_oid = _description_type_oid(item)
+                if type_oid in _PG_TEXT_SCALAR_OIDS:
+                    text_indices.append(index)
+                elif type_oid in _PG_TEXT_ARRAY_OIDS:
+                    text_array_indices.append(index)
+        return agtype_indices, text_indices, text_array_indices
+
+    def _decode_row(
+        self,
+        cursor: Any,
+        row: Sequence[Any],
+        *,
+        convert_timedelta: bool = False,
+        decode_plan: tuple[list[int], list[int], list[int]] | None = None,
+    ) -> tuple[Any, ...]:
+        """Decodes PostgreSQL agtype, text-like and fallback interval columns."""
+        if decode_plan is None:
+            decode_plan = self._pg_decode_plan(cursor.description)
+        agtype_indices, text_indices, text_array_indices = decode_plan
+        if (
+            not agtype_indices
+            and not text_indices
+            and not text_array_indices
+            and not convert_timedelta
+        ):
             return tuple(row)
         decoded = list(row)
         for index in agtype_indices:
             if index < len(decoded) and decoded[index] is not None:
                 decoded[index] = decode_agtype(decoded[index])
+        for index in text_indices:
+            if (
+                index < len(decoded)
+                and decoded[index] is not None
+                and not isinstance(decoded[index], str)
+            ):
+                decoded[index] = str(decoded[index])
+        for index in text_array_indices:
+            if index < len(decoded) and decoded[index] is not None:
+                decoded[index] = _stringify_pg_text_array(decoded[index])
         if convert_timedelta:
             for index, val in enumerate(decoded):
                 if index not in agtype_indices:
@@ -953,9 +1240,15 @@ class PostgresBridge:
                     hints = pg_column_hints_from_description(
                         cursor.description, agtype_oid=self._agtype_oid, streaming=False
                     )
+                    decode_plan = self._pg_decode_plan(cursor.description)
                     rows = cursor.fetchall()
                     decoded = [
-                        self._decode_row(cursor, row, convert_timedelta=not has_adapters)
+                        self._decode_row(
+                            cursor,
+                            row,
+                            convert_timedelta=not has_adapters,
+                            decode_plan=decode_plan,
+                        )
                         for row in rows
                     ]
                     return BridgeResult(
@@ -1088,6 +1381,7 @@ class PostgresBridge:
             column_hints = pg_column_hints_from_description(
                 cursor.description, agtype_oid=self._agtype_oid, streaming=True
             )
+            decode_plan = self._pg_decode_plan(cursor.description)
         except BaseException:
             cursor.close()
             raise
@@ -1100,7 +1394,12 @@ class PostgresBridge:
                     if not rows:
                         return
                     decoded = [
-                        self._decode_row(cursor, row, convert_timedelta=not has_adapters)
+                        self._decode_row(
+                            cursor,
+                            row,
+                            convert_timedelta=not has_adapters,
+                            decode_plan=decode_plan,
+                        )
                         for row in rows
                     ]
                     yield BridgeStreamChunk(
@@ -1198,7 +1497,7 @@ class PostgresBridge:
         statement = ""
         total_records = 0
         total_batches = 0
-        with self.conn.cursor() as cur:
+        with self._cancel_operation(None) as token, self.conn.cursor() as cur:
             if isinstance(plan_or_statement, str):
                 statement = plan_or_statement
                 batch_list = batches or []
@@ -1207,7 +1506,8 @@ class PostgresBridge:
                     batch_data = b.get("batch", [])
                     total_records += len(batch_data)
                     stmt, params = self._format_pgq_statement(statement, b)
-                    cur.execute(stmt, params or None)
+                    with self._io_guard(token, None):
+                        cur.execute(stmt, params or None)
             else:
                 statement = plan_or_statement.statement
                 for batch_item in plan_or_statement:
@@ -1217,7 +1517,8 @@ class PostgresBridge:
                     stmt, params = self._format_pgq_statement(
                         batch_item.statement, batch_item.parameters
                     )
-                    cur.execute(stmt, params or None)
+                    with self._io_guard(token, None):
+                        cur.execute(stmt, params or None)
         return BulkExecutionResult(
             total_batches=total_batches,
             total_records=total_records,
@@ -1522,7 +1823,7 @@ class PostgresBridgeTransaction:
         total_batches = 0
 
         try:
-            with self._bridge.conn.cursor() as cur:
+            with self._bridge._cancel_operation(None) as token, self._bridge.conn.cursor() as cur:
                 if isinstance(plan_or_statement, str):
                     statement = plan_or_statement
                     batch_list = batches or []
@@ -1530,10 +1831,11 @@ class PostgresBridgeTransaction:
                     for b in batch_list:
                         total_records += len(b.get("batch", []))
                         stmt, params = self._bridge._format_pgq_statement(statement, b)
-                        if self._bridge.read_only:
-                            _execute_read_only_statement(self._bridge.conn, cur, stmt, params)
-                        else:
-                            cur.execute(stmt, params or None)
+                        with self._bridge._io_guard(token, None):
+                            if self._bridge.read_only:
+                                _execute_read_only_statement(self._bridge.conn, cur, stmt, params)
+                            else:
+                                cur.execute(stmt, params or None)
                 else:
                     statement = plan_or_statement.statement
                     for batch_item in plan_or_statement:
@@ -1542,10 +1844,11 @@ class PostgresBridgeTransaction:
                         stmt, params = self._bridge._format_pgq_statement(
                             batch_item.statement, batch_item.parameters
                         )
-                        if self._bridge.read_only:
-                            _execute_read_only_statement(self._bridge.conn, cur, stmt, params)
-                        else:
-                            cur.execute(stmt, params or None)
+                        with self._bridge._io_guard(token, None):
+                            if self._bridge.read_only:
+                                _execute_read_only_statement(self._bridge.conn, cur, stmt, params)
+                            else:
+                                cur.execute(stmt, params or None)
         except BaseException:
             self._mark_failed()
             raise
@@ -1615,11 +1918,15 @@ class PostgresBridgeTransaction:
             self._restore_autocommit()
 
     def savepoint(self, name: str) -> None:
-        """Creates a real SAVEPOINT."""
+        """Creates a real SAVEPOINT, marking the transaction FAILED on error."""
         self._ensure_executable()
         self._ensure_no_open_stream()
         name = _validate_savepoint_name(name)
-        self._execute_sql(f"SAVEPOINT {name}")
+        try:
+            self._execute_sql(f"SAVEPOINT {name}")
+        except BaseException:
+            self._mark_failed()
+            raise
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Rolls back to a real SAVEPOINT, restoring ACTIVE state on success."""
@@ -1638,11 +1945,15 @@ class PostgresBridgeTransaction:
             raise
 
     def release_savepoint(self, name: str) -> None:
-        """Releases a real SAVEPOINT."""
+        """Releases a real SAVEPOINT, marking the transaction FAILED on error."""
         self._ensure_executable()
         self._ensure_no_open_stream()
         name = _validate_savepoint_name(name)
-        self._execute_sql(f"RELEASE SAVEPOINT {name}")
+        try:
+            self._execute_sql(f"RELEASE SAVEPOINT {name}")
+        except BaseException:
+            self._mark_failed()
+            raise
 
 
 class AsyncPostgresBridge:
@@ -1713,7 +2024,7 @@ class AsyncPostgresBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Asynchronously executes query."""
-        return await asyncio.to_thread(
+        return await _run_pg_async_cancelable(
             lambda: self.sync_bridge.execute(
                 statement,
                 parameters,
@@ -1721,7 +2032,8 @@ class AsyncPostgresBridge:
                 timeout=timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
-            )
+            ),
+            self.sync_bridge,
         )
 
     async def stream(
@@ -1736,7 +2048,7 @@ class AsyncPostgresBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> SyncBridgeStreamAsAsync:
         """Opens a PostgreSQL/AGE result stream on a worker thread."""
-        stream = await asyncio.to_thread(
+        stream = await _run_pg_async_cancelable(
             lambda: self.sync_bridge.stream(
                 statement,
                 parameters,
@@ -1745,7 +2057,8 @@ class AsyncPostgresBridge:
                 timeout=timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
-            )
+            ),
+            self.sync_bridge,
         )
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
@@ -1760,7 +2073,7 @@ class AsyncPostgresBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Asynchronously executes query returning a canonical Apache Arrow Table."""
-        return await asyncio.to_thread(
+        return await _run_pg_async_cancelable(
             lambda: self.sync_bridge.execute_to_arrow(
                 statement,
                 parameters,
@@ -1768,7 +2081,8 @@ class AsyncPostgresBridge:
                 timeout=timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
-            )
+            ),
+            self.sync_bridge,
         )
 
     async def execute_to_polars(
@@ -1782,7 +2096,7 @@ class AsyncPostgresBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Asynchronously streams query results to Polars DataFrame."""
-        return await asyncio.to_thread(
+        return await _run_pg_async_cancelable(
             lambda: self.sync_bridge.execute_to_polars(
                 statement,
                 parameters,
@@ -1790,7 +2104,8 @@ class AsyncPostgresBridge:
                 timeout=timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
-            )
+            ),
+            self.sync_bridge,
         )
 
     async def execute_bulk(
@@ -1799,7 +2114,10 @@ class AsyncPostgresBridge:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Asynchronously executes bulk ingestion plan."""
-        return await asyncio.to_thread(self.sync_bridge.execute_bulk, plan_or_statement, batches)
+        return await _run_pg_async_cancelable(
+            lambda: self.sync_bridge.execute_bulk(plan_or_statement, batches),
+            self.sync_bridge,
+        )
 
     async def ping(self) -> bool:
         """Pings PostgreSQL asynchronously to verify connection liveness."""
@@ -1837,7 +2155,7 @@ class AsyncPostgresBridge:
         await asyncio.to_thread(self.sync_bridge.close)
 
     def cancel(self) -> bool:
-        """Signals cancellation to active psycopg operations via `Connection.cancel()`."""
+        """Signals cancellation to active psycopg operations on this bridge's connection."""
         return self.sync_bridge.cancel()
 
 
@@ -1883,7 +2201,7 @@ class AsyncPostgresBridgeTransaction:
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
         try:
-            return await asyncio.to_thread(
+            return await _run_pg_async_cancelable(
                 lambda: self._sync.execute(
                     statement,
                     parameters,
@@ -1891,7 +2209,8 @@ class AsyncPostgresBridgeTransaction:
                     timeout=timeout,
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
-                )
+                ),
+                self._sync._bridge,
             )
         except asyncio.CancelledError:
             self._sync._mark_failed()
@@ -1923,7 +2242,7 @@ class AsyncPostgresBridgeTransaction:
             An async wrapper over the transaction's server-side stream.
         """
         try:
-            stream = await asyncio.to_thread(
+            stream = await _run_pg_async_cancelable(
                 lambda: self._sync.stream(
                     statement,
                     parameters,
@@ -1932,7 +2251,8 @@ class AsyncPostgresBridgeTransaction:
                     timeout=timeout,
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
-                )
+                ),
+                self._sync._bridge,
             )
         except asyncio.CancelledError:
             self._sync._mark_failed()
@@ -1951,7 +2271,7 @@ class AsyncPostgresBridgeTransaction:
     ) -> Any:
         """Executes a statement and returns a canonical Apache Arrow Table."""
         try:
-            return await asyncio.to_thread(
+            return await _run_pg_async_cancelable(
                 lambda: self._sync.execute_to_arrow(
                     statement,
                     parameters,
@@ -1959,7 +2279,8 @@ class AsyncPostgresBridgeTransaction:
                     timeout=timeout,
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
-                )
+                ),
+                self._sync._bridge,
             )
         except asyncio.CancelledError:
             self._sync._mark_failed()
@@ -1977,7 +2298,7 @@ class AsyncPostgresBridgeTransaction:
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
         try:
-            return await asyncio.to_thread(
+            return await _run_pg_async_cancelable(
                 lambda: self._sync.execute_to_polars(
                     statement,
                     parameters,
@@ -1985,7 +2306,8 @@ class AsyncPostgresBridgeTransaction:
                     timeout=timeout,
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
-                )
+                ),
+                self._sync._bridge,
             )
         except asyncio.CancelledError:
             self._sync._mark_failed()
@@ -1998,7 +2320,9 @@ class AsyncPostgresBridgeTransaction:
     ) -> BulkExecutionResult:
         """Executes a bulk plan inside the transaction."""
         try:
-            return await asyncio.to_thread(self._sync.execute_bulk, plan_or_statement, batches)
+            return await _run_pg_async_cancelable(
+                lambda: self._sync.execute_bulk(plan_or_statement, batches), self._sync._bridge
+            )
         except asyncio.CancelledError:
             self._sync._mark_failed()
             raise

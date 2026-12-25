@@ -369,6 +369,7 @@ class FalkorDBBridge:
         self.dialect = "falkordb"
         self.read_only = bool(read_only)
         self._graph_name = graph_name
+        self._owns_client = False
         if hasattr(connection, "select_graph"):
             self.client = connection
             self.graph = connection.select_graph(graph_name)
@@ -825,13 +826,23 @@ class FalkorDBBridge:
         )
 
     def close(self) -> None:
-        """Closes FalkorDB connection."""
-        if self.client and hasattr(self.client, "close"):
+        """Closes a FalkorDB client and pool this bridge created for a URI."""
+        if self.client and getattr(self, "_owns_client", False) and hasattr(self.client, "close"):
             try:
                 self.client.close()
             except Exception:
                 pass
-        elif hasattr(self.graph, "close"):
+            connection = getattr(self.client, "connection", None)
+            if not getattr(connection, "auto_close_connection_pool", False):
+                pool = getattr(connection, "connection_pool", None)
+                close_pool = getattr(pool, "close", None)
+                if callable(close_pool):
+                    try:
+                        close_pool()
+                    except Exception:
+                        pass
+            self._owns_client = False
+        elif self.client is None and hasattr(self.graph, "close"):
             try:
                 self.graph.close()
             except Exception:

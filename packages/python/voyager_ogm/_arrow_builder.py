@@ -42,6 +42,7 @@ from voyager_ogm.entities import (
     GraphNode,
     GraphPath,
     GraphRelationship,
+    _NanoTemporalText,
     json_default,
 )
 from voyager_ogm.types import Duration, Json, Point
@@ -154,6 +155,8 @@ _PG_ARRAY_ELEM_OIDS: dict[int, int] = {
     1014: 25,
     1015: 25,
     1041: 25,
+    651: 25,
+    1028: 25,
     1182: 1082,
     1183: 1083,
     1270: 1266,
@@ -198,7 +201,7 @@ def _pg_scalar_oid_hint(
         return PgEmptyTypedHint("duration_us")
     if oid in (114, 3802):
         return JsonColumnHint(meta_type=META_TYPE_JSON)
-    if oid in (19, 25, 869, 1042, 1043):
+    if oid in (19, 25, 26, 650, 869, 1042, 1043):
         return PgEmptyTypedHint("str")
     return None
 
@@ -293,12 +296,65 @@ def _zoneinfo_key(dt: datetime.datetime) -> str | None:
     return key if isinstance(key, str) and key else None
 
 
+def _datetime_epoch_nanos(val: Any) -> int | None:
+    """Returns UTC/naive epoch nanoseconds for a datetime or nanosecond temporal text."""
+    if val is None:
+        return None
+    if isinstance(val, _NanoTemporalText):
+        epoch = getattr(val, "arrow_epoch_nanos", None)
+        return epoch if isinstance(epoch, int) else None
+    if isinstance(val, datetime.datetime):
+        utc = val.astimezone(datetime.UTC) if val.tzinfo is not None else val
+        utc = utc.replace(tzinfo=None)
+        delta = utc - datetime.datetime(1970, 1, 1)
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    return None
+
+
+def _time_value_units(val: Any, unit: str) -> int | None:
+    """Returns a time value in the requested Arrow resolution (us or ns)."""
+    if val is None:
+        return None
+    if isinstance(val, _NanoTemporalText):
+        nanos = int(getattr(val, "arrow_nanos", 0))
+    elif isinstance(val, datetime.time):
+        nanos = (
+            val.hour * 3_600 + val.minute * 60 + val.second
+        ) * 1_000_000_000 + val.microsecond * 1_000
+    else:
+        return None
+    return nanos // 1_000 if unit == "us" else nanos
+
+
+def _datetime_epoch_nanos_fit_int64(values: Sequence[Any]) -> bool:
+    """Returns whether every temporal value fits an int64 nanosecond Arrow timestamp."""
+    for val in values:
+        if val is None:
+            continue
+        nanos = _datetime_epoch_nanos(val)
+        if not isinstance(nanos, int) or not (_INT64_MIN <= nanos <= _INT64_MAX):
+            return False
+    return True
+
+
 def _classify_scalar(val: Any) -> tuple[str, str | None] | None:
     """Classifies one non-null Python value into a canonical scalar kind tuple."""
     if val is None:
         return None
     if isinstance(val, Json):
         return ("json", None)
+    if isinstance(val, _NanoTemporalText):
+        kind = getattr(val, "arrow_kind", None)
+        tz = getattr(val, "arrow_tz", None)
+        if kind in ("local_time", "time_tz", "local_datetime"):
+            return (kind, None)
+        if kind == "datetime_offset":
+            return ("datetime_offset", tz if isinstance(tz, str) else None)
+        if kind == "datetime_zone":
+            return (
+                "datetime_zone",
+                tz if isinstance(tz, str) and _is_valid_arrow_tz(tz) else None,
+            )
     if isinstance(val, bool):
         return ("bool", None)
     if isinstance(val, int):
@@ -751,6 +807,9 @@ def _build_typed_scalar_column(
     if skind == "local_time":
         unit = "us" if isinstance(hint, PgLocalTimeUsHint) else "ns"
         ttype = pa.time64(unit)
+        if any(isinstance(v, _NanoTemporalText) for v in values):
+            units = [_time_value_units(v, unit) for v in values]
+            return pa.field(name, ttype, nullable=True), pa.array(units, type=ttype)
         return pa.field(name, ttype, nullable=True), pa.array(values, type=ttype)
     if skind == "time_tz":
         return (
@@ -766,6 +825,25 @@ def _build_typed_scalar_column(
             ),
         )
     if skind == "local_datetime":
+        if any(isinstance(v, _NanoTemporalText) for v in values):
+            if _datetime_epoch_nanos_fit_int64(values):
+                tstype = pa.timestamp("ns")
+                return (
+                    pa.field(name, tstype, nullable=True),
+                    pa.array([_datetime_epoch_nanos(v) for v in values], type=tstype),
+                )
+            return (
+                pa.field(
+                    name,
+                    pa.string(),
+                    nullable=True,
+                    metadata={_VOYAGER_META_TYPE_B: _META_TYPE_LOCAL_DATETIME_B},
+                ),
+                pa.array(
+                    [None if v is None else _format_iso_datetime_value(v) for v in values],
+                    type=pa.string(),
+                ),
+            )
         for unit in ("us", "ns"):
             try:
                 tstype = pa.timestamp(unit)
@@ -785,6 +863,14 @@ def _build_typed_scalar_column(
             ),
         )
     if skind in ("datetime_offset", "datetime_zone") and tz is not None:
+        if any(isinstance(v, _NanoTemporalText) for v in values):
+            if _datetime_epoch_nanos_fit_int64(values):
+                tstype = pa.timestamp("ns", tz=tz)
+                return (
+                    pa.field(name, tstype, nullable=True),
+                    pa.array([_datetime_epoch_nanos(v) for v in values], type=tstype),
+                )
+            return _build_datetime_tz_fallback(name, values)
         norm_vals = [
             v.astimezone(datetime.UTC) if (v is not None and tz == "UTC") else v for v in values
         ]

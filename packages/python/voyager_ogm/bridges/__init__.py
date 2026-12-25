@@ -648,12 +648,15 @@ def create_bridge(
             if resolved_graph is not None:
                 validate_graph_name(resolved_graph)
             parsed = FalkorDB.from_url(clean_url, **falkor_kwargs)
+            if is_async:
+                falkor_async_bridge = AsyncFalkorDBBridge(
+                    parsed, graph_name=resolved_graph, read_only=read_only
+                )
+                falkor_async_bridge.sync_bridge._owns_client = True
+                return falkor_async_bridge
             f_bridge = FalkorDBBridge(parsed, graph_name=resolved_graph, read_only=read_only)
-            return (
-                AsyncFalkorDBBridge(parsed, graph_name=resolved_graph, read_only=read_only)
-                if is_async
-                else f_bridge
-            )
+            f_bridge._owns_client = True
+            return f_bridge
         elif scheme in ("relate", "relatedb"):
             if auth is not None:
                 raise TypeError("Relate does not accept auth credentials")
