@@ -210,6 +210,11 @@ fmt-check:
 changelog-check:
     uv run python scripts/check_changelog.py --format
 
+# Rewrite the CLI README docs/ links to tag-pinned absolute URLs in a scratch copy
+# Usage: just pin-cli-readme-links v0.6.0 [owner/repo]
+pin-cli-readme-links tag repo="tanishq-kumar/voyager":
+    uv run --no-sync python scripts/pin_cli_readme_links.py --repo {{repo}} --tag {{tag}} --output target/cli-readme-preview/README.md
+
 # Regenerate Rust and Python diagnostic code tables from spec/diagnostics/registry.toml
 diagnostics-gen:
     uv run --no-sync python scripts/generate_diagnostics.py
