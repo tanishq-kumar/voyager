@@ -509,27 +509,25 @@ def _pgq_ddl_dialect_for_session(session: Any, dialect: str | None) -> str:
     return "postgres"
 
 
-_DUCKPGQ_QUOTE_CHARACTERS = ("'", '"', "`")
-
-
 def _validate_duckpgq_graph_name(graph_name: str) -> str:
-    """Refuses quote characters in DuckPGQ property-graph DDL graph names before I/O.
+    """Validates a DuckPGQ property-graph DDL graph name before I/O.
 
-    DuckPGQ does not persist a property graph whose name contains a single quote,
-    double quote or backtick. The refusal is limited to DuckPGQ DDL; PostgreSQL
-    SQL/PGQ graph names keep their previous behaviour, and non-string names are
-    left to the existing native type error.
+    DuckPGQ property-graph DDL emits the graph name unquoted, so it must be a
+    plain 1-63 character ASCII identifier. Non-string values are left to the
+    existing native type error.
     """
-    if isinstance(graph_name, str):
-        quotes = sorted({char for char in graph_name if char in _DUCKPGQ_QUOTE_CHARACTERS})
-        if quotes:
-            rendered = ", ".join(repr(quote) for quote in quotes)
-            raise VoyagerInputValueError(
-                f"Invalid DuckPGQ property graph name {graph_name!r}: quote characters ({rendered}) are not allowed in DuckPGQ property-graph DDL because DuckPGQ does not persist a graph whose name contains a quote. Use a plain identifier such as 'my_graph'.",
-                code="INVALID_INPUT",
-                context={"dialect": "duckdb", "layer": "schema"},
-            )
-    return graph_name
+    if not isinstance(graph_name, str):
+        return graph_name
+    from voyager_ogm.bridges.base import validate_graph_name
+
+    try:
+        return validate_graph_name(graph_name, dialect="duck_pgq")
+    except ValueError as exc:
+        raise VoyagerInputValueError(
+            str(exc),
+            code="INVALID_INPUT",
+            context={"dialect": "duckdb", "layer": "schema"},
+        ) from exc
 
 
 class SchemaManager:
@@ -1357,8 +1355,8 @@ class SchemaManager:
         `duckdb` / `duckpgq` session emits the DuckPGQ form (which omits the
         PostgreSQL `KEY` and `PROPERTIES` clauses), and every other session emits
         the PostgreSQL form. Pass ``dialect="duckdb"`` or ``dialect="postgres"``
-        to choose explicitly. DuckPGQ graph names containing a quote character
-        (`'`, `"` or backtick) raise `INVALID_INPUT` before any I/O.
+        to choose explicitly. DuckPGQ graph names must be plain 1-63 character
+        ASCII identifiers and raise `INVALID_INPUT` before any I/O otherwise.
 
         Args:
             session: Active database session (DuckPGQ, or PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)).
@@ -1506,7 +1504,7 @@ class SchemaManager:
 
         Raises:
             VoyagerInputValueError: With `INVALID_INPUT` when a DuckDB/DuckPGQ
-                graph name contains a quote character (`'`, `"` or backtick).
+                graph name is not a plain 1-63 character ASCII identifier.
         """
         if dialect.strip().lower() in _DUCKDB_DIALECTS:
             _validate_duckpgq_graph_name(graph_name)
@@ -1578,7 +1576,7 @@ class SchemaManager:
         Args:
             graph_name: Identifier name for the Property Graph to drop.
             dialect: Target dialect (`postgres` by default, or a DuckDB/DuckPGQ
-                alias to apply the DuckPGQ quote refusal).
+                alias to apply the DuckPGQ graph-name rule).
 
         Returns:
             Executable `DROP PROPERTY GRAPH` statement.

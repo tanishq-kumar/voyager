@@ -10,15 +10,7 @@ pub const DEFAULT_AGE_GRAPH: &str = "age_graph";
 
 /// Validates whether a graph name is a safe PostgreSQL / Apache AGE identifier.
 pub fn is_valid_age_graph_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 63 {
-        return false;
-    }
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    crate::ident::age::is_valid_graph_name(name)
 }
 
 /// Emits PostgreSQL Apache AGE wrapped Cypher queries:
@@ -507,7 +499,7 @@ fn validate_age_node(
 
 impl AstVisitor for AgeEmitter {
     fn visit_query(&mut self, arena: &QueryAstArena, root: NodeHandle) -> Result<CompiledQuery> {
-        if !is_valid_age_graph_name(&self.graph_name) {
+        if crate::ident::age::validate_graph_name(&self.graph_name).is_err() {
             return Err(crate::error::Error::EmissionError(format!(
                 "Invalid Apache AGE graph name '{}'. Graph names must be valid identifiers (alphanumeric and underscores, starting with a letter or underscore, 1 to 63 characters).",
                 self.graph_name

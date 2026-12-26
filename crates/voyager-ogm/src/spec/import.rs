@@ -2248,17 +2248,6 @@ impl Default for SpecScope {
     }
 }
 
-/// Mirrors the emitter's plain-identifier rule closely enough to defer invalid
-/// names to the shared identifier validator.
-fn is_plain_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) if first == '_' || first.is_alphabetic() => {}
-        _ => return false,
-    }
-    chars.all(|ch| ch == '_' || ch.is_alphanumeric())
-}
-
 impl SpecScope {
     fn contains(&self, name: &str) -> bool {
         self.names.contains(name)
@@ -2268,8 +2257,8 @@ impl SpecScope {
         if name.is_empty() {
             return;
         }
-        if !is_plain_identifier(name) {
-            if crate::emitters::is_dotted_identifier(name) {
+        if !crate::ident::is_plain_identifier(name) {
+            if crate::ident::is_dotted_identifier(name) {
                 self.names.insert(name.to_string());
                 return;
             }
@@ -3198,7 +3187,7 @@ fn ensure_in_scope(
 ) -> Result<(), SpecError> {
     if name.is_empty()
         || !scope.valid_identifiers
-        || !is_plain_identifier(name)
+        || !crate::ident::is_plain_identifier(name)
         || scope.contains(name)
     {
         return Ok(());
@@ -4639,7 +4628,7 @@ fn apply_procedure_call(
         ));
     };
     let name = extract_string(name_item, &name_path, "a string procedure name")?;
-    if !crate::emitters::is_dotted_identifier(&name) {
+    if !crate::ident::is_dotted_identifier(&name) {
         return Err(make_spec_err(
             &name_path,
             format!(
@@ -4745,7 +4734,7 @@ fn apply_call_subquery(
         for (index, entry) in entries.iter().enumerate() {
             let entry_path = import_path.index(index);
             let name = extract_string(entry, &entry_path, "a string imported variable name")?;
-            if !crate::emitters::is_plain_identifier(&name) {
+            if !crate::ident::is_plain_identifier(&name) {
                 return Err(make_spec_err(
                     &entry_path,
                     format!(

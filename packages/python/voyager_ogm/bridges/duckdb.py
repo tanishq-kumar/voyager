@@ -59,6 +59,7 @@ from voyager_ogm.codecs import (
 from voyager_ogm.entities import json_default
 from voyager_ogm.errors import (
     ReadOnlyViolation,
+    VoyagerInputValueError,
     VoyagerTxWarning,
     _mark_coroutine_function,
     _transaction_error,
@@ -688,7 +689,7 @@ class DuckDbBridge:
                 downloads the extension from the DuckDB extension repository.
         """
         if graph_name is not None:
-            validate_graph_name(graph_name)
+            validate_graph_name(graph_name, dialect="duck_pgq")
         self.con = connection
         self._graph_name = graph_name
         self._install_duckpgq = install_duckpgq
@@ -704,7 +705,7 @@ class DuckDbBridge:
     @graph_name.setter
     def graph_name(self, value: str | None) -> None:
         if value is not None:
-            validate_graph_name(value)
+            validate_graph_name(value, dialect="duck_pgq")
         self._graph_name = value
 
     @staticmethod
@@ -1304,10 +1305,27 @@ class DuckDbBridge:
         batch_data: list[dict[str, Any]],
         column_types: dict[str, str] | None = None,
     ) -> None:
-        """Fallback for relational graph tables in DuckDB when raw Cypher UNWIND is executed."""
+        """Fallback for relational graph tables in DuckDB when raw Cypher UNWIND is executed.
+
+        Table and column identifiers are double-quoted through the shared
+        DuckDB identifier helper. When ``column_types`` declares the model
+        schema, a record key absent from that schema raises
+        ``VoyagerInputValueError`` before any table is created or changed.
+        """
         if not batch_data:
             return
         import pyarrow as pa
+
+        if column_types:
+            declared_keys = set(column_types)
+            for record in batch_data:
+                unknown = [key for key in record if key not in declared_keys]
+                if unknown:
+                    raise VoyagerInputValueError(
+                        f"Bulk input row contains key(s) not declared on the model: {unknown!r}",
+                        code="INVALID_INPUT",
+                        context={"engine": "duckdb", "layer": "bridge"},
+                    )
 
         primary_key = getattr(self, "_fallback_primary_key", None)
 
@@ -1737,7 +1755,7 @@ class AsyncDuckDbBridge:
                 downloads the extension from the DuckDB extension repository.
         """
         if graph_name is not None:
-            validate_graph_name(graph_name)
+            validate_graph_name(graph_name, dialect="duck_pgq")
         self.sync_bridge = DuckDbBridge(
             connection, graph_name=graph_name, install_duckpgq=install_duckpgq
         )

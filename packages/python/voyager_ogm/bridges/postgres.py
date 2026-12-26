@@ -832,7 +832,7 @@ class PostgresBridge:
             read_only: Begin read-only transactions and reject writes on every statement.
         """
         if graph_name is not None:
-            validate_graph_name(graph_name)
+            validate_graph_name(graph_name, dialect=dialect if dialect is not None else "sql_pgq")
         self.conn = connection
         self._conn = connection
         self.graph_name = graph_name
@@ -1975,8 +1975,6 @@ class AsyncPostgresBridge:
             dialect: Optional default query dialect (e.g. ``"age"`` or ``"sql_pgq"``).
             read_only: Enforce PostgreSQL read-only transactions.
         """
-        if graph_name is not None:
-            validate_graph_name(graph_name)
         self.sync_bridge = PostgresBridge(
             connection, graph_name=graph_name, dialect=dialect, read_only=read_only
         )
@@ -2005,7 +2003,7 @@ class AsyncPostgresBridge:
     @graph_name.setter
     def graph_name(self, value: str | None) -> None:
         if value is not None:
-            validate_graph_name(value)
+            validate_graph_name(value, dialect=self.dialect)
         self.sync_bridge.graph_name = value
 
     @property

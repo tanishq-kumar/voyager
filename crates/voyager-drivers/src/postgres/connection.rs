@@ -3447,21 +3447,24 @@ impl AsyncConnection for PostgresConnection {
     }
 
     async fn create_savepoint(&mut self, name: &str) -> Result<()> {
-        validate_savepoint_name(name)?;
+        voyager_ogm::ident::validate_savepoint_name(name)
+            .map_err(|_| savepoint_name_error(name))?;
         self.execute_simple_command(&format!("SAVEPOINT {};", name))
             .await?;
         Ok(())
     }
 
     async fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
-        validate_savepoint_name(name)?;
+        voyager_ogm::ident::validate_savepoint_name(name)
+            .map_err(|_| savepoint_name_error(name))?;
         self.execute_simple_command(&format!("ROLLBACK TO SAVEPOINT {};", name))
             .await?;
         Ok(())
     }
 
     async fn release_savepoint(&mut self, name: &str) -> Result<()> {
-        validate_savepoint_name(name)?;
+        voyager_ogm::ident::validate_savepoint_name(name)
+            .map_err(|_| savepoint_name_error(name))?;
         self.execute_simple_command(&format!("RELEASE SAVEPOINT {};", name))
             .await?;
         Ok(())
@@ -3661,21 +3664,10 @@ impl AsyncConnection for PostgresConnection {
     }
 }
 
-/// Validates that a savepoint name is a safe unquoted SQL identifier.
-pub(crate) fn validate_savepoint_name(name: &str) -> Result<()> {
-    let mut chars = name.chars();
-    let valid_start = chars
-        .next()
-        .map(|c| c.is_ascii_alphabetic() || c == '_')
-        .unwrap_or(false);
-    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if valid_start && valid_rest {
-        Ok(())
-    } else {
-        Err(NetError::TransactionError(format!(
-            "Invalid savepoint name '{name}'; expected an unquoted SQL identifier"
-        )))
-    }
+fn savepoint_name_error(name: &str) -> NetError {
+    NetError::TransactionError(format!(
+        "Invalid savepoint name '{name}'; expected an unquoted SQL identifier"
+    ))
 }
 
 /// Appends an unnamed `Parse`/`Bind`/`Execute` cycle for a control statement.
@@ -3896,6 +3888,18 @@ fn parse_command_tag(tag: &str, summary: &mut QuerySummary) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[test]
+    fn savepoint_name_validation_matches_main_rules_and_error_type() {
+        assert!(voyager_ogm::ident::validate_savepoint_name(&"a".repeat(64)).is_ok());
+        assert!(voyager_ogm::ident::validate_savepoint_name("spé").is_err());
+        let error = savepoint_name_error("spé");
+        assert!(matches!(error, NetError::TransactionError(_)));
+        assert_eq!(
+            error.to_string(),
+            "Transaction error: Invalid savepoint name 'spé'; expected an unquoted SQL identifier"
+        );
+    }
 
     fn frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(5 + payload.len());

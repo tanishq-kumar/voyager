@@ -130,19 +130,11 @@ fn compact_properties(properties: &ResultMap, prefer_identifying: bool) -> Strin
 }
 
 fn compact_map_key(key: &str) -> String {
-    if is_plain_identifier(key) {
+    if voyager_ogm::ident::is_plain_identifier(key) {
         key.to_string()
     } else {
         json_quoted_string(key)
     }
-}
-
-fn is_plain_identifier(key: &str) -> bool {
-    let mut chars = key.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_alphabetic()) && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
 }
 
 fn json_quoted_string(text: &str) -> String {

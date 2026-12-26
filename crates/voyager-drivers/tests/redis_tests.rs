@@ -512,6 +512,23 @@ fn test_format_cypher_non_plain_identifier_keys() {
 }
 
 #[test]
+fn test_format_cypher_empty_map_key_is_backtick_quoted() {
+    let mut params = HashMap::new();
+    params.insert(
+        "data".to_string(),
+        serde_json::json!({
+            "": 1,
+            "plain": 2,
+        })
+        .into(),
+    );
+
+    let formatted = format_cypher_with_params("RETURN $data", &params).unwrap();
+    assert!(formatted.contains("``: 1"));
+    assert!(formatted.contains("plain: 2"));
+}
+
+#[test]
 fn test_format_cypher_backtick_in_key_rejected() {
     let mut params = HashMap::new();
     params.insert(

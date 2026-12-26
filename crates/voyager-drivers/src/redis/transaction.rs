@@ -8,23 +8,9 @@ use crate::params::{
     parse_decimal_f64,
 };
 
-/// Helper function to determine if a string is a plain Cypher identifier
-/// (starts with an ASCII letter or underscore, followed by ASCII alphanumeric or underscore).
-fn is_plain_identifier(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Renders a map key or parameter name for FalkorDB Cypher syntax.
 ///
-/// Plain identifiers are emitted unquoted. Non-plain identifiers are quoted in backticks.
+/// Plain ASCII identifiers are emitted unquoted. Non-plain identifiers are quoted in backticks.
 /// Keys containing backticks or null bytes are rejected with an error, as FalkorDB parameter
 /// parsing cannot escape backticks within backticked identifier tokens.
 fn render_identifier_or_key(key: &str, out: &mut String) -> Result<()> {
@@ -38,13 +24,13 @@ fn render_identifier_or_key(key: &str, out: &mut String) -> Result<()> {
             "FalkorDB Cypher parameter key cannot contain null bytes".to_string(),
         ));
     }
-    if is_plain_identifier(key) {
-        out.push_str(key);
-    } else {
-        out.push('`');
-        out.push_str(key);
-        out.push('`');
+    if key.is_empty() {
+        out.push_str("``");
+        return Ok(());
     }
+    let rendered = voyager_ogm::ident::falkordb::quote_ident(key)
+        .map_err(|err| NetError::ExecutionError(err.to_string()))?;
+    out.push_str(&rendered);
     Ok(())
 }
 
@@ -312,7 +298,7 @@ pub fn format_cypher_with_params(
     let mut parts = Vec::with_capacity(params.len());
     for k in keys {
         let param_name = k.strip_prefix('$').unwrap_or(k);
-        if !is_plain_identifier(param_name) {
+        if !voyager_ogm::ident::is_ascii_plain_identifier(param_name) {
             return Err(NetError::ExecutionError(format!(
                 "Invalid FalkorDB Cypher parameter name: {param_name:?}"
             )));

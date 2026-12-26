@@ -82,8 +82,8 @@ impl Scope {
         if name.is_empty() {
             return;
         }
-        if !is_plain_identifier(name) {
-            if crate::emitters::is_dotted_identifier(name) {
+        if !crate::ident::is_plain_identifier(name) {
+            if crate::ident::is_dotted_identifier(name) {
                 // A dotted projection alias is a valid delimited identifier and
                 // is bound under its exact name; it must not disable scope checks
                 // for every later variable reference.
@@ -101,17 +101,6 @@ impl Scope {
     fn include(&mut self, other: &Scope) {
         self.names.extend(other.names.iter().cloned());
     }
-}
-
-/// Mirrors the emitter's plain-identifier rule closely enough to defer invalid
-/// names to the shared identifier validator.
-fn is_plain_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) if first == '_' || first.is_alphabetic() => {}
-        _ => return false,
-    }
-    chars.all(|ch| ch == '_' || ch.is_alphanumeric())
 }
 
 /// The expression spelling of an aggregation function in emitted Cypher.
@@ -1214,7 +1203,7 @@ impl ScopeValidator<'_> {
     ) -> Result<()> {
         if name.is_empty()
             || !scope.valid_identifiers
-            || !is_plain_identifier(name)
+            || !crate::ident::is_plain_identifier(name)
             || scope.contains(name)
         {
             return Ok(());

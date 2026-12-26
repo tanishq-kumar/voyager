@@ -1,0 +1,86 @@
+{
+  "spec/corpus::age": {
+    "cases": 138,
+    "sha256": "64acf474345f64352ad301bc0d0a5b4a98e064db264a6b6e928f8d245b64429c"
+  },
+  "spec/corpus::cypher": {
+    "cases": 138,
+    "sha256": "f9a8e3f9a4b9716e524cc3379ab5008c3276957f43282903c6de82f5f073dea8"
+  },
+  "spec/corpus::cypher_25": {
+    "cases": 138,
+    "sha256": "b3b09c6bc76af8d45f8f8756a4eb0f9ae0d4bd6bbb9fed87ced1000817f64ec9"
+  },
+  "spec/corpus::duck_pgq": {
+    "cases": 138,
+    "sha256": "7d424877d5a7c78769005cb69c9d55de40598dde5e39d6dd47aa9a891794082a"
+  },
+  "spec/corpus::falkordb": {
+    "cases": 138,
+    "sha256": "778443f9275ad339e75d19aaa97a8215a7a707828feee61a7b59ca12a06a8df0"
+  },
+  "spec/corpus::iso_gql": {
+    "cases": 138,
+    "sha256": "563ddba79ad489c3d3e09d10506bc53d40858ef437e100fa07b5673a2bd6f9e1"
+  },
+  "spec/corpus::sql_pgq": {
+    "cases": 138,
+    "sha256": "6faa436aa59aa29b507eb4695a7096c4e42fa67d061b01f6cf8e7eb8796e36e2"
+  },
+  "spec/vectors/invalid::age": {
+    "cases": 183,
+    "sha256": "2549e4542fa434c36ee81d1a37708debfdc73f62097592e3f42be03eebe2fc46"
+  },
+  "spec/vectors/invalid::cypher": {
+    "cases": 183,
+    "sha256": "4b88111b9342b28b59be20277dfcf4b45b59e433f7b99f62d55f5a91cb5c78fa"
+  },
+  "spec/vectors/invalid::cypher_25": {
+    "cases": 183,
+    "sha256": "dd1dad37e7954ce1398120a7c1c000ddcaff535670751bed3cc48dffd7bd2d97"
+  },
+  "spec/vectors/invalid::duck_pgq": {
+    "cases": 183,
+    "sha256": "7b6e3d6f08a9a08fd2b37d8af86f7de0cd0bc7cbc89e9ca46686a40471cfb80a"
+  },
+  "spec/vectors/invalid::falkordb": {
+    "cases": 183,
+    "sha256": "28f84cb984359e69ff14a5a7e4478fc8140626ea26329e9c8e4a7acc6fd92e15"
+  },
+  "spec/vectors/invalid::iso_gql": {
+    "cases": 183,
+    "sha256": "fe2d3e4d29a614d48c5cbf5b25ab7ace9c3494f37c3ab761481087b8d03cd500"
+  },
+  "spec/vectors/invalid::sql_pgq": {
+    "cases": 183,
+    "sha256": "9166ce386a75583a4ca5053976cb65954df80e6c8b6c54af76d955400e80bf03"
+  },
+  "spec/vectors/valid::age": {
+    "cases": 102,
+    "sha256": "c0707955095d2aab1c7881b30bd70516d91e8ffdf67fc21c1e74c7dd40eb2519"
+  },
+  "spec/vectors/valid::cypher": {
+    "cases": 102,
+    "sha256": "25a239cd42ebbc7bcb5cdb69a515208c84abf312600e464ef640161b225949bc"
+  },
+  "spec/vectors/valid::cypher_25": {
+    "cases": 102,
+    "sha256": "4c05858bd7ebb0ffddbcffc07052f31dc802d347ede0d42d2e26e6de4398068e"
+  },
+  "spec/vectors/valid::duck_pgq": {
+    "cases": 102,
+    "sha256": "3a38412569b7acfc41acdf99cf3df72589e92e8c0690367ed7f91b9b932b101d"
+  },
+  "spec/vectors/valid::falkordb": {
+    "cases": 102,
+    "sha256": "c51978b27093592a747c91ebe4ef19f725a546a503caf05e349b1bd95939f555"
+  },
+  "spec/vectors/valid::iso_gql": {
+    "cases": 102,
+    "sha256": "8473d1a8fc4de6d6d13d5ecb4a6eff146e328e1abc326571de8e553fd4a2fc5d"
+  },
+  "spec/vectors/valid::sql_pgq": {
+    "cases": 102,
+    "sha256": "1d15dcad16a60489a0df53d0c9cb54fd6cd2c8633bdf26173434803b5c664425"
+  }
+}

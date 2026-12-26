@@ -1389,18 +1389,15 @@ pub fn emit_pgq_property_graph_ddl(
     emit_pgq_property_graph_ddl_with_dialect(graph_name, nodes, relationships, "postgres")
 }
 
-/// Refuses DuckPGQ property-graph DDL graph names containing a quote character.
+/// Validates a DuckPGQ property-graph DDL graph name.
 ///
-/// DuckPGQ does not persist a property graph whose name contains a single quote,
-/// double quote or backtick, so DuckPGQ DDL rejects those names before any I/O.
-/// The check is limited to DuckPGQ; PostgreSQL SQL/PGQ behaviour is unchanged.
+/// DuckPGQ emits the graph name unquoted, so the name must match
+/// `[A-Za-z_][A-Za-z0-9_]{0,62}`. Any other name (including quotes, hyphens,
+/// dots, spaces and names longer than 63 characters) raises `INVALID_INPUT`.
+/// PostgreSQL SQL/PGQ DDL does not call this helper and keeps its previous
+/// graph-name handling.
 pub fn validate_duckpgq_graph_name(graph_name: &str) -> Result<()> {
-    if graph_name.contains('\'') || graph_name.contains('"') || graph_name.contains('`') {
-        return Err(Error::InvalidInput(format!(
-            "DuckPGQ property-graph DDL refuses graph name {graph_name:?}: graph names containing a quote character (' or \" or `) are not allowed because DuckPGQ does not persist a property graph whose name contains a quote; use a plain identifier such as my_graph"
-        )));
-    }
-    Ok(())
+    crate::ident::duckdb::validate_graph_name(graph_name)
 }
 
 /// Emits a SQL:2023 PGQ / DuckPGQ `CREATE PROPERTY GRAPH` DDL statement with explicit dialect targeting.
@@ -1765,11 +1762,8 @@ pub const DEFAULT_FALKORDB_GRAPH: &str = "voyager_graph";
 
 fn resolve_falkordb_graph_name(graph_name: Option<&str>) -> Result<&str> {
     let target = graph_name.unwrap_or(DEFAULT_FALKORDB_GRAPH);
-    if target.is_empty() || target.chars().any(char::is_whitespace) {
-        return Err(Error::EmissionError(format!(
-            "Invalid FalkorDB graph name '{target}': must be non-empty and contain no whitespace"
-        )));
-    }
+    crate::ident::falkordb::validate_graph_name(target)
+        .map_err(|err| Error::EmissionError(err.to_string()))?;
     Ok(target)
 }
 

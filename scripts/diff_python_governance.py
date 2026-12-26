@@ -1033,67 +1033,47 @@ def probe_ddl_ident_py(rec: dict[str, Any]) -> None:
     if op == "validate_graph_name" and (surfaces is None or "py_validate_graph_name" in surfaces):
         sig = inspect.signature(validate_graph_name)
         has_dialect = "dialect" in sig.parameters
-        if has_dialect and rec.get("targets"):
-            for tgt in rec["targets"]:
-                allowed = True
-                err_code = None
-                try:
-                    validate_graph_name(name, dialect=tgt)
-                except VoyagerError as exc:
-                    allowed = False
-                    err_code, _ = exc_info(exc)
-                emit(
-                    {
-                        "key": make_key("py_validate_graph_name", tgt, case_id),
-                        "case_id": case_id,
-                        "layer": "layer_d",
-                        "surface": "py_validate_graph_name",
-                        "target": tgt,
-                        "allowed": allowed,
-                        "strictness_rank": 0 if allowed else 5,
-                        "class": "ValidIdent" if allowed else "RejectedIdent",
-                        "contains_mutation": False,
-                        "contains_destructive": False,
-                        "recognized": allowed,
-                        "mutation_clause": None,
-                        "destructive_clause": None,
-                        "error_code": err_code,
-                        "safety": None,
-                        "plan_hash": None,
-                        "output_sha256": None,
-                        "detail": None,
-                    }
-                )
-        else:
+
+        def _graph_verdict(target: str, *, info_only: bool = False) -> None:
             allowed = True
             err_code = None
             try:
-                validate_graph_name(name)
+                if has_dialect and target not in ("default",):
+                    validate_graph_name(name, dialect=target)
+                else:
+                    validate_graph_name(name)
             except VoyagerError as exc:
                 allowed = False
                 err_code, _ = exc_info(exc)
-            emit(
-                {
-                    "key": make_key("py_validate_graph_name", "default", case_id),
-                    "case_id": case_id,
-                    "layer": "layer_d",
-                    "surface": "py_validate_graph_name",
-                    "target": "default",
-                    "allowed": allowed,
-                    "strictness_rank": 0 if allowed else 5,
-                    "class": "ValidIdent" if allowed else "RejectedIdent",
-                    "contains_mutation": False,
-                    "contains_destructive": False,
-                    "recognized": allowed,
-                    "mutation_clause": None,
-                    "destructive_clause": None,
-                    "error_code": err_code,
-                    "safety": None,
-                    "plan_hash": None,
-                    "output_sha256": None,
-                    "detail": None,
-                }
-            )
+            record = {
+                "key": make_key("py_validate_graph_name", target, case_id),
+                "case_id": case_id,
+                "layer": "layer_d",
+                "surface": "py_validate_graph_name",
+                "target": target,
+                "allowed": allowed,
+                "strictness_rank": 0 if allowed else 5,
+                "class": "ValidIdent" if allowed else "RejectedIdent",
+                "contains_mutation": False,
+                "contains_destructive": False,
+                "recognized": allowed,
+                "mutation_clause": None,
+                "destructive_clause": None,
+                "error_code": err_code,
+                "safety": None,
+                "plan_hash": None,
+                "output_sha256": None,
+                "detail": None,
+            }
+            if info_only:
+                record["info_only"] = True
+                record["verdict_class"] = record["class"]
+            emit(record)
+
+        _graph_verdict("default")
+        if has_dialect and rec.get("targets"):
+            for tgt in rec["targets"]:
+                _graph_verdict(tgt, info_only=True)
     elif op == "sqlalchemy_quote":
         quoted = _quote_ident(name)
         emit(

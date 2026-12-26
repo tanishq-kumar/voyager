@@ -1535,14 +1535,12 @@ class _SessionBase:
                 self._bridge.set_install_duckpgq(True)
 
         # FalkorDB/Redis graph keys are sent as RESP arguments, not interpolated
-        # into SQL, so the native driver accepts names (such as percent-decoded
-        # paths with spaces) that the AGE/DuckPGQ identifier guard would reject.
-        skip_graph_identifier_check = (
-            self._requested_backend == "native"
-            and self._uri_scheme in _NATIVE_KEY_VALUE_GRAPH_SCHEMES
-        )
+        # into SQL, so both the native and bridge paths accept names (such as
+        # percent-decoded paths with spaces) that the AGE/DuckPGQ identifier
+        # guard would reject.
+        skip_graph_identifier_check = self._uri_scheme in _NATIVE_KEY_VALUE_GRAPH_SCHEMES
         if resolved_graph is not None and not skip_graph_identifier_check:
-            validate_graph_name(resolved_graph)
+            validate_graph_name(resolved_graph, dialect=self._dialect)
 
         self._graph_name = resolved_graph
         self._closed: bool = False
@@ -6931,7 +6929,7 @@ class Session(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_index_ddl(
             *models, dialect=self._dialect, graph_name=target_graph
         )
@@ -6982,7 +6980,7 @@ class Session(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_constraint_ddl(
             *models,
             dialect=self._dialect,
@@ -7028,7 +7026,7 @@ class Session(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_drop_index_ddl(
             *models, dialect=self._dialect, graph_name=target_graph
         )
@@ -7064,7 +7062,7 @@ class Session(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_drop_constraint_ddl(
             *models,
             dialect=self._dialect,
@@ -7115,7 +7113,7 @@ class Session(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         return SchemaManager.apply_schema(
             self,
             *models,
@@ -9279,7 +9277,7 @@ class AsyncSession(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_index_ddl(
             *models, dialect=self._dialect, graph_name=target_graph
         )
@@ -9330,7 +9328,7 @@ class AsyncSession(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_constraint_ddl(
             *models,
             dialect=self._dialect,
@@ -9376,7 +9374,7 @@ class AsyncSession(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_drop_index_ddl(
             *models, dialect=self._dialect, graph_name=target_graph
         )
@@ -9412,7 +9410,7 @@ class AsyncSession(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         statements = SchemaManager.generate_drop_constraint_ddl(
             *models,
             dialect=self._dialect,
@@ -9463,7 +9461,7 @@ class AsyncSession(_SessionBase):
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph)
+            validate_graph_name(target_graph, dialect=self._dialect)
         return await SchemaManager.apply_schema_async(
             self,
             *models,
