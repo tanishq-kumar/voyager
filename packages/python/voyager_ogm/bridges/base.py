@@ -7,7 +7,6 @@ import inspect
 import logging
 import math
 import operator
-import re
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -28,6 +27,9 @@ from voyager_ogm._voyager_rs import (
 )
 from voyager_ogm._voyager_rs import (
     mask_uri_password as mask_uri_password,
+)
+from voyager_ogm._voyager_rs import (
+    validate_graph_name as _validate_graph_name_rs,
 )
 from voyager_ogm.errors import (
     VoyagerError,
@@ -1084,33 +1086,48 @@ def _log_query_notifications(summary: Any) -> None:
             _notification_logger.info("%s", msg)
 
 
-_SAFE_GRAPH_NAME_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
-
-
 _VoyagerInputValueError = VoyagerInputValueError
 
 
-def validate_graph_name(graph_name: str) -> str:
-    """Validates that a graph name is a safe SQL/AGE identifier.
+def validate_graph_name(graph_name: str, dialect: str | None = None) -> str:
+    """Validates a graph name for the selected dialect.
 
-    Graph names in Apache AGE are interpolated into SQL queries
-    (e.g. `cypher('<graph_name>', ...)`). To prevent SQL injection and syntax
-    errors, graph names must be valid alphanumeric/underscore identifiers
-    starting with an ASCII letter or underscore, up to 63 characters in length.
+    Graph names are interpolated into SQL, Cypher wrappers or text commands, so
+    the whole string must match the dialect rule (no trailing newline). The
+    default rule, shared by PostgreSQL SQL/PGQ and DuckPGQ, is
+    ``[A-Za-z_][A-Za-z0-9_]{0,62}``. ``age`` currently uses the same 1-63 plain
+    rule, and ``falkordb`` accepts the text-command form
+    ``[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}``. Session graph keys sent as RESP
+    arguments, including FalkorDB migration lock setup, are not validated by
+    this helper.
 
     Args:
         graph_name: The graph name to validate.
+        dialect: Optional target dialect name. ``None`` uses the default plain
+            SQL/PGQ and DuckPGQ rule.
 
     Returns:
-        The validated graph name.
+        The validated graph name, unchanged.
 
     Raises:
-        VoyagerInputValueError: If graph_name is not a valid identifier.
+        VoyagerInputValueError: If graph_name is not a string, the dialect is
+            not a string, or graph_name is not a valid identifier for the
+            selected dialect.
     """
-    if not isinstance(graph_name, str) or not _SAFE_GRAPH_NAME_REGEX.match(graph_name):
+    if not isinstance(graph_name, str):
         raise VoyagerInputValueError(
-            f"Invalid graph name {graph_name!r}. Graph names must be valid alphanumeric/underscore "
-            "identifiers (1-63 characters, starting with an ASCII letter or underscore).",
+            f"Invalid graph name: expected a string, got {type(graph_name).__name__}",
             code="INVALID_INPUT",
         )
-    return graph_name
+    if dialect is not None and not isinstance(dialect, str):
+        raise VoyagerInputValueError(
+            f"Invalid graph dialect: expected a string, got {type(dialect).__name__}",
+            code="INVALID_INPUT",
+        )
+    try:
+        return _validate_graph_name_rs(graph_name, dialect)
+    except ValueError as exc:
+        raise VoyagerInputValueError(
+            str(exc),
+            code="INVALID_INPUT",
+        ) from exc

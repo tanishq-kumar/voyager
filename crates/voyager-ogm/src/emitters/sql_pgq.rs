@@ -3111,7 +3111,7 @@ impl SqlPgqEmitter {
 
 impl AstVisitor for SqlPgqEmitter {
     fn visit_query(&mut self, arena: &QueryAstArena, root: NodeHandle) -> Result<CompiledQuery> {
-        if !crate::emitters::is_valid_age_graph_name(&self.graph_name) {
+        if crate::ident::sql_pgq::validate_graph_name(&self.graph_name).is_err() {
             return Err(Error::EmissionError(format!(
                 "Invalid graph name '{}' for SQL:PGQ queries. Graph names must be valid identifiers (ASCII letters, digits, and underscores, starting with a letter or underscore, 1 to 63 characters).",
                 self.graph_name

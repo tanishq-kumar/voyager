@@ -20,6 +20,7 @@ from voyager_ogm.bridges.base import (
     ServerInfo,
     SyncBridgeStreamAsAsync,
     apply_bridge_options,
+    validate_graph_name,
     validate_pagination_parameters,
 )
 from voyager_ogm.codecs import (
@@ -236,7 +237,7 @@ def _parse_falkordb_constraint_command(
             code="SCHEMA_ERROR",
             context={"engine": "falkordb", "backend": "bridge"},
         )
-    graph_name = tokens[2]
+    graph_name = validate_graph_name(tokens[2], dialect="falkordb")
     kind = tokens[3].upper()
     if kind not in ("UNIQUE", "MANDATORY"):
         raise VoyagerError(

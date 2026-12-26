@@ -82,7 +82,16 @@ def _outcome(fn_call, value: object) -> list[object]:
     try:
         result = fn_call(value)
     except BaseException as exc:
-        return ["err", type(exc).__name__, getattr(exc, "code", None), str(exc)]
+        message = str(exc)
+        # Python 3.14 words unhashable dict keys as
+        # "cannot use 'T' as a dict key (unhashable type: 'T')"; the snapshot
+        # keeps the older "unhashable type: 'T'" wording.
+        message = re.sub(
+            r"^cannot use '[^']+' as a (?:dict key|set element) \((unhashable type: '[^']+')\)$",
+            r"\1",
+            message,
+        )
+        return ["err", type(exc).__name__, getattr(exc, "code", None), message]
     return ["ok", type(result).__name__, _short(result)]
 
 

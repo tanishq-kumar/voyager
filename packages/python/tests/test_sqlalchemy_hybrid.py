@@ -470,7 +470,10 @@ class TestSQLAlchemyHybridBridge:
         compiled_sql = str(stmt.compile(compile_kwargs={"literal_binds": True}))
         assert "SELECT users.username, gt.friend_name" in compiled_sql
         assert "FROM users JOIN GRAPH_TABLE (enterprise_catalog MATCH" in compiled_sql
-        assert "COLUMNS (u.user_id AS user_id, friend.name AS friend_name)) AS gt" in compiled_sql
+        assert (
+            'COLUMNS (u.user_id AS "user_id", friend.name AS "friend_name")) AS "gt"'
+            in compiled_sql
+        )
         assert "ON users.id = gt.user_id" in compiled_sql
         assert "WHERE users.department = 'Engineering'" in compiled_sql
 

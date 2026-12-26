@@ -114,6 +114,26 @@ def _is_falkordb_conn(obj: Any) -> bool:
     return "falkordb" in type_name and (hasattr(obj, "query") or hasattr(obj, "select_graph"))
 
 
+def _is_falkordb_graph_key_target(driver_or_connection: Any) -> bool:
+    if isinstance(driver_or_connection, (FalkorDBBridge, AsyncFalkorDBBridge)):
+        return True
+    if isinstance(driver_or_connection, str):
+        stripped = _strip_uri_namespace_prefix(driver_or_connection)
+        if "://" in stripped:
+            scheme = stripped.split("://", 1)[0].lower()
+            return scheme in (
+                "falkordb",
+                "falkordbs",
+                "falkor",
+                "redis",
+                "rediss",
+                "valkey",
+                "valkeys",
+            )
+        return False
+    return _is_falkordb_conn(driver_or_connection)
+
+
 def _is_relate_conn(obj: Any) -> bool:
     type_name = f"{type(obj).__module__}.{type(obj).__qualname__}"
     if "relate" in type_name and hasattr(obj, "execute"):
@@ -223,7 +243,7 @@ def create_bridge(
         TypeError: If the driver_or_connection object type is unsupported, or if an invalid
             auth type was provided for the scheme.
     """
-    if graph_name is not None:
+    if graph_name is not None and not _is_falkordb_graph_key_target(driver_or_connection):
         validate_graph_name(graph_name)
 
     if driver_or_connection is None:
@@ -477,7 +497,7 @@ def create_bridge(
             uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
             resolved_graph = graph_name if graph_name is not None else uri_graph
             if resolved_graph is not None:
-                validate_graph_name(resolved_graph)
+                validate_graph_name(resolved_graph, dialect="duck_pgq")
 
             path = f"{parsed_duck.netloc}{parsed_duck.path}" or ":memory:"
             if read_only and path in (":memory:", ""):
@@ -531,8 +551,9 @@ def create_bridge(
             qs = parse_qs(parsed_pg.query)
             uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
             resolved_graph = graph_name if graph_name is not None else uri_graph
+            pg_dialect = "age" if is_age_scheme else "sql_pgq"
             if resolved_graph is not None:
-                validate_graph_name(resolved_graph)
+                validate_graph_name(resolved_graph, dialect=pg_dialect)
 
             # psycopg rejects unknown libpq keywords, so the graph selectors are
             # consumed here and must not reach the connection string.
@@ -567,7 +588,6 @@ def create_bridge(
                 pg_kwargs["user"] = auth[0]
                 pg_kwargs["password"] = auth[1]
 
-            pg_dialect = "age" if is_age_scheme else "sql_pgq"
             pg_conn = psycopg.connect(clean_pg_uri, **pg_kwargs)
             setup_postgres_age(pg_conn, force=is_age_scheme, read_only=read_only)
             pg_bridge = PostgresBridge(
@@ -645,8 +665,6 @@ def create_bridge(
                 if graph_name is not None
                 else (uri_graph if uri_graph else "voyager_graph")
             )
-            if resolved_graph is not None:
-                validate_graph_name(resolved_graph)
             parsed = FalkorDB.from_url(clean_url, **falkor_kwargs)
             if is_async:
                 falkor_async_bridge = AsyncFalkorDBBridge(

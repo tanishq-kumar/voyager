@@ -70,6 +70,8 @@ use crate::ast::{
 use crate::error::{Error, Result};
 use std::collections::HashSet;
 
+pub(crate) use crate::ident::{is_dotted_identifier, is_plain_identifier};
+
 /// Returns `true` when `projection` is a dialect-adaptive `selectin_relationship`
 /// metadata column (`elementId`/`id` or `labels`) that must be omitted on
 /// `iso_gql`, `sql_pgq`, and `duck_pgq`.
@@ -563,27 +565,6 @@ fn pattern_paths_all_have_edges(arena: &QueryAstArena, handle: NodeHandle) -> Re
         // Any other shape is rejected by the emitters as an AST invariant violation.
         _ => Ok(true),
     }
-}
-
-/// Returns `true` when `value` is a plain identifier.
-///
-/// A plain identifier starts with a Unicode letter or `_` and continues with
-/// Unicode letters, digits, or `_`. Unicode letters are accepted because Cypher
-/// and GQL allow them, and rejecting them would break existing valid labels.
-pub(crate) fn is_plain_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    match chars.next() {
-        Some(c) if c == '_' || c.is_alphabetic() => {}
-        _ => return false,
-    }
-    chars.all(|c| c == '_' || c.is_alphanumeric())
-}
-
-/// Returns `true` when `value` is one or more plain identifiers joined by single dots.
-///
-/// Examples: `toLower`, `date.truncate`, `apoc.coll.sum`.
-pub(crate) fn is_dotted_identifier(value: &str) -> bool {
-    !value.is_empty() && value.split('.').all(is_plain_identifier)
 }
 
 fn invalid_identifier(kind: &str, value: &str) -> Error {

@@ -46,31 +46,13 @@ pub(crate) trait CatalogSource: Send {
     async fn rows(&mut self, query: &str) -> Result<Vec<Row>>;
 }
 
-/// Quotes a label, relationship type or property name for Cypher.
-///
-/// Rejects NUL bytes and Cypher `\uXXXX` / `\UXXXXXXXX` unicode escape sequences
-/// (such as `\u0060`) that the Cypher lexer would unescape before tokenization.
-pub(crate) fn quote_identifier(name: &str) -> Result<String> {
-    if name.contains('\0') {
-        return Err(NetError::ProtocolError(
-            "Cypher identifier cannot contain NUL bytes".to_string(),
-        ));
-    }
-    if name.contains("\\u") || name.contains("\\U") {
-        return Err(NetError::ProtocolError(format!(
-            "Cypher identifier cannot contain unicode escape sequences: {name:?}"
-        )));
-    }
-    Ok(format!("`{}`", name.replace('`', "``")))
-}
-
 /// Sampling query: distinct (property, value type) pairs of at most `limit`
 /// nodes with `label`.
 pub(crate) fn node_types_query(flavor: Flavor, label: &str, limit: usize) -> Result<String> {
+    let label = quote_ident(label)?;
     Ok(format!(
         "MATCH (n:{label}) WITH n LIMIT {limit} UNWIND keys(n) AS key \
          RETURN DISTINCT key, {function}(n[key]) AS type",
-        label = quote_identifier(label)?,
         function = flavor.type_function(),
     ))
 }
@@ -78,10 +60,10 @@ pub(crate) fn node_types_query(flavor: Flavor, label: &str, limit: usize) -> Res
 /// Sampling query: distinct (property, value type) pairs of at most `limit`
 /// relationships of `rel_type`.
 pub(crate) fn rel_types_query(flavor: Flavor, rel_type: &str, limit: usize) -> Result<String> {
+    let rel_type = quote_ident(rel_type)?;
     Ok(format!(
         "MATCH ()-[r:{rel_type}]->() WITH r LIMIT {limit} UNWIND keys(r) AS key \
          RETURN DISTINCT key, {function}(r[key]) AS type",
-        rel_type = quote_identifier(rel_type)?,
         function = flavor.type_function(),
     ))
 }
@@ -89,12 +71,17 @@ pub(crate) fn rel_types_query(flavor: Flavor, rel_type: &str, limit: usize) -> R
 /// Sampling query: distinct (source label, target label) pairs of at most
 /// `limit` relationships of `rel_type`.
 pub(crate) fn endpoints_query(rel_type: &str, limit: usize) -> Result<String> {
+    let rel_type = quote_ident(rel_type)?;
     Ok(format!(
         "MATCH (a)-[r:{rel_type}]->(b) WITH a, b LIMIT {limit} \
          UNWIND labels(a) AS source UNWIND labels(b) AS target \
          RETURN DISTINCT source, target",
-        rel_type = quote_identifier(rel_type)?,
     ))
+}
+
+fn quote_ident(name: &str) -> Result<String> {
+    voyager_ogm::ident::cypher::quote_ident_always(name)
+        .map_err(|err| NetError::ProtocolError(err.to_string()))
 }
 
 /// Reads labels, relationship types, catalogs and samples into `builder`.
@@ -503,10 +490,16 @@ mod tests {
 
     #[test]
     fn identifiers_are_backtick_quoted() {
-        assert_eq!(quote_identifier("Person").unwrap(), "`Person`");
-        assert_eq!(quote_identifier("we`ird").unwrap(), "`we``ird`");
-        assert!(quote_identifier(r"bad\u0060label").is_err());
-        assert!(quote_identifier("bad\0label").is_err());
+        assert_eq!(
+            voyager_ogm::ident::cypher::quote_ident_always("Person").unwrap(),
+            "`Person`"
+        );
+        assert_eq!(
+            voyager_ogm::ident::cypher::quote_ident_always("we`ird").unwrap(),
+            "`we``ird`"
+        );
+        assert!(voyager_ogm::ident::cypher::quote_ident_always(r"bad\u0060label").is_err());
+        assert!(voyager_ogm::ident::cypher::quote_ident_always("bad\0label").is_err());
         assert_eq!(
             node_types_query(Flavor::FalkorDb, "P", 5).unwrap(),
             "MATCH (n:`P`) WITH n LIMIT 5 UNWIND keys(n) AS key RETURN DISTINCT key, typeOf(n[key]) AS type"

@@ -1310,13 +1310,15 @@ def test_property_graph_quoted_name_handles_blocked_optional_imports(
         [VertexTableDef("zz_implddlperson", label="ZzImplDdlPerson", key_column="id")],
     )
     custom = _RecordingCustomConnection()
-    graph.create_all(custom)
-    graph.drop_all(custom)
-    assert len(custom.statements) == 2
+    with pytest.raises(VoyagerInputValueError):
+        graph.create_all(custom)
+    with pytest.raises(VoyagerInputValueError):
+        graph.drop_all(custom)
+    assert custom.statements == []
 
     raw_sqlite = sqlite3.connect(":memory:")
     try:
-        with pytest.raises(TypeError, match="argument 1 must be str"):
+        with pytest.raises(VoyagerInputValueError):
             graph.create_all(raw_sqlite)
     finally:
         raw_sqlite.close()

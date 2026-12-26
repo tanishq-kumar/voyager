@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from voyager_ogm._voyager_rs import quote_qualified_sql_ident, quote_sql_ident
+from voyager_ogm.bridges.base import validate_graph_name
 from voyager_ogm.models import BoundField, Field, Node, Relationship, node, relationship
 from voyager_ogm.query import CompiledQuery, Query
 
@@ -50,16 +52,13 @@ def _quote_ident(identifier: str) -> str:
 
     SQL:2023 PGQ table names and labels are identifiers. Quoting them preserves
     the case declared in the relational model and matches the labels the SQL/PGQ
-    query emitter writes as quoted identifiers.
+    query emitter writes as quoted identifiers. Segments are split on every
+    dot; a segment already wrapped in double quotes is preserved only when
+    every interior double quote is paired, otherwise it is quoted as one
+    identifier. Empty identifiers, empty segments and NUL bytes raise
+    ``VoyagerInputValueError``.
     """
-    parts = identifier.split(".")
-    quoted: list[str] = []
-    for part in parts:
-        if len(part) >= 2 and part.startswith('"') and part.endswith('"'):
-            quoted.append(part)
-        else:
-            quoted.append('"' + part.replace('"', '""') + '"')
-    return ".".join(quoted)
+    return quote_qualified_sql_ident(identifier)
 
 
 def _require_sqlalchemy(feature: str) -> None:
@@ -122,84 +121,11 @@ class EdgeTableDef:
 
 
 _DUCKPGQ_DIALECT_NAMES = frozenset({"duckdb", "duckpgq", "duck_pgq"})
-_DUCKPGQ_QUOTE_CHARACTERS = ("'", '"', "`")
 
 
 def _validate_property_graph_ddl_name(name: str, dialect: str) -> None:
-    if dialect.strip().lower() in _DUCKPGQ_DIALECT_NAMES:
-        from voyager_ogm.schema import _validate_duckpgq_graph_name
-
-        _validate_duckpgq_graph_name(name)
-
-
-def _graph_name_has_quote_character(name: object) -> bool:
-    return isinstance(name, str) and any(char in name for char in _DUCKPGQ_QUOTE_CHARACTERS)
-
-
-def _is_sqlalchemy_session(target: Any) -> bool:
-    if not HAS_SQLALCHEMY:
-        return False
-    try:
-        from sqlalchemy.orm import Session as SqlAlchemySession
-        from sqlalchemy.orm.scoping import scoped_session
-    except Exception:
-        return False
-
-    return isinstance(target, (SqlAlchemySession, scoped_session))
-
-
-def _is_sqlalchemy_engine_or_connection(target: Any) -> bool:
-    if not HAS_SQLALCHEMY:
-        return False
-    try:
-        from sqlalchemy.engine import Connection, Engine
-    except Exception:
-        return False
-
-    return isinstance(target, (Connection, Engine))
-
-
-def _is_raw_duckdb_connection(target: Any) -> bool:
-    try:
-        import duckdb
-    except Exception:
-        return False
-    connection_type = getattr(duckdb, "DuckDBPyConnection", None)
-    return isinstance(connection_type, type) and isinstance(target, connection_type)
-
-
-def _dialect_name_of(target: Any) -> str | None:
-    dialect = getattr(target, "dialect", None)
-    name = getattr(dialect, "name", None)
-    if isinstance(name, str):
-        return name.strip().lower()
-    return None
-
-
-def _is_duckdb_target(target: Any) -> bool:
-    """Returns whether target is a recognised DuckDB SQLAlchemy or raw driver target."""
-    if _is_sqlalchemy_session(target):
-        get_bind = getattr(target, "get_bind", None)
-        if callable(get_bind):
-            try:
-                bind = get_bind()
-            except Exception:
-                bind = None
-            if bind is not None and bind is not target:
-                return _is_duckdb_target(bind)
-        return False
-    if _is_sqlalchemy_engine_or_connection(target):
-        return _dialect_name_of(target) == "duckdb"
-    return _is_raw_duckdb_connection(target)
-
-
-def _property_graph_ddl_dialect(dialect: str, target: Any) -> str:
-    normalized = dialect.strip().lower()
-    if normalized in _DUCKPGQ_DIALECT_NAMES:
-        return "duckdb"
-    if normalized == "sql_pgq" and _is_duckdb_target(target):
-        return "duckdb"
-    return dialect
+    target_dialect = "duck_pgq" if dialect.strip().lower() in _DUCKPGQ_DIALECT_NAMES else "sql_pgq"
+    validate_graph_name(name, dialect=target_dialect)
 
 
 class PropertyGraph:
@@ -308,6 +234,7 @@ class PropertyGraph:
         Table names come from the relational metadata (the tables that already
         exist); labels, table names, key columns and the referenced vertex key
         are double-quoted so they match the SQL/PGQ query emitter's identifiers.
+        The graph name must be a plain 1-63 character ASCII identifier.
 
         Args:
             dialect: Target dialect ('sql_pgq' or 'duckpgq').
@@ -358,17 +285,10 @@ class PropertyGraph:
         """Executes the `CREATE PROPERTY GRAPH` DDL against a live database engine or connection.
 
         SQLAlchemy targets already execute property-graph DDL without bound
-        parameters through SQLAlchemy's own execute path, so execution is
-        unchanged from previous releases. A DuckDB dialect (or the default
-        dialect on a recognised DuckDB target) still applies the DuckPGQ graph
-        name quote refusal before any I/O.
+        parameters through SQLAlchemy's own execute path. The graph name must be
+        a plain 1-63 character ASCII identifier and is validated before any I/O.
         """
-        effective_dialect = (
-            _property_graph_ddl_dialect(dialect, engine_or_conn)
-            if _graph_name_has_quote_character(self.name)
-            else dialect
-        )
-        ddl = self.generate_create_ddl(dialect=effective_dialect)
+        ddl = self.generate_create_ddl(dialect=dialect)
         if hasattr(engine_or_conn, "execute"):
             engine_or_conn.execute(text(ddl) if HAS_SQLALCHEMY else ddl)
         else:
@@ -379,17 +299,10 @@ class PropertyGraph:
         """Executes the `DROP PROPERTY GRAPH` DDL against a live database engine or connection.
 
         SQLAlchemy targets already execute property-graph DDL without bound
-        parameters through SQLAlchemy's own execute path, so execution is
-        unchanged from previous releases. A DuckDB dialect (or the default
-        dialect on a recognised DuckDB target) still applies the DuckPGQ graph
-        name quote refusal before any I/O.
+        parameters through SQLAlchemy's own execute path. The graph name must be
+        a plain 1-63 character ASCII identifier and is validated before any I/O.
         """
-        effective_dialect = (
-            _property_graph_ddl_dialect(dialect, engine_or_conn)
-            if _graph_name_has_quote_character(self.name)
-            else dialect
-        )
-        ddl = self.generate_drop_ddl(dialect=effective_dialect)
+        ddl = self.generate_drop_ddl(dialect=dialect)
         if hasattr(engine_or_conn, "execute"):
             engine_or_conn.execute(text(ddl) if HAS_SQLALCHEMY else ddl)
         else:
@@ -440,6 +353,7 @@ if HAS_SQLALCHEMY:
             where_predicate: str | None = None,
         ) -> None:
             super().__init__()
+            validate_graph_name(graph_name, dialect="sql_pgq")
             self.graph_name = graph_name
             self.pattern_str = pattern_str
             self.where_predicate = where_predicate
@@ -499,14 +413,16 @@ if HAS_SQLALCHEMY:
     def _compile_graph_table_clause(element: GraphTableClause, compiler: Any, **kw: Any) -> str:
         """Compiles GraphTableClause into ISO SQL:2023 / DuckPGQ `GRAPH_TABLE (...) AS alias`."""
         cols_ddl = ", ".join(
-            f"{expr} AS {alias_name}" if expr != alias_name else alias_name
+            f"{expr} AS {quote_sql_ident(alias_name)}"
+            if expr != alias_name
+            else quote_sql_ident(alias_name)
             for alias_name, expr in element.column_specs
         )
         where_clause = f" WHERE {element.where_predicate}" if element.where_predicate else ""
         return (
             f"GRAPH_TABLE ({element.graph_name} "
             f"MATCH {element.pattern_str}{where_clause} "
-            f"COLUMNS ({cols_ddl})) AS {element.name}"
+            f"COLUMNS ({cols_ddl})) AS {quote_sql_ident(element.name)}"
         )
 
 
