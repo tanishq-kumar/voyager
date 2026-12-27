@@ -1042,7 +1042,7 @@ def probe_ddl_ident_py(rec: dict[str, Any]) -> None:
                     validate_graph_name(name, dialect=target)
                 else:
                     validate_graph_name(name)
-            except VoyagerError as exc:
+            except Exception as exc:
                 allowed = False
                 err_code, _ = exc_info(exc)
             record = {
@@ -1075,7 +1075,14 @@ def probe_ddl_ident_py(rec: dict[str, Any]) -> None:
             for tgt in rec["targets"]:
                 _graph_verdict(tgt, info_only=True)
     elif op == "sqlalchemy_quote":
-        quoted = _quote_ident(name)
+        quoted: str | None = None
+        allowed = True
+        err_code = None
+        try:
+            quoted = _quote_ident(name)
+        except Exception as exc:
+            allowed = False
+            err_code, _ = exc_info(exc)
         emit(
             {
                 "key": make_key("py_sqlalchemy_quote", "postgres_pgq", case_id),
@@ -1083,18 +1090,18 @@ def probe_ddl_ident_py(rec: dict[str, Any]) -> None:
                 "layer": "layer_d",
                 "surface": "py_sqlalchemy_quote",
                 "target": "postgres_pgq",
-                "allowed": True,
-                "strictness_rank": 0,
-                "class": "Quoted",
+                "allowed": allowed,
+                "strictness_rank": 0 if allowed else 5,
+                "class": "Quoted" if allowed else "RejectedIdent",
                 "contains_mutation": False,
                 "contains_destructive": False,
-                "recognized": True,
+                "recognized": allowed,
                 "mutation_clause": None,
                 "destructive_clause": None,
-                "error_code": None,
+                "error_code": err_code,
                 "safety": None,
                 "plan_hash": None,
-                "output_sha256": sha256_text(quoted),
+                "output_sha256": sha256_text(quoted) if quoted is not None else None,
                 "detail": quoted,
             }
         )
@@ -1103,7 +1110,7 @@ def probe_ddl_ident_py(rec: dict[str, Any]) -> None:
         err_code = None
         try:
             _parse_falkordb_constraint_command(name)
-        except VoyagerError as exc:
+        except Exception as exc:
             allowed = False
             err_code, _ = exc_info(exc)
         emit(
@@ -1155,6 +1162,10 @@ def probe_ddl_ident_py(rec: dict[str, Any]) -> None:
             # unquoted identifier before the identifier layer exists.
             cls_name = "ClientAllowedDuckDbErr"
             detail = f"duckdb:{type(exc).__name__}"
+        except Exception as exc:
+            allowed = False
+            err_code, detail = exc_info(exc)
+            cls_name = "Refused"
         finally:
             con.close()
         emit(
@@ -1206,6 +1217,10 @@ def probe_ddl_ident_py(rec: dict[str, Any]) -> None:
         except duckdb.Error as exc:
             cls_name = "ClientAllowedDuckDbErr"
             detail = f"duckdb:{type(exc).__name__}"
+        except Exception as exc:
+            allowed = False
+            err_code, detail = exc_info(exc)
+            cls_name = "Refused"
         finally:
             con.close()
         emit(

@@ -38,3 +38,5 @@
 {"id": "uni-043", "suite": "07_comments_unicode_scs", "kind": "statement", "statement": "MATCH\u200c(n) RETURN n", "targets": ["cypher_neo4j", "cypher_memgraph"], "category": "known_refusal_protected"}
 {"id": "uni-044", "suite": "07_comments_unicode_scs", "kind": "statement", "statement": "RETURN 7 AS iso_answer", "targets": ["iso_gql"], "category": "read_query"}
 {"id": "uni-045", "suite": "07_comments_unicode_scs", "kind": "statement", "statement": "RETURN 8 AS relate_answer", "targets": ["cypher_relate"], "category": "read_query"}
+{"id": "uni-046", "suite": "07_comments_unicode_scs", "kind": "statement", "statement": "MATCH (n) RETURN n.`set`", "targets": ["cypher_neo4j", "cypher_memgraph", "cypher_falkordb", "unknown"], "category": "read_query"}
+{"id": "uni-047", "suite": "07_comments_unicode_scs", "kind": "statement", "statement": "MATCH (n) RETURN n.`delete`", "targets": ["cypher_neo4j", "cypher_memgraph", "cypher_falkordb", "unknown"], "category": "read_query"}

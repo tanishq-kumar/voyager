@@ -2,7 +2,7 @@
 
 use super::cypher::{procedure_is_destructive, procedure_is_mutating};
 use super::{StatementClass, StatementVerdict, VerdictReason};
-use crate::ast::{AstNode, LiteralValue, QueryAstArena};
+use crate::ast::{AstNode, LiteralValue, NodeHandle, QueryAstArena};
 
 /// Returns the canonical clause keyword if `node` represents a mutation.
 pub(crate) fn node_mutation_clause_name(node: &AstNode) -> Option<&'static str> {
@@ -53,25 +53,62 @@ pub(crate) fn first_destructive_clause(arena: &QueryAstArena) -> Option<&'static
         if let AstNode::SetItem {
             target,
             value,
-            is_merge: false,
+            is_merge,
         } = node
+            && set_item_erases(arena, *target, *value, *is_merge)
         {
-            let target_node = arena.get(*target).ok();
-            let value_node = arena.get(*value).ok();
-            let erases_property = matches!(
-                (target_node, value_node),
-                (
-                    Some(AstNode::PropertyAccess { .. }),
-                    Some(AstNode::Literal(LiteralValue::Null))
-                )
-            );
-            let replaces_entity = matches!(target_node, Some(AstNode::Identifier(_)));
-            if erases_property || replaces_entity {
-                return Some("SET");
-            }
+            return Some("SET");
         }
         None
     })
+}
+
+fn literal_value_is_non_null(value: &LiteralValue) -> bool {
+    match value {
+        LiteralValue::Null | LiteralValue::ParameterRef(_) => false,
+        LiteralValue::List(items) => items.iter().all(literal_value_is_non_null),
+        LiteralValue::Map(entries) => entries
+            .iter()
+            .all(|(_, item)| literal_value_is_non_null(item)),
+        _ => true,
+    }
+}
+
+fn ast_node_is_non_null_literal(arena: &QueryAstArena, handle: NodeHandle) -> bool {
+    match arena.get(handle) {
+        Ok(AstNode::Literal(value)) => literal_value_is_non_null(value),
+        Ok(AstNode::ListLiteral(items)) => items
+            .iter()
+            .all(|item| ast_node_is_non_null_literal(arena, *item)),
+        Ok(AstNode::MapLiteral(entries)) => entries
+            .iter()
+            .all(|(_, value)| ast_node_is_non_null_literal(arena, *value)),
+        _ => false,
+    }
+}
+
+fn set_item_erases(
+    arena: &QueryAstArena,
+    target: NodeHandle,
+    value: NodeHandle,
+    is_merge: bool,
+) -> bool {
+    if is_merge {
+        return match arena.get(value) {
+            Ok(AstNode::MapLiteral(entries)) => entries
+                .iter()
+                .any(|(_, item)| !ast_node_is_non_null_literal(arena, *item)),
+            Ok(AstNode::Literal(LiteralValue::Map(entries))) => entries
+                .iter()
+                .any(|(_, item)| !literal_value_is_non_null(item)),
+            _ => true,
+        };
+    }
+    match arena.get(target) {
+        Ok(AstNode::Identifier(_)) => true,
+        Ok(AstNode::PropertyAccess { .. }) => !ast_node_is_non_null_literal(arena, value),
+        _ => true,
+    }
 }
 
 /// Returns the full name of the first procedure call in `arena` matching `pred`.

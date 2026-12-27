@@ -40,7 +40,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-DEFAULT_BASE_COMMIT = "5cd7a72"
+DEFAULT_BASE_COMMIT = "db71403"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS_DIR = REPO_ROOT / "test_data" / "governance_corpus"
 
@@ -58,7 +58,22 @@ def resolve_commit(ref: str) -> str:
     return res.stdout.strip()
 
 
+def _validate_extra_corpus_dir(extra_dir: Path | None) -> None:
+    if extra_dir is None:
+        return
+    if not extra_dir.exists():
+        raise SystemExit(f"Extra corpus directory does not exist: {extra_dir}")
+    if not extra_dir.is_dir():
+        raise SystemExit(f"Extra corpus path is not a directory: {extra_dir}")
+    expected = extra_dir / "expected_deltas.json"
+    if not expected.is_file() and any(extra_dir.glob("*.jsonl")):
+        raise SystemExit(
+            f"Extra corpus directory {extra_dir} has JSONL files but no expected_deltas.json"
+        )
+
+
 def collect_corpus_files(extra_dir: Path | None) -> list[Path]:
+    _validate_extra_corpus_dir(extra_dir)
     files: list[Path] = []
     for directory in [DEFAULT_CORPUS_DIR, extra_dir]:
         if directory is None:
@@ -194,23 +209,28 @@ def ensure_base_artifacts(base_sha: str) -> dict[str, Path]:
     base_root = src_dir.parent
 
     # 1. Layer A probe example inside base checkout
-    probe_src = REPO_ROOT / "crates/voyager-ogm/tests/diff_harness/base_probe.rs"
+    has_governance_module = (src_dir / "crates/voyager-ogm/src/governance/mod.rs").is_file()
+    probe_name = "new_probe.rs" if has_governance_module else "base_probe.rs"
+    probe_src = REPO_ROOT / "crates/voyager-ogm/tests/diff_harness" / probe_name
     probe_dst = src_dir / "crates/voyager-ogm/examples/governance_diff_probe.rs"
     probe_dst.parent.mkdir(parents=True, exist_ok=True)
     probe_dst.write_text(probe_src.read_text(encoding="utf-8"), encoding="utf-8")
 
     env = cargo_env(target_dir)
     # Build Layer A + Layer B together once
+    probe_build = [
+        "cargo",
+        "build",
+        "--quiet",
+        "-p",
+        "voyager-ogm",
+        "--example",
+        "governance_diff_probe",
+    ]
+    if has_governance_module:
+        probe_build.extend(["--features", "migrations"])
     subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--quiet",
-            "-p",
-            "voyager-ogm",
-            "--example",
-            "governance_diff_probe",
-        ],
+        probe_build,
         cwd=src_dir,
         env=env,
         check=True,
@@ -907,15 +927,100 @@ def write_verdicts_jsonl(path: Path, verdicts: list[dict[str, Any]]) -> None:
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8", newline="\n")
 
 
-def load_expected_deltas(path: Path | None) -> tuple[set[str], set[str]]:
-    if path is None:
-        return set(), set()
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(doc, list):
-        return set(doc), set()
-    keys = set(doc.get("keys") or [])
-    case_ids = set(doc.get("case_ids") or [])
-    return keys, case_ids
+_KEY_SURFACE_GATE: dict[str, str] = {
+    "cli_exec": "cli_exec",
+    "cli_explain_analyze": "cli_exec",
+    "cli_exec_compiled": "cli_exec",
+    "cli_explain_analyze_compiled": "cli_exec",
+    "cli_migrate_plan": "cli_exec",
+    "cli_exec_spec": "cli_exec",
+    "py_rs_mutations": "py_rs_mutations",
+    "py_session_prot_raw": "py_session",
+    "py_session_ro_raw": "py_session",
+    "py_async_session_prot_raw": "py_session",
+    "py_tx_prot_raw": "py_session",
+    "py_async_tx_prot_raw": "py_session",
+    "py_session_prot_compiled": "py_session",
+    "py_session_ro_compiled": "py_session",
+    "py_tx_prot_compiled": "py_session",
+    "py_tx_ro_compiled": "py_session",
+    "py_session_prot_compiled_none": "py_session",
+    "py_bolt_bridge_ro": "py_bridge",
+    "py_falkordb_bridge_ro": "py_bridge",
+    "py_relate_bridge_prot": "py_bridge",
+    "py_pg_bridge_ro": "py_bridge",
+    "py_async_pg_bridge_ro": "py_bridge",
+    "py_duckdb_bridge_ro": "py_bridge",
+    "py_duckdb_bridge_ro_stream": "py_bridge",
+    "py_duckdb_bridge_ro_arrow": "py_bridge",
+    "py_duckdb_bridge_ro_polars": "py_bridge",
+    "py_duckdb_bridge_ro_bulk": "py_bridge",
+    "py_duckdb_bridge_ro_async": "py_bridge",
+    "py_validate_graph_name": "py_validate_graph_name",
+    "rust_ddl_graph_name": "rust_ddl_graph_name",
+}
+
+
+def _validate_expected_keys_against_corpus(
+    keys: set[str],
+    looser_keys: set[str],
+    extra_corpus_dir: Path | None,
+) -> None:
+    records = read_corpus_records(collect_corpus_files(extra_corpus_dir))
+    by_id = {rec.get("id"): rec for rec in records if rec.get("id")}
+    for key in sorted(keys | looser_keys):
+        parts = key.split("|")
+        if len(parts) != 4:
+            raise SystemExit(f"expected_deltas key is not layer|surface|target|case: {key!r}")
+        surface = parts[1]
+        case_id = parts[3]
+        rec = by_id.get(case_id)
+        if rec is None:
+            raise SystemExit(
+                f"expected_deltas key {key!r} references case id {case_id!r} "
+                "that is not in the loaded corpora"
+            )
+        surfaces = rec.get("surfaces")
+        if surfaces is None:
+            continue
+        gate = _KEY_SURFACE_GATE.get(surface)
+        if surface in surfaces or (gate is not None and gate in surfaces):
+            continue
+        raise SystemExit(
+            f"expected_deltas key {key!r} uses surface {surface!r}, which is not valid "
+            f"for case {case_id!r} with surfaces {surfaces!r}"
+        )
+
+
+def load_expected_deltas(
+    path: Path | None,
+    extra_corpus_dir: Path | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    _validate_extra_corpus_dir(extra_corpus_dir)
+    paths = [path] if path is not None else []
+    if extra_corpus_dir is not None:
+        extra_expected = extra_corpus_dir / "expected_deltas.json"
+        if extra_expected.is_file() and extra_expected.resolve() not in {
+            candidate.resolve() for candidate in paths
+        }:
+            paths.append(extra_expected)
+    keys: set[str] = set()
+    case_ids: set[str] = set()
+    looser_keys: set[str] = set()
+    for expected_path in paths:
+        doc = json.loads(expected_path.read_text(encoding="utf-8"))
+        if isinstance(doc, list):
+            case_ids.update(doc)
+            continue
+        keys.update(doc.get("keys") or [])
+        case_ids.update(doc.get("case_ids") or [])
+        looser_keys.update(doc.get("looser_keys") or [])
+        if doc.get("looser_case_ids"):
+            raise SystemExit(
+                "expected_deltas looser entries must be full verdict keys in looser_keys"
+            )
+    _validate_expected_keys_against_corpus(keys, looser_keys, extra_corpus_dir)
+    return keys, case_ids, looser_keys
 
 
 def summarize_counts(verdicts: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
@@ -966,6 +1071,7 @@ def diff_verdict_sets(
     base_list: list[dict[str, Any]],
     new_list: list[dict[str, Any]],
     expected_deltas_path: Path | None,
+    extra_corpus_dir: Path | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     # Information-only records (new-build reporting with no base counterpart)
     # are reported separately and never take part in the parity comparison.
@@ -974,12 +1080,20 @@ def diff_verdict_sets(
     new_list = [v for v in new_list if not v.get("info_only")]
     base_map = {v["key"]: v for v in base_list}
     new_map = {v["key"]: v for v in new_list}
-    allowed_keys, allowed_case_ids = load_expected_deltas(expected_deltas_path)
+    allowed_keys, _had_case_ids, looser_keys = load_expected_deltas(
+        expected_deltas_path, extra_corpus_dir
+    )
 
     def is_allowlisted(v: dict[str, Any]) -> bool:
-        return v["key"] in allowed_keys or v["case_id"] in allowed_case_ids
+        return v["key"] in allowed_keys
+
+    def is_looser_allowlisted(v: dict[str, Any]) -> bool:
+        return v["key"] in looser_keys
 
     newly_looser: list[dict[str, Any]] = []
+    expected_looser: list[dict[str, Any]] = []
+    observed_looser_keys: set[str] = set()
+    observed_stricter_keys: set[str] = set()
     newly_stricter: list[dict[str, Any]] = []
     unexpected_stricter: list[dict[str, Any]] = []
     non_verdict_diffs: list[dict[str, Any]] = []
@@ -988,6 +1102,8 @@ def diff_verdict_sets(
 
     for key, b in base_map.items():
         if key not in new_map:
+            if key in allowed_keys:
+                observed_stricter_keys.add(key)
             if not is_allowlisted(b):
                 missing_in_new.append(key)
             continue
@@ -1013,7 +1129,12 @@ def diff_verdict_sets(
             looser_reasons.append(f"safety_{b.get('safety')}_to_{n.get('safety')}")
 
         if looser_reasons:
-            newly_looser.append({"key": key, "reasons": looser_reasons, "base": b, "new": n})
+            observed_looser_keys.add(key)
+            entry = {"key": key, "reasons": looser_reasons, "base": b, "new": n}
+            if is_looser_allowlisted(n):
+                expected_looser.append(entry)
+            else:
+                newly_looser.append(entry)
             continue
 
         stricter_reasons: list[str] = []
@@ -1033,6 +1154,7 @@ def diff_verdict_sets(
         if stricter_reasons:
             entry = {"key": key, "reasons": stricter_reasons, "base": b, "new": n}
             newly_stricter.append(entry)
+            observed_stricter_keys.add(key)
             if not is_allowlisted(n):
                 unexpected_stricter.append(entry)
             continue
@@ -1048,12 +1170,65 @@ def diff_verdict_sets(
             n_detail = _comparable_layer_d_detail(n)
             if b_detail != n_detail:
                 nv_reasons.append(f"detail:{b_detail}!={n_detail}")
-        if nv_reasons and not is_allowlisted(n):
-            non_verdict_diffs.append({"key": key, "reasons": nv_reasons})
+        if nv_reasons:
+            observed_stricter_keys.add(key)
+            if not is_allowlisted(n):
+                non_verdict_diffs.append({"key": key, "reasons": nv_reasons})
 
     for key, n in new_map.items():
-        if key not in base_map and not is_allowlisted(n):
-            extra_in_new.append(key)
+        if key not in base_map:
+            observed_stricter_keys.add(key)
+            if not is_allowlisted(n):
+                extra_in_new.append(key)
+
+    # Layer C loose verdicts and layer B CLI exec/explain verdicts for the
+    # frozen CLI profiles are checked by the frozen driver/CLI diff tests
+    # (which fail on stale keys there), so the Python harness requires every
+    # other listed looser key to be observed here.
+    frozen_layer_b_profiles = {
+        "ro_neo4j",
+        "prot_neo4j",
+        "ro_falkor",
+        "prot_falkor",
+        "ro_pg",
+        "prot_pg",
+        "ro_age",
+        "prot_age",
+    }
+    frozen_layer_b_surfaces = {
+        "cli_exec",
+        "cli_explain_analyze",
+        "cli_exec_compiled",
+        "cli_explain_analyze_compiled",
+    }
+
+    def is_frozen_checked(key: str) -> bool:
+        parts = key.split("|")
+        if parts[0] == "layer_c":
+            return True
+        return (
+            len(parts) >= 4
+            and parts[0] == "layer_b"
+            and parts[1] in frozen_layer_b_surfaces
+            and parts[2] in frozen_layer_b_profiles
+        )
+
+    stale_looser_keys = sorted(
+        looser_key
+        for looser_key in looser_keys
+        if (looser_key in base_map or looser_key in new_map or not is_frozen_checked(looser_key))
+        and looser_key not in observed_looser_keys
+    )
+    stale_stricter_keys = sorted(
+        stricter_key
+        for stricter_key in allowed_keys
+        if (
+            stricter_key in base_map
+            or stricter_key in new_map
+            or not is_frozen_checked(stricter_key)
+        )
+        and stricter_key not in observed_stricter_keys
+    )
 
     ok = (
         not newly_looser
@@ -1061,12 +1236,17 @@ def diff_verdict_sets(
         and not non_verdict_diffs
         and not missing_in_new
         and not extra_in_new
+        and not stale_looser_keys
+        and not stale_stricter_keys
     )
     report = {
         "ok": ok,
         "base_total": len(base_list),
         "new_total": len(new_list),
         "newly_looser": newly_looser,
+        "expected_looser": expected_looser,
+        "stale_looser_keys": stale_looser_keys,
+        "stale_stricter_keys": stale_stricter_keys,
         "newly_stricter": newly_stricter,
         "unexpected_stricter": unexpected_stricter,
         "non_verdict_diffs": non_verdict_diffs,
@@ -1188,6 +1368,7 @@ def _target_graph_name_valid(name: str, target: str) -> bool:
 def validate_committed_corpus_oracles(
     records: list[dict[str, Any]],
     base_list: list[dict[str, Any]],
+    expected_looser_keys: set[str] | None = None,
 ) -> list[str]:
     """Verify committed entries match the target verdicts AND base.
 
@@ -1232,6 +1413,13 @@ def validate_committed_corpus_oracles(
             if target_prefix is not None and not v["target"].startswith(target_prefix):
                 continue
             checked += 1
+            if (
+                expected_allowed
+                and not v["allowed"]
+                and expected_looser_keys
+                and v["key"] in expected_looser_keys
+            ):
+                continue
             if bool(v["allowed"]) != expected_allowed:
                 errors.append(
                     f"[ORACLE MISMATCH] {cid} (category={cat}): "
@@ -1818,6 +2006,14 @@ def print_report(report: dict[str, Any]) -> None:
     )
     for item in report["newly_looser"][:20]:
         print(f"  [LOOSER] {item['key']}: {item['reasons']}")
+    if report.get("expected_looser"):
+        print(f"Expected looser (allowlisted): {len(report['expected_looser'])}")
+        for item in report["expected_looser"][:20]:
+            print(f"  [EXPECTED-LOOSER] {item['key']}: {item['reasons']}")
+    if report.get("stale_looser_keys"):
+        print(f"Stale looser keys (never observed): {len(report['stale_looser_keys'])}")
+        for key in report["stale_looser_keys"][:20]:
+            print(f"  [STALE-LOOSER] {key}")
     for item in report["unexpected_stricter"][:20]:
         print(f"  [STRICTER] {item['key']}: {item['reasons']}")
     for item in report["non_verdict_diffs"][:20]:
@@ -1897,8 +2093,9 @@ def main() -> int:
     if not args.skip_layer_c:
         run_layer_c(args.extra_corpus_dir)
 
-    oracle_errors = validate_committed_corpus_oracles(records, base_v)
-    ok, report = diff_verdict_sets(base_v, new_v, args.expected_deltas)
+    expected_looser_keys = load_expected_deltas(args.expected_deltas, args.extra_corpus_dir)[2]
+    oracle_errors = validate_committed_corpus_oracles(records, base_v, expected_looser_keys)
+    ok, report = diff_verdict_sets(base_v, new_v, args.expected_deltas, args.extra_corpus_dir)
     print_report(report)
     if oracle_errors:
         print(f"Committed-corpus oracle mismatches: {len(oracle_errors)}")

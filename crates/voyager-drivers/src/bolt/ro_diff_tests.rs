@@ -2335,6 +2335,8 @@ struct CorpusEntry {
     statement: Option<String>,
     #[serde(default)]
     targets: Vec<String>,
+    #[serde(default)]
+    surfaces: Option<Vec<String>>,
 }
 
 fn corpus_files() -> Vec<PathBuf> {
@@ -2343,7 +2345,13 @@ fn corpus_files() -> Vec<PathBuf> {
     if let Ok(extra) = std::env::var("VOYAGER_EXTRA_CORPUS_DIR")
         && !extra.trim().is_empty()
     {
-        dirs.push(PathBuf::from(extra));
+        let extra = PathBuf::from(extra.trim());
+        assert!(
+            extra.is_dir(),
+            "VOYAGER_EXTRA_CORPUS_DIR does not exist or is not a directory: {}",
+            extra.display()
+        );
+        dirs.push(extra);
     }
     let mut files = Vec::new();
     for dir in dirs {
@@ -2361,6 +2369,218 @@ fn corpus_files() -> Vec<PathBuf> {
     files
 }
 
+fn expected_key_surface_gate(surface: &str) -> Option<&'static str> {
+    match surface {
+        "cli_exec"
+        | "cli_explain_analyze"
+        | "cli_exec_compiled"
+        | "cli_explain_analyze_compiled"
+        | "cli_migrate_plan"
+        | "cli_exec_spec" => Some("cli_exec"),
+        "py_rs_mutations" => Some("py_rs_mutations"),
+        "py_session_prot_raw"
+        | "py_session_ro_raw"
+        | "py_async_session_prot_raw"
+        | "py_tx_prot_raw"
+        | "py_async_tx_prot_raw"
+        | "py_session_prot_compiled"
+        | "py_session_ro_compiled"
+        | "py_tx_prot_compiled"
+        | "py_tx_ro_compiled"
+        | "py_session_prot_compiled_none" => Some("py_session"),
+        "py_bolt_bridge_ro"
+        | "py_falkordb_bridge_ro"
+        | "py_relate_bridge_prot"
+        | "py_pg_bridge_ro"
+        | "py_async_pg_bridge_ro"
+        | "py_duckdb_bridge_ro"
+        | "py_duckdb_bridge_ro_stream"
+        | "py_duckdb_bridge_ro_arrow"
+        | "py_duckdb_bridge_ro_polars"
+        | "py_duckdb_bridge_ro_bulk"
+        | "py_duckdb_bridge_ro_async" => Some("py_bridge"),
+        "py_validate_graph_name" => Some("py_validate_graph_name"),
+        "rust_ddl_graph_name" => Some("rust_ddl_graph_name"),
+        _ => None,
+    }
+}
+
+struct ExpectedDeltas {
+    keys: std::collections::HashSet<String>,
+    looser_keys: std::collections::HashSet<String>,
+    reasons: std::collections::HashSet<String>,
+}
+
+impl ExpectedDeltas {
+    fn load() -> Self {
+        let mut expected = Self {
+            keys: std::collections::HashSet::new(),
+            looser_keys: std::collections::HashSet::new(),
+            reasons: std::collections::HashSet::new(),
+        };
+        expected.add_document(include_str!(
+            "../../../../test_data/governance_corpus/expected_deltas.json"
+        ));
+        if let Ok(extra) = std::env::var("VOYAGER_EXTRA_CORPUS_DIR")
+            && !extra.trim().is_empty()
+        {
+            let dir = PathBuf::from(extra.trim());
+            assert!(
+                dir.is_dir(),
+                "VOYAGER_EXTRA_CORPUS_DIR does not exist or is not a directory: {}",
+                dir.display()
+            );
+            let path = dir.join("expected_deltas.json");
+            if path.is_file() {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+                expected.add_document(&text);
+            } else {
+                let has_jsonl = std::fs::read_dir(&dir)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "failed to read extra corpus directory {}: {err}",
+                            dir.display()
+                        )
+                    })
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"));
+                assert!(
+                    !has_jsonl,
+                    "extra corpus directory {} has JSONL files but no expected_deltas.json",
+                    dir.display()
+                );
+            }
+        }
+        expected.validate_against_corpus();
+        expected
+    }
+
+    fn add_document(&mut self, text: &str) {
+        let doc: serde_json::Value = serde_json::from_str(text).expect("expected_deltas.json");
+        if let Some(values) = doc.get("keys").and_then(|value| value.as_array()) {
+            self.keys.extend(
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string)),
+            );
+        }
+        if let Some(values) = doc.get("looser_keys").and_then(|value| value.as_array()) {
+            self.looser_keys.extend(
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string)),
+            );
+        }
+        if let Some(reasons) = doc.get("reasons").and_then(|value| value.as_object()) {
+            self.reasons.extend(reasons.keys().cloned());
+        }
+    }
+
+    fn validate_against_corpus(&self) {
+        let mut corpus: std::collections::HashMap<String, Option<Vec<String>>> =
+            std::collections::HashMap::new();
+        for path in corpus_files() {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let entry: CorpusEntry = serde_json::from_str(trimmed).unwrap();
+                corpus.insert(entry.id, entry.surfaces);
+            }
+        }
+        for key in self.keys.iter().chain(self.looser_keys.iter()) {
+            let parts: Vec<&str> = key.split('|').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "expected_deltas key is not layer|surface|target|case: {key:?}"
+            );
+            let surface = parts[1];
+            let case_id = parts[3];
+            let Some(surfaces) = corpus.get(case_id) else {
+                panic!(
+                    "expected_deltas key {key:?} references case id {case_id:?} that is not in the loaded corpora"
+                );
+            };
+            if let Some(surfaces) = surfaces {
+                let gate = expected_key_surface_gate(surface);
+                let valid = surfaces.iter().any(|value| value == surface)
+                    || gate.is_some_and(|gate| surfaces.iter().any(|value| value == gate));
+                assert!(
+                    valid,
+                    "expected_deltas key {key:?} uses surface {surface:?}, which is not valid for case {case_id:?} with surfaces {surfaces:?}"
+                );
+            }
+        }
+        for key in &self.keys {
+            let case_id = key.rsplit('|').next().unwrap_or("");
+            assert!(
+                self.reasons.contains(case_id),
+                "expected_deltas stricter key {key:?} has no entry in reasons for case {case_id:?}"
+            );
+        }
+    }
+
+    fn allows_stricter(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+
+    fn allows_looser(&self, key: &str) -> bool {
+        self.looser_keys.contains(key)
+    }
+
+    fn stale_keys(
+        expected: &std::collections::HashSet<String>,
+        observed: &std::collections::HashSet<String>,
+        layer_prefix: &str,
+    ) -> Vec<String> {
+        let prefix = format!("{layer_prefix}|");
+        let mut stale: Vec<String> = expected
+            .iter()
+            .filter(|key| key.starts_with(&prefix) && !observed.contains(*key))
+            .cloned()
+            .collect();
+        stale.sort();
+        stale
+    }
+
+    fn stale_looser_keys(
+        &self,
+        observed: &std::collections::HashSet<String>,
+        layer_prefix: &str,
+    ) -> Vec<String> {
+        Self::stale_keys(&self.looser_keys, observed, layer_prefix)
+    }
+
+    fn stale_stricter_keys(
+        &self,
+        observed: &std::collections::HashSet<String>,
+        layer_prefix: &str,
+    ) -> Vec<String> {
+        Self::stale_keys(&self.keys, observed, layer_prefix)
+    }
+}
+
+fn bolt_ro_target(agent: Option<&str>) -> &'static str {
+    let product = agent.unwrap_or("").to_ascii_lowercase();
+    if product.contains("falkor") {
+        "falkordb"
+    } else if product.contains("neo4j") {
+        "neo4j"
+    } else if product.contains("memgraph") {
+        "memgraph"
+    } else {
+        "unknown"
+    }
+}
+
+fn bolt_ro_key(agent: Option<&str>, case_id: &str) -> String {
+    format!("layer_c|bolt_ro_guard|{}|{case_id}", bolt_ro_target(agent))
+}
+
 #[tokio::test]
 async fn bolt_ro_guard_matches_frozen_base_corpus() {
     let files = corpus_files();
@@ -2373,6 +2593,10 @@ async fn bolt_ro_guard_matches_frozen_base_corpus() {
         Some("CustomBolt/1.0"),
         None,
     ];
+    let expected = ExpectedDeltas::load();
+    let mut mismatches = Vec::new();
+    let mut observed_looser = std::collections::HashSet::new();
+    let mut observed_stricter = std::collections::HashSet::new();
 
     for path in files {
         let text = fs::read_to_string(&path).unwrap();
@@ -2382,6 +2606,13 @@ async fn bolt_ro_guard_matches_frozen_base_corpus() {
                 continue;
             }
             let entry: CorpusEntry = serde_json::from_str(trimmed).unwrap();
+            if entry
+                .surfaces
+                .as_ref()
+                .is_some_and(|surfaces| !surfaces.iter().any(|value| value == "bolt_ro_guard"))
+            {
+                continue;
+            }
             if entry.kind != "statement" {
                 continue;
             }
@@ -2414,10 +2645,50 @@ async fn bolt_ro_guard_matches_frozen_base_corpus() {
                     true,
                 )
                 .is_ok();
-                assert_eq!(cur, base, "mismatch for {} (agent={agent:?})", entry.id);
+                if cur != base {
+                    let agent_label = agent.unwrap_or("none");
+                    let direction = if !cur && base { "stricter" } else { "looser" };
+                    let key = bolt_ro_key(agent, &entry.id);
+                    if direction == "looser" {
+                        observed_looser.insert(key.clone());
+                    } else {
+                        observed_stricter.insert(key.clone());
+                    }
+                    let allowed = if direction == "looser" {
+                        expected.allows_looser(&key)
+                    } else {
+                        expected.allows_stricter(&key)
+                    };
+                    if !allowed {
+                        mismatches.push(format!(
+                            "{}\t{}\t{}\tcur={cur}\tbase={base}\tkey={key}",
+                            entry.id, agent_label, direction
+                        ));
+                    }
+                }
                 checked += 1;
             }
         }
     }
+    assert!(
+        mismatches.is_empty(),
+        "unexpected Bolt read-only diffs ({}):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+    let stale = expected.stale_looser_keys(&observed_looser, "layer_c");
+    assert!(
+        stale.is_empty(),
+        "stale Bolt read-only looser keys never observed ({}):\n{}",
+        stale.len(),
+        stale.join("\n")
+    );
+    let stale_stricter = expected.stale_stricter_keys(&observed_stricter, "layer_c");
+    assert!(
+        stale_stricter.is_empty(),
+        "stale Bolt read-only stricter keys never observed ({}):\n{}",
+        stale_stricter.len(),
+        stale_stricter.join("\n")
+    );
     assert!(checked > 0, "must have checked at least one case");
 }

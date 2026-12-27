@@ -289,23 +289,39 @@ pub(crate) fn enforce_statement_policy(
 ) -> PyResult<()> {
     let gov_target = parse_governance_target(target, standard_conforming_strings)?;
 
-    if read_only && !server_enforced_ro {
-        // Keeps the existing dual-dialect read-only check and its verdicts.
-        let mutations = legacy::classify_statement_mutations(statement);
-        if mutations.contains_mutation {
-            let clause = mutations.mutation_clause.unwrap_or("mutation");
-            let is_falkor = engine.is_some_and(|e| e.eq_ignore_ascii_case("falkordb"));
-            let message = if is_falkor {
-                format!(
-                    "FalkorDB over Bolt ignores Bolt read mode; mutating query ({clause}) is refused on a read-only connection"
-                )
+    if read_only {
+        let mut verdict = classify_statement(statement, gov_target);
+        if !server_enforced_ro && gov_target != GovernanceTarget::DuckPgq {
+            let dual = classify_statement(statement, GovernanceTarget::Unknown);
+            verdict.merge_flag_only_verdict(&dual);
+        }
+        let needs_read_only_decision = !server_enforced_ro
+            || verdict.lexical_error.is_some()
+            || verdict.copy_streaming.is_some()
+            || verdict.read_only_disallowed.is_some();
+        if needs_read_only_decision
+            && let Err(refusal) = evaluate_policy(
+                &verdict,
+                Strictness::ReadOnly {
+                    server_enforced: server_enforced_ro,
+                },
+            )
+        {
+            let clause = refusal
+                .clause
+                .or(verdict.destructive_clause)
+                .or(verdict.mutation_clause)
+                .or(verdict.read_only_disallowed)
+                .unwrap_or("statement");
+            let message = if server_enforced_ro {
+                format!("query ({clause}) is refused on a read-only connection")
             } else {
                 format!(
-                    "read-only connection could not confirm server-enforced read mode; mutating query ({clause}) is refused client-side"
+                    "read-only connection could not confirm server-enforced read mode; query ({clause}) cannot be proven read-only and is refused client-side"
                 )
             };
             return Err(build_policy_py_err(
-                ErrorCode::ReadOnlyViolation,
+                refusal.code,
                 message,
                 Some(clause),
                 layer,

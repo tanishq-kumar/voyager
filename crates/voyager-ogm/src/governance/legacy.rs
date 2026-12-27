@@ -7,7 +7,8 @@
 //! counterpart. Items here can change or disappear in any release.
 
 use super::cypher::{
-    leading_tokens_are_known_read, procedure_is_destructive as cypher_proc_destructive,
+    ProcedureReadAllowlist, leading_tokens_are_known_read,
+    procedure_is_destructive as cypher_proc_destructive,
     procedure_is_mutating as cypher_proc_mutating, statement_calls_are_known_reads,
 };
 use super::dialect::{
@@ -65,6 +66,13 @@ pub fn ascii_ident_subwords(text: &str) -> impl Iterator<Item = &str> {
 #[must_use]
 pub fn decode_cypher_unicode_escapes(statement: &str) -> Option<String> {
     decode_cypher_escapes_impl(statement)
+}
+
+/// Returns the sorted upper-cased union of every keyword and name list used by
+/// the SQL and Cypher governance classifiers (workspace-internal test helper).
+#[must_use]
+pub fn duckdb_head_disallowed_keywords() -> Vec<String> {
+    super::report::duckdb_head_disallowed_keywords()
 }
 
 /// Classifies a raw statement's mutation footprint using dual-dialect lexical rules.
@@ -287,6 +295,19 @@ fn unrecognized_statement_info() -> StatementMutationInfo {
     }
 }
 
+fn procedure_allowlist_for_dialect(dialect: DialectConfig) -> ProcedureReadAllowlist {
+    if dialect == DialectConfig::CYPHER_NEO4J
+        || dialect == DialectConfig::CYPHER_MEMGRAPH
+        || dialect == DialectConfig::CYPHER_FALKORDB
+        || dialect == DialectConfig::CYPHER_RELATE
+        || dialect == DialectConfig::ISO_GQL
+    {
+        ProcedureReadAllowlist::Cypher
+    } else {
+        ProcedureReadAllowlist::None
+    }
+}
+
 fn classify_statement_governance_for_dialect(
     statement: &str,
     dialect: DialectConfig,
@@ -332,10 +353,16 @@ fn classify_tokens_governance_for_dialect(
         allow_entity_replace,
         ignored_anomaly_spans,
     );
+    let procedure_allowlist = procedure_allowlist_for_dialect(dialect);
     let mut recognized = (!reject_nested_block_comments || !saw_nested_block_comment)
         && !saw_lexical_anomaly
-        && leading_tokens_are_known_read(tokens, statement)
-        && statement_calls_are_known_reads(tokens, statement);
+        && leading_tokens_are_known_read(tokens, statement, procedure_allowlist)
+        && statement_calls_are_known_reads(
+            tokens,
+            statement,
+            procedure_allowlist,
+            dialect.dollar_quotes,
+        );
 
     if dialect.dollar_quotes {
         let age_bodies = age_cypher_body_spans(tokens, statement);

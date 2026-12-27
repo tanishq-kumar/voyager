@@ -1153,22 +1153,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
     }
 
-    /// Rejects recognized mutations client-side when the server product does not
-    /// positively enforce Bolt read mode.
+    /// Rejects client-side when the server product does not positively enforce
+    /// Bolt read mode: recognized mutations, destructive statements, and
+    /// statements the classifier cannot prove are reads fail closed.
     fn check_read_only_mutation(&self, query: &str, effective_ro: bool) -> Result<()> {
         if !effective_ro || !self.needs_client_read_only_check() {
             return Ok(());
         }
-        let mutations = voyager_ogm::governance::legacy::classify_statement_mutations(query);
-        if mutations.contains_mutation {
-            let clause = mutations.mutation_clause.unwrap_or("mutation");
+        use voyager_ogm::governance::{
+            GovernanceTarget, Strictness, classify_statement, evaluate_policy,
+        };
+        let target = if self.is_falkordb() {
+            GovernanceTarget::CypherFalkorDb
+        } else {
+            GovernanceTarget::CypherBoltAmbiguous
+        };
+        let mut verdict = classify_statement(query, target);
+        let dual = classify_statement(query, GovernanceTarget::Unknown);
+        verdict.merge_flag_only_verdict(&dual);
+        if let Err(refusal) = evaluate_policy(
+            &verdict,
+            Strictness::ReadOnly {
+                server_enforced: false,
+            },
+        ) {
+            let clause = refusal
+                .clause
+                .or(verdict.destructive_clause)
+                .or(verdict.mutation_clause)
+                .or(verdict.read_only_disallowed)
+                .unwrap_or("statement");
             let message = if self.is_falkordb() {
                 format!(
-                    "FalkorDB over Bolt ignores Bolt read mode; mutating query ({clause}) is refused on a read-only connection"
+                    "FalkorDB over Bolt ignores Bolt read mode; query ({clause}) cannot be proven read-only and is refused on a read-only connection"
                 )
             } else {
                 format!(
-                    "read-only connection could not confirm server-enforced read mode; mutating query ({clause}) is refused client-side"
+                    "read-only connection could not confirm server-enforced read mode; query ({clause}) cannot be proven read-only and is refused client-side"
                 )
             };
             return Err(NetError::ReadOnlyViolation(message));

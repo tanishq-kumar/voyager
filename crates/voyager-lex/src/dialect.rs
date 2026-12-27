@@ -13,8 +13,9 @@ pub enum WhitespaceMode {
     ///
     /// Matches FalkorDB.
     AsciiBasic,
-    /// Unicode `White_Space` according to `char::is_whitespace`: `\t` through `\r`,
-    /// `' '`, `\u{00A0}`, `\u{1680}`, `\u{2000}`–`\u{200A}`, `\u{2028}`, `\u{2029}`,
+    /// Unicode `White_Space` according to `char::is_whitespace` plus ASCII
+    /// `U+001C`–`U+001F`: `\t` through `\r`, `' '`, `\u{001C}`–`\u{001F}`,
+    /// `\u{00A0}`, `\u{1680}`, `\u{2000}`–`\u{200A}`, `\u{2028}`, `\u{2029}`,
     /// `\u{202F}`, `\u{205F}`, and `\u{3000}`.
     ///
     /// This is an approximation of Neo4j 5/25 and ISO GQL. Both versions treat
@@ -23,6 +24,19 @@ pub enum WhitespaceMode {
     /// and fails closed on 5.26 (the server rejects the input). Both directions
     /// are separators, never identifier bytes.
     Unicode,
+    /// Unicode `White_Space` according to `char::is_whitespace`, excluding the
+    /// ASCII separators `U+001C`–`U+001F`.
+    ///
+    /// Matches embedded Relate 1.0.1 (`tests/relate_whitespace_sweep.py`): it
+    /// accepts the 25 Unicode white-space characters including U+0085 and
+    /// rejects U+001C–U+001F and U+180E.
+    UnicodeNoControls,
+    /// Memgraph 3.14 openCypher whitespace: Unicode `White_Space` plus ASCII
+    /// `U+001C`–`U+001F` and U+180E, excluding U+0085 (NEL).
+    ///
+    /// Pinned by `tests/memgraph_whitespace_sweep.py` (U+000D is skipped there
+    /// because Memgraph crashes on a bare carriage return).
+    MemgraphUnicode,
     /// The DuckDB whitespace set: `' '`, `\t`, `\v`, `\f`, `\u{00A0}`,
     /// `\u{2000}`–`\u{200B}`, `\u{202F}`, `\u{205F}`, `\u{2060}` (WORD JOINER),
     /// `\u{3000}`, and `\u{FEFF}`.
@@ -169,8 +183,17 @@ impl DialectConfig {
     /// Neo4j Cypher 25 (lexically identical to [`Self::CYPHER_NEO4J`]).
     pub const CYPHER_25: Self = Self::CYPHER_NEO4J;
 
-    /// Memgraph openCypher dialect (openCypher defaults; bare `\r` and escape edges unverified live).
-    pub const CYPHER_MEMGRAPH: Self = Self::CYPHER_NEO4J;
+    /// Memgraph 3.14 openCypher dialect (whitespace pinned by the live sweep).
+    pub const CYPHER_MEMGRAPH: Self = Self {
+        whitespace_mode: WhitespaceMode::MemgraphUnicode,
+        ..Self::CYPHER_NEO4J
+    };
+
+    /// Embedded Relate openCypher dialect (whitespace/comments/quotes pinned by the embedded sweep).
+    pub const CYPHER_RELATE: Self = Self {
+        whitespace_mode: WhitespaceMode::UnicodeNoControls,
+        ..Self::CYPHER_NEO4J
+    };
 
     /// FalkorDB openCypher dialect (`//` ignores bare `\r`, no backtick escaping, basic ASCII whitespace).
     pub const CYPHER_FALKORDB: Self = Self {

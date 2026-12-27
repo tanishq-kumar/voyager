@@ -178,7 +178,7 @@ test-relate:
 
 # Run the differential statement-classification harness across Rust, CLI, driver, and Python surfaces
 governance-diff *args:
-    uv run --no-sync python scripts/diff_governance_verdicts.py compare {{args}}
+    uv run --no-sync python scripts/diff_governance_verdicts.py compare --expected-deltas test_data/governance_corpus/expected_deltas.json {{args}}
 
 # Run TypeScript SDK tests with bun test (skipped when the TypeScript package is not present)
 [unix]

@@ -1202,10 +1202,11 @@ def classify_statement_verdict(
     name (for example ``"unterminated_string"``), and ``offset`` is the byte
     offset of a ``"LexicalError"`` reason. ``copy_streaming`` is
     ``"from_stdin"``, ``"to_stdout"`` or ``None``. ``lexical_error`` is
-    ``(error_name, byte_offset)`` or ``None``; this release reports lexer errors
-    through ``reason`` and leaves it ``None``. ``class`` and ``reason`` are
-    reporting only: the flags and the enforcement functions keep their existing
-    verdicts.
+    ``(error_name, byte_offset)`` when lexing failed and ``None`` otherwise;
+    the same error is reported through ``reason``. ``class`` and ``reason``
+    describe the statement classification, and ``evaluate_policy`` and the
+    enforcement functions decide from the computed decision class of that same
+    classification.
     """
     ...
 

@@ -4,7 +4,7 @@ use super::safety_net::{ascii_ident_subwords, is_destructive_clause_word};
 use voyager_lex::{Token, TokenKind};
 
 /// Procedure-name prefixes known to write to the graph or schema.
-const MUTATING_PROCEDURE_PREFIXES: &[&str] = &[
+pub(crate) const MUTATING_PROCEDURE_PREFIXES: &[&str] = &[
     "apoc.create.",
     "apoc.merge.",
     "apoc.refactor.",
@@ -42,7 +42,7 @@ const MUTATING_PROCEDURE_PREFIXES: &[&str] = &[
 ];
 
 /// Procedure-name prefixes treated as destructive for protected sessions.
-const DESTRUCTIVE_PROCEDURE_PREFIXES: &[&str] = &[
+pub(crate) const DESTRUCTIVE_PROCEDURE_PREFIXES: &[&str] = &[
     "apoc.periodic.commit",
     "apoc.periodic.countdown",
     "apoc.periodic.iterate",
@@ -67,6 +67,14 @@ fn procedure_last_segment(full: &str) -> &str {
     full.rsplit('.').next().unwrap_or(full)
 }
 
+pub(crate) const MUTATING_PROCEDURE_VERBS: &[&str] = &[
+    "write", "mutate", "create", "update", "insert", "delete", "detach", "drop", "remove", "purge",
+    "merge", "set",
+];
+
+pub(crate) const DESTRUCTIVE_PROCEDURE_VERBS: &[&str] =
+    &["delete", "detach", "drop", "remove", "purge"];
+
 /// Returns `true` when a procedure call is known to mutate graph data or schema.
 pub(crate) fn procedure_is_mutating(namespace: Option<&str>, procedure: &str) -> bool {
     let full = procedure_full_name(namespace, procedure).to_ascii_lowercase();
@@ -80,18 +88,9 @@ pub(crate) fn procedure_is_mutating(namespace: Option<&str>, procedure: &str) ->
         return true;
     }
     let last = procedure_last_segment(&full);
-    last.starts_with("write")
-        || last.starts_with("mutate")
-        || last.starts_with("create")
-        || last.starts_with("update")
-        || last.starts_with("insert")
-        || last.starts_with("delete")
-        || last.starts_with("detach")
-        || last.starts_with("drop")
-        || last.starts_with("remove")
-        || last.starts_with("purge")
-        || last.starts_with("merge")
-        || last.starts_with("set")
+    MUTATING_PROCEDURE_VERBS
+        .iter()
+        .any(|verb| last.starts_with(verb))
 }
 
 /// Returns `true` when a procedure call is known to destroy data or schema.
@@ -105,21 +104,19 @@ pub(crate) fn procedure_is_destructive(namespace: Option<&str>, procedure: &str)
     }
     let last = procedure_last_segment(&full);
     full.contains(".drop")
-        || last.starts_with("delete")
-        || last.starts_with("detach")
-        || last.starts_with("drop")
-        || last.starts_with("remove")
-        || last.starts_with("purge")
+        || DESTRUCTIVE_PROCEDURE_VERBS
+            .iter()
+            .any(|verb| last.starts_with(verb))
 }
 
 /// Statement-leading keywords that are known to start a read-only query.
 pub(crate) const READ_STATEMENT_KEYWORDS: &[&str] = &[
-    "MATCH", "OPTIONAL", "UNWIND", "RETURN", "WITH", "SELECT", "VALUES", "SHOW", "EXPLAIN",
-    "TABLE", "USE", "LET", "FILTER", "FOR", "INSERT",
+    "MATCH", "OPTIONAL", "UNWIND", "RETURN", "WITH", "SELECT", "VALUES", "SHOW", "TABLE", "USE",
+    "LET", "FILTER", "FOR", "INSERT",
 ];
 
 /// Exact procedure names that are known to read data or schema without writing it.
-const READ_ONLY_PROCEDURES: &[&str] = &[
+pub(crate) const READ_ONLY_PROCEDURES: &[&str] = &[
     "db.awaitIndex",
     "db.awaitIndexes",
     "db.constraints",
@@ -157,8 +154,19 @@ const READ_ONLY_PROCEDURES: &[&str] = &[
     "vector_search.search",
 ];
 
+/// FalkorDB-specific read-only procedure names, allowed only on FalkorDB targets.
+pub(crate) const FALKOR_READ_ONLY_PROCEDURES: &[&str] = &[
+    "db.meta.stats",
+    "algo.BFS",
+    "algo.SPpaths",
+    "algo.SSPaths",
+    "algo.WCC",
+    "algo.betweenness",
+    "algo.pageRank",
+];
+
 /// Procedure-name prefixes whose calls are known not to write graph data or schema.
-const READ_ONLY_PROCEDURE_PREFIXES: &[&str] = &[
+pub(crate) const READ_ONLY_PROCEDURE_PREFIXES: &[&str] = &[
     "apoc.meta",
     "apoc.help",
     "apoc.version",
@@ -172,7 +180,41 @@ const READ_ONLY_PROCEDURE_PREFIXES: &[&str] = &[
     "apoc.algo",
 ];
 
-pub(crate) fn procedure_is_known_read(procedure: &str) -> bool {
+/// Which read-only procedure allowlist applies to a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcedureReadAllowlist {
+    /// SQL targets and Apache AGE `cypher()` bodies: no procedure name is
+    /// known read-only (DuckDB keeps its own read-statement allowlist).
+    None,
+    /// Cypher engine targets (Neo4j, Memgraph, Relate, ISO GQL, Bolt-ambiguous).
+    Cypher,
+    /// FalkorDB, allowing the shared Cypher list plus FalkorDB algorithm and
+    /// metadata procedures.
+    CypherFalkor,
+}
+
+impl ProcedureReadAllowlist {
+    pub(crate) const fn for_cypher_target(allow_falkor: bool) -> Self {
+        if allow_falkor {
+            Self::CypherFalkor
+        } else {
+            Self::Cypher
+        }
+    }
+
+    const fn allows_cypher(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    const fn allows_falkor(self) -> bool {
+        matches!(self, Self::CypherFalkor)
+    }
+}
+
+pub(crate) fn procedure_is_known_read(procedure: &str, allowlist: ProcedureReadAllowlist) -> bool {
+    if !allowlist.allows_cypher() {
+        return false;
+    }
     let full = procedure.to_ascii_lowercase();
     if full.is_empty()
         || procedure_is_mutating(None, &full)
@@ -183,6 +225,10 @@ pub(crate) fn procedure_is_known_read(procedure: &str) -> bool {
     if READ_ONLY_PROCEDURES
         .iter()
         .any(|name| full.eq_ignore_ascii_case(name))
+        || (allowlist.allows_falkor()
+            && FALKOR_READ_ONLY_PROCEDURES
+                .iter()
+                .any(|name| full.eq_ignore_ascii_case(name)))
     {
         return true;
     }
@@ -197,7 +243,7 @@ pub(crate) fn procedure_is_known_read(procedure: &str) -> bool {
     })
 }
 
-fn unquote_backtick_ident(raw: &str) -> Option<String> {
+pub(crate) fn unquote_backtick_ident(raw: &str) -> Option<String> {
     let inner = raw.strip_prefix('`')?.strip_suffix('`')?;
     if inner.contains("``") {
         Some(inner.replace("``", "`"))
@@ -206,23 +252,11 @@ fn unquote_backtick_ident(raw: &str) -> Option<String> {
     }
 }
 
-/// Clause keywords that can never name a procedure after `CALL`.
-const PROCEDURE_CLAUSE_KEYWORDS: &[&str] = &[
-    "ALTER", "AS", "CALL", "CREATE", "DELETE", "DETACH", "DROP", "FINISH", "FOREACH", "INSERT",
-    "LIMIT", "LOAD", "MATCH", "MERGE", "OPTIONAL", "ORDER", "REMOVE", "RETURN", "SET", "SHOW",
-    "SKIP", "TRUNCATE", "UNION", "UNWIND", "UPDATE", "UPSERT", "USE", "WHERE", "WITH", "YIELD",
-];
-
-pub(crate) fn is_procedure_clause_keyword(word: &str) -> bool {
-    PROCEDURE_CLAUSE_KEYWORDS.contains(&word.to_ascii_uppercase().as_str())
-}
-
 pub(crate) fn parse_statement_procedure(
     tokens: &[Token],
     mut index: usize,
     src: &str,
 ) -> (String, usize) {
-    let clause_index = index;
     let mut name = String::new();
     while let Some(tok) = tokens.get(index) {
         let segment = match tok.kind {
@@ -238,10 +272,6 @@ pub(crate) fn parse_statement_procedure(
             }
             _ => break,
         };
-        if name.is_empty() && tok.kind == TokenKind::Ident && is_procedure_clause_keyword(&segment)
-        {
-            return (String::new(), clause_index);
-        }
         if !name.is_empty() {
             name.push('.');
         }
@@ -256,40 +286,43 @@ pub(crate) fn parse_statement_procedure(
     (name, index)
 }
 
+pub(crate) const SET_CLAUSE_TERMINATORS: &[&str] = &[
+    "MATCH",
+    "OPTIONAL",
+    "WHERE",
+    "WITH",
+    "RETURN",
+    "UNWIND",
+    "CREATE",
+    "MERGE",
+    "ON",
+    "SET",
+    "DELETE",
+    "DETACH",
+    "REMOVE",
+    "CALL",
+    "FOREACH",
+    "UNION",
+    "YIELD",
+    "ORDER",
+    "SKIP",
+    "LIMIT",
+    "LOAD",
+    "FINISH",
+    "USE",
+    "LET",
+    "FILTER",
+    "FOR",
+    "FROM",
+    "INTO",
+    "VALUES",
+    "RETURNING",
+];
+
 fn is_set_clause_terminator(word: &str) -> bool {
-    const TERMINATORS: &[&str] = &[
-        "MATCH",
-        "OPTIONAL",
-        "WHERE",
-        "WITH",
-        "RETURN",
-        "UNWIND",
-        "CREATE",
-        "MERGE",
-        "ON",
-        "SET",
-        "DELETE",
-        "DETACH",
-        "REMOVE",
-        "CALL",
-        "FOREACH",
-        "UNION",
-        "YIELD",
-        "ORDER",
-        "SKIP",
-        "LIMIT",
-        "LOAD",
-        "FINISH",
-        "USE",
-        "LET",
-        "FILTER",
-        "FOR",
-        "FROM",
-        "INTO",
-        "VALUES",
-        "RETURNING",
-    ];
-    TERMINATORS.iter().any(|kw| word.eq_ignore_ascii_case(kw))
+    SET_CLAUSE_TERMINATORS
+        .iter()
+        .any(|kw| word.eq_ignore_ascii_case(kw))
 }
 
 fn ident_is_dollar_continuation(tokens: &[Token], index: usize) -> bool {
@@ -600,8 +633,7 @@ pub(crate) fn scan_set_clause_destructive(
                     && bracket == 0
                     && brace == 0
                     && is_set_clause_terminator(tokens[index].text(src))
-                    && !(tokens[index].text(src).eq_ignore_ascii_case("CALL")
-                        && set_word_is_assignment_target(tokens, index + 1)) =>
+                    && !set_terminator_is_part_of_item(tokens, index, item_start) =>
             {
                 if set_item_is_destructive(&tokens[item_start..index], src, allow_entity_replace) {
                     destructive = true;
@@ -623,8 +655,47 @@ pub(crate) fn scan_set_clause_destructive(
 fn set_word_is_assignment_target(tokens: &[Token], index: usize) -> bool {
     matches!(
         tokens.get(index).map(|t| t.kind),
-        Some(TokenKind::Dot | TokenKind::Eq | TokenKind::PlusEq)
+        Some(TokenKind::Dot | TokenKind::Eq | TokenKind::PlusEq | TokenKind::Colon)
     )
+}
+
+/// Returns `true` when a keyword that normally terminates `SET` is part of the
+/// current assignment instead: a property/label name after `.` or `:`, an
+/// assignment target before `.`, `=`, `+=` or `:`, or the first token of a
+/// right-hand side whose `=`/`+=` has no value tokens yet.
+fn set_terminator_is_part_of_item(tokens: &[Token], index: usize, item_start: usize) -> bool {
+    if matches!(
+        index
+            .checked_sub(1)
+            .and_then(|prev| tokens.get(prev))
+            .map(|t| t.kind),
+        Some(TokenKind::Dot | TokenKind::Colon)
+    ) {
+        return true;
+    }
+    if set_word_is_assignment_target(tokens, index + 1) {
+        return true;
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut assignment_at: Option<usize> = None;
+    for (offset, tok) in tokens[item_start..index].iter().enumerate() {
+        match tok.kind {
+            TokenKind::LParen => paren += 1,
+            TokenKind::RParen => paren = paren.saturating_sub(1),
+            TokenKind::LBracket => bracket += 1,
+            TokenKind::RBracket => bracket = bracket.saturating_sub(1),
+            TokenKind::LBrace => brace += 1,
+            TokenKind::RBrace => brace = brace.saturating_sub(1),
+            TokenKind::Eq | TokenKind::PlusEq if paren == 0 && bracket == 0 && brace == 0 => {
+                assignment_at = Some(item_start + offset);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assignment_at.is_some_and(|at| at + 1 == index)
 }
 
 pub(crate) fn skip_balanced_token_delimiters(
@@ -653,62 +724,334 @@ pub(crate) fn skip_balanced_token_delimiters(
     None
 }
 
-pub(crate) fn statement_calls_are_known_reads(tokens: &[Token], src: &str) -> bool {
+/// Role of a `CALL` token, decided by what follows it and whether it is a
+/// property or alias name after `.` or `AS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StatementCallRole {
+    /// The token names a variable, property, label, alias or function.
+    Identifier,
+    /// A `CALL { ... }` or `CALL (vars) { ... }` subquery body.
+    Subquery {
+        body_start: usize,
+        body_end: usize,
+        after: usize,
+    },
+    /// A procedure call and the position after its qualified name.
+    Procedure { procedure: String, after: usize },
+    /// A call shape that cannot be resolved; callers fail closed.
+    Ambiguous,
+}
+
+fn call_brace_is_map_projection(tokens: &[Token], brace_index: usize) -> bool {
+    let Some(first) = tokens.get(brace_index + 1) else {
+        return true;
+    };
+    match first.kind {
+        TokenKind::Dot | TokenKind::RBrace => true,
+        TokenKind::Ident | TokenKind::QuotedIdent => tokens
+            .get(brace_index + 2)
+            .is_some_and(|next| next.kind == TokenKind::Colon),
+        _ => false,
+    }
+}
+
+pub(crate) const CALL_IDENTIFIER_KEYWORDS: &[&str] = &[
+    "AND",
+    "OR",
+    "XOR",
+    "NOT",
+    "IN",
+    "IS",
+    "AS",
+    "STARTS",
+    "ENDS",
+    "CONTAINS",
+    "ASC",
+    "DESC",
+    "ASCENDING",
+    "DESCENDING",
+];
+
+fn call_keyword_is_identifier(word: &str) -> bool {
+    CALL_IDENTIFIER_KEYWORDS
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+pub(crate) const CALL_EXPRESSION_WORDS: &[&str] = &[
+    "AS", "WITH", "RETURN", "WHERE", "AND", "OR", "XOR", "NOT", "IN", "IS", "UNWIND", "BY", "WHEN",
+    "THEN", "ELSE", "CASE", "SET", "SKIP", "LIMIT",
+];
+
+pub(crate) const CALL_EXPRESSION_PREFIXES: &[&str] = &[
+    "SELECT", "WHERE", "AND", "OR", "NOT", "HAVING", "BY", "CASE", "WHEN", "THEN", "ELSE",
+    "RETURN", "WITH", "UNWIND", "YIELD", "ORDER", "LIMIT", "SKIP", "USING", "ON", "DISTINCT",
+    "FROM", "IN", "IS", "LIKE", "BETWEEN", "AS",
+];
+
+fn call_preceded_by_identifier_context(
+    tokens: &[Token],
+    call_index: usize,
+    src: &str,
+    sql_keywords: bool,
+) -> bool {
+    let Some(prev) = call_index.checked_sub(1).and_then(|i| tokens.get(i)) else {
+        return false;
+    };
+    match prev.kind {
+        TokenKind::Dot
+        | TokenKind::DotDot
+        | TokenKind::Colon
+        | TokenKind::ColonColon
+        | TokenKind::ColonEq
+        | TokenKind::Comma
+        | TokenKind::LParen
+        | TokenKind::LBracket
+        | TokenKind::Eq
+        | TokenKind::EqTilde
+        | TokenKind::Plus
+        | TokenKind::PlusEq
+        | TokenKind::Minus
+        | TokenKind::Star
+        | TokenKind::Slash
+        | TokenKind::Percent
+        | TokenKind::Caret
+        | TokenKind::PipePipe
+        | TokenKind::Amp
+        | TokenKind::AmpAmp
+        | TokenKind::Bang
+        | TokenKind::BangEq
+        | TokenKind::Lt
+        | TokenKind::LtEq
+        | TokenKind::LtGt
+        | TokenKind::Gt
+        | TokenKind::GtEq
+        | TokenKind::Tilde
+        | TokenKind::Question => true,
+        TokenKind::Pipe => sql_keywords,
+        TokenKind::Ident => CALL_EXPRESSION_WORDS
+            .iter()
+            .any(|word| prev.text(src).eq_ignore_ascii_case(word)),
+        _ => false,
+    }
+}
+
+fn call_preceded_by_expression_word(tokens: &[Token], call_index: usize, src: &str) -> bool {
+    let Some(prev) = call_index.checked_sub(1).and_then(|i| tokens.get(i)) else {
+        return false;
+    };
+    if prev.kind != TokenKind::Ident {
+        return false;
+    }
+    CALL_EXPRESSION_PREFIXES
+        .iter()
+        .any(|keyword| prev.text(src).eq_ignore_ascii_case(keyword))
+}
+
+fn call_token_cannot_start_name(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::Comma
+            | TokenKind::Colon
+            | TokenKind::ColonColon
+            | TokenKind::ColonEq
+            | TokenKind::Semicolon
+            | TokenKind::Dot
+            | TokenKind::DotDot
+            | TokenKind::Eq
+            | TokenKind::EqTilde
+            | TokenKind::Plus
+            | TokenKind::PlusEq
+            | TokenKind::Minus
+            | TokenKind::ArrowRight
+            | TokenKind::ArrowLeft
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Caret
+            | TokenKind::Pipe
+            | TokenKind::PipePipe
+            | TokenKind::Amp
+            | TokenKind::AmpAmp
+            | TokenKind::Bang
+            | TokenKind::BangEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::LtGt
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::Tilde
+            | TokenKind::Question
+            | TokenKind::At
+            | TokenKind::Dollar
+    )
+}
+
+/// Classifies the token at `call_index` as an identifier, a subquery, a
+/// procedure call, or an ambiguous shape that must fail closed.
+pub(crate) fn statement_call_role(
+    tokens: &[Token],
+    call_index: usize,
+    src: &str,
+    sql_keywords: bool,
+) -> StatementCallRole {
+    let Some(call_tok) = tokens.get(call_index) else {
+        return StatementCallRole::Identifier;
+    };
+    if call_tok.kind != TokenKind::Ident || !call_tok.text(src).eq_ignore_ascii_case("CALL") {
+        return StatementCallRole::Identifier;
+    }
+    if call_preceded_by_identifier_context(tokens, call_index, src, sql_keywords) {
+        return StatementCallRole::Identifier;
+    }
+    let next_index = call_index + 1;
+    let Some(next) = tokens.get(next_index) else {
+        return StatementCallRole::Identifier;
+    };
+    match next.kind {
+        TokenKind::LBrace => {
+            match skip_balanced_token_delimiters(
+                tokens,
+                next_index,
+                TokenKind::LBrace,
+                TokenKind::RBrace,
+            ) {
+                Some(_) if call_brace_is_map_projection(tokens, next_index) => {
+                    StatementCallRole::Identifier
+                }
+                Some(after) => StatementCallRole::Subquery {
+                    body_start: next_index + 1,
+                    body_end: after - 1,
+                    after,
+                },
+                None => StatementCallRole::Ambiguous,
+            }
+        }
+        TokenKind::LParen => {
+            let Some(after_paren) = skip_balanced_token_delimiters(
+                tokens,
+                next_index,
+                TokenKind::LParen,
+                TokenKind::RParen,
+            ) else {
+                return StatementCallRole::Ambiguous;
+            };
+            if tokens.get(after_paren).map(|t| t.kind) == Some(TokenKind::LBrace) {
+                match skip_balanced_token_delimiters(
+                    tokens,
+                    after_paren,
+                    TokenKind::LBrace,
+                    TokenKind::RBrace,
+                ) {
+                    Some(after) => StatementCallRole::Subquery {
+                        body_start: after_paren + 1,
+                        body_end: after - 1,
+                        after,
+                    },
+                    None => StatementCallRole::Ambiguous,
+                }
+            } else {
+                StatementCallRole::Identifier
+            }
+        }
+        TokenKind::Ident | TokenKind::QuotedIdent => {
+            let next_after = tokens.get(next_index + 1).map(|t| t.kind);
+            let followed_by_call = matches!(next_after, Some(TokenKind::Dot | TokenKind::LParen));
+            if next.kind == TokenKind::Ident
+                && call_keyword_is_identifier(next.text(src))
+                && (sql_keywords || !followed_by_call)
+            {
+                return StatementCallRole::Identifier;
+            }
+            if followed_by_call {
+                let (procedure, after) = parse_statement_procedure(tokens, next_index, src);
+                if procedure.is_empty() {
+                    return StatementCallRole::Ambiguous;
+                }
+                return StatementCallRole::Procedure { procedure, after };
+            }
+            if next.kind == TokenKind::Ident
+                && call_preceded_by_expression_word(tokens, call_index, src)
+            {
+                return StatementCallRole::Identifier;
+            }
+            StatementCallRole::Ambiguous
+        }
+        kind if call_token_cannot_start_name(kind) => StatementCallRole::Identifier,
+        _ => StatementCallRole::Ambiguous,
+    }
+}
+
+/// Returns the first procedure name (or `CALL` for an ambiguous call or a
+/// subquery body whose leading token is not a known read) that is not a known
+/// read-only procedure.
+pub(crate) fn first_unrecognized_call(
+    tokens: &[Token],
+    src: &str,
+    allowlist: ProcedureReadAllowlist,
+    sql_keywords: bool,
+) -> Option<String> {
     let mut index = 0usize;
     while index < tokens.len() {
         let tok = tokens[index];
+        let call_index = index;
         index += 1;
         if tok.kind != TokenKind::Ident || !tok.text(src).eq_ignore_ascii_case("CALL") {
             continue;
         }
-        if let Some(next) = tokens.get(index) {
-            if next.kind == TokenKind::LBrace {
-                continue;
+        match statement_call_role(tokens, call_index, src, sql_keywords) {
+            StatementCallRole::Identifier => {}
+            StatementCallRole::Ambiguous => return Some("CALL".to_string()),
+            StatementCallRole::Subquery {
+                body_start,
+                body_end,
+                ..
+            } => {
+                let body = &tokens[body_start..body_end];
+                if !leading_tokens_are_known_read(body, src, allowlist)
+                    && (sql_keywords || !subquery_starts_with_write_clause(body, src))
+                {
+                    return Some("CALL".to_string());
+                }
             }
-            if next.kind == TokenKind::LParen
-                && let Some(after_paren) = skip_balanced_token_delimiters(
-                    tokens,
-                    index,
-                    TokenKind::LParen,
-                    TokenKind::RParen,
-                )
-                && tokens.get(after_paren).map(|t| t.kind) == Some(TokenKind::LBrace)
-            {
-                index = after_paren + 1;
-                continue;
+            StatementCallRole::Procedure { procedure, .. } => {
+                if !procedure_is_known_read(&procedure, allowlist) {
+                    return Some(procedure);
+                }
             }
         }
-        let (procedure, after) = parse_statement_procedure(tokens, index, src);
-        if procedure.is_empty() {
-            if tokens.get(index).is_some_and(|t| {
-                t.kind == TokenKind::QuotedIdent
-                    && tokens.get(index + 1).is_some_and(|n| {
-                        n.kind == TokenKind::LParen
-                            || (n.kind == TokenKind::Ident
-                                && n.text(src).eq_ignore_ascii_case("YIELD"))
-                    })
-            }) {
-                return false;
-            }
-            continue;
-        }
-        if !statement_procedure_call_follows(tokens, after, src) {
-            continue;
-        }
-        if !procedure_is_known_read(&procedure) {
-            return false;
-        }
-        index = after;
     }
-    true
+    None
 }
 
-fn statement_procedure_call_follows(tokens: &[Token], index: usize, src: &str) -> bool {
-    let Some(tok) = tokens.get(index) else {
-        return true;
+pub(crate) const SUBQUERY_WRITE_CLAUSES: &[&str] = &[
+    "CREATE", "MERGE", "SET", "REMOVE", "DELETE", "DETACH", "FOREACH", "LOAD", "UPDATE", "UPSERT",
+    "INSERT", "DROP", "ALTER",
+];
+
+fn subquery_starts_with_write_clause(tokens: &[Token], src: &str) -> bool {
+    let Some(tok) = tokens.first() else {
+        return false;
     };
-    matches!(tok.kind, TokenKind::LParen | TokenKind::Semicolon)
-        || (tok.kind == TokenKind::Ident && tok.text(src).eq_ignore_ascii_case("YIELD"))
+    if tok.kind != TokenKind::Ident {
+        return false;
+    }
+    let word = tok.text(src);
+    SUBQUERY_WRITE_CLAUSES
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+pub(crate) fn statement_calls_are_known_reads(
+    tokens: &[Token],
+    src: &str,
+    allowlist: ProcedureReadAllowlist,
+    sql_keywords: bool,
+) -> bool {
+    first_unrecognized_call(tokens, src, allowlist, sql_keywords).is_none()
 }
 
 pub(crate) fn parse_statement_detach_procedure(
@@ -727,50 +1070,6 @@ pub(crate) fn parse_statement_detach_procedure(
         }
     }
     Some(("DETACH".to_string(), index + 1))
-}
-
-pub(crate) fn statement_call_starts_clause(tokens: &[Token], index: usize, src: &str) -> bool {
-    let Some(tok) = tokens.get(index) else {
-        return false;
-    };
-    if tok.kind == TokenKind::LBrace {
-        return true;
-    }
-    if tok.kind == TokenKind::LParen {
-        let Some(after_paren) =
-            skip_balanced_token_delimiters(tokens, index, TokenKind::LParen, TokenKind::RParen)
-        else {
-            return false;
-        };
-        return tokens.get(after_paren).map(|t| t.kind) == Some(TokenKind::LBrace);
-    }
-    let (procedure, after) = parse_statement_procedure(tokens, index, src);
-    if procedure.is_empty() {
-        return false;
-    }
-    statement_standalone_call_ends(tokens, after, src)
-}
-
-fn statement_standalone_call_ends(tokens: &[Token], mut index: usize, src: &str) -> bool {
-    while let Some(tok) = tokens.get(index) {
-        if tok.kind == TokenKind::QuotedIdent
-            || tok.kind == TokenKind::Dollar
-            || is_string_literal_kind(tok.kind)
-        {
-            index += 1;
-            continue;
-        }
-        break;
-    }
-    let Some(tok) = tokens.get(index) else {
-        return true;
-    };
-    if matches!(tok.kind, TokenKind::LParen | TokenKind::Semicolon) {
-        return true;
-    }
-    tok.kind == TokenKind::Ident
-        && (tok.text(src).eq_ignore_ascii_case("YIELD")
-            || is_procedure_clause_keyword(tok.text(src)))
 }
 
 fn is_cypher_version_token(tokens: &[Token], index: usize, src: &str) -> bool {
@@ -795,7 +1094,11 @@ fn is_cypher_version_token(tokens: &[Token], index: usize, src: &str) -> bool {
     true
 }
 
-pub(crate) fn leading_tokens_are_known_read(tokens: &[Token], src: &str) -> bool {
+pub(crate) fn leading_tokens_are_known_read(
+    tokens: &[Token],
+    src: &str,
+    allowlist: ProcedureReadAllowlist,
+) -> bool {
     let mut index = 0usize;
     let mut expecting_leading = true;
     let mut consumed_prefix = false;
@@ -832,59 +1135,32 @@ pub(crate) fn leading_tokens_are_known_read(tokens: &[Token], src: &str) -> bool
                 saw_statement = true;
 
                 if word.eq_ignore_ascii_case("CALL") {
-                    if let Some(next) = tokens.get(index) {
-                        if next.kind == TokenKind::LBrace {
-                            let Some(after_brace) = skip_balanced_token_delimiters(
-                                tokens,
-                                index,
-                                TokenKind::LBrace,
-                                TokenKind::RBrace,
-                            ) else {
-                                return false;
-                            };
+                    match statement_call_role(tokens, index - 1, src, false) {
+                        StatementCallRole::Subquery {
+                            body_start,
+                            body_end,
+                            after,
+                        } => {
                             if !leading_tokens_are_known_read(
-                                &tokens[index + 1..after_brace - 1],
+                                &tokens[body_start..body_end],
                                 src,
+                                allowlist,
                             ) {
                                 return false;
                             }
-                            index = after_brace;
+                            index = after;
                             continue;
                         }
-                        if next.kind == TokenKind::LParen {
-                            let Some(after_paren) = skip_balanced_token_delimiters(
-                                tokens,
-                                index,
-                                TokenKind::LParen,
-                                TokenKind::RParen,
-                            ) else {
+                        StatementCallRole::Procedure { procedure, after } => {
+                            if !procedure_is_known_read(&procedure, allowlist) {
                                 return false;
-                            };
-                            if tokens.get(after_paren).map(|t| t.kind) == Some(TokenKind::LBrace) {
-                                let Some(after_brace) = skip_balanced_token_delimiters(
-                                    tokens,
-                                    after_paren,
-                                    TokenKind::LBrace,
-                                    TokenKind::RBrace,
-                                ) else {
-                                    return false;
-                                };
-                                if !leading_tokens_are_known_read(
-                                    &tokens[after_paren + 1..after_brace - 1],
-                                    src,
-                                ) {
-                                    return false;
-                                }
-                                index = after_brace;
-                                continue;
                             }
+                            index = after;
+                            continue;
+                        }
+                        StatementCallRole::Identifier | StatementCallRole::Ambiguous => {
                             return false;
                         }
-                    }
-                    let (procedure, next) = parse_statement_procedure(tokens, index, src);
-                    index = next;
-                    if !procedure_is_known_read(&procedure) {
-                        return false;
                     }
                 } else if !READ_STATEMENT_KEYWORDS
                     .iter()

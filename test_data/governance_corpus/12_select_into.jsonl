@@ -1,0 +1,3 @@
+{"id": "into-001", "suite": "12_select_into", "kind": "statement", "statement": "SELECT 1 INTO zz_govpr2_t", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
+{"id": "into-002", "suite": "12_select_into", "kind": "statement", "statement": "SELECT * INTO zz_govpr2_t FROM zz_govpr2_s", "targets": ["postgres_pgq", "age", "unknown"], "category": "read_query"}
+{"id": "into-003", "suite": "12_select_into", "kind": "statement", "statement": "SELECT 1 AS into_x FROM zz_govpr2_t", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}

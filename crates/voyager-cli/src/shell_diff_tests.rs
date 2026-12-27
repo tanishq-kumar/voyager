@@ -5,6 +5,9 @@ use crate::exec_cmd::{
     enforce_raw_governance,
 };
 use crate::governance_diff_tests::legacy_5cd7a72 as frozen_gov_5cd7a72;
+use crate::governance_diff_tests::{
+    ExpectedDeltas, FrozenDiffState, python_layer_b_keys, record_frozen_diff,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -813,6 +816,14 @@ struct CorpusEntry {
     id: String,
     kind: String,
     #[serde(default)]
+    targets: Vec<String>,
+    #[serde(default)]
+    surfaces: Option<Vec<String>>,
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    explain_analyze: bool,
+    #[serde(default)]
     statement: Option<String>,
     #[serde(default)]
     contains_mutation: Option<bool>,
@@ -830,7 +841,13 @@ fn corpus_files() -> Vec<PathBuf> {
     if let Ok(extra) = std::env::var("VOYAGER_EXTRA_CORPUS_DIR")
         && !extra.trim().is_empty()
     {
-        dirs.push(PathBuf::from(extra));
+        let extra = PathBuf::from(extra.trim());
+        assert!(
+            extra.is_dir(),
+            "VOYAGER_EXTRA_CORPUS_DIR does not exist or is not a directory: {}",
+            extra.display()
+        );
+        dirs.push(extra);
     }
     let mut files = Vec::new();
     for dir in dirs {
@@ -892,11 +909,67 @@ fn failure_code(res: &Result<(), Failure>) -> Option<voyager_ogm::ErrorCode> {
     res.as_ref().err().map(|f| f.error_code)
 }
 
+fn dialect_config_label(dialect: DialectConfig) -> &'static str {
+    if dialect == DialectConfig::SQL_POSTGRES {
+        "postgres_on"
+    } else if dialect == DialectConfig::SQL_POSTGRES_SCS_OFF {
+        "postgres_off"
+    } else if dialect == DialectConfig::sql_postgres_age(true) {
+        "age_on"
+    } else if dialect == DialectConfig::sql_postgres_age(false) {
+        "age_off"
+    } else if dialect == DialectConfig::SQL_DUCKDB {
+        "duckdb"
+    } else if dialect == DialectConfig::SQL_DUCKPGQ {
+        "duckpgq"
+    } else if dialect == DialectConfig::CYPHER_FALKORDB {
+        "falkordb"
+    } else if dialect == DialectConfig::ISO_GQL {
+        "iso_gql"
+    } else if dialect == DialectConfig::CYPHER_MEMGRAPH {
+        "memgraph"
+    } else if dialect == DialectConfig::CYPHER_NEO4J {
+        "cypher"
+    } else {
+        "other"
+    }
+}
+
+// Intentional differences from the frozen base shell preset selection:
+// product-first selection overrides a conflicting explicit dialect, and the
+// frozen Neo4j/Memgraph labels both collapse to `cypher`.
+const ALLOWED_SHELL_DIALECT_DIFFS: &[(&str, bool, &str, &str, &str)] = &[
+    ("bolt_plain", true, "Memgraph", "memgraph", "cypher"),
+    ("bolt_plain", false, "Memgraph", "memgraph", "cypher"),
+    ("bolt_cypher", true, "Memgraph", "memgraph", "cypher"),
+    ("bolt_cypher", false, "Memgraph", "memgraph", "cypher"),
+    ("bolt_memgraph", true, "none", "memgraph", "cypher"),
+    ("bolt_memgraph", true, "Memgraph", "memgraph", "cypher"),
+    ("bolt_memgraph", true, "Custom", "memgraph", "cypher"),
+    ("bolt_memgraph", true, "FalkorDB", "falkordb", "cypher"),
+    ("bolt_memgraph", false, "none", "memgraph", "cypher"),
+    ("bolt_memgraph", false, "Memgraph", "memgraph", "cypher"),
+    ("bolt_memgraph", false, "Custom", "memgraph", "cypher"),
+    ("bolt_memgraph", false, "FalkorDB", "falkordb", "cypher"),
+    ("bolt_falkordb", true, "Neo4j", "cypher", "falkordb"),
+    ("bolt_falkordb", true, "Memgraph", "memgraph", "falkordb"),
+    ("bolt_falkordb", false, "Neo4j", "cypher", "falkordb"),
+    ("bolt_falkordb", false, "Memgraph", "memgraph", "falkordb"),
+];
+
 #[test]
 fn shell_statement_count_and_governance_match_frozen_base_corpus() {
     let files = corpus_files();
     assert!(!files.is_empty());
     let mut checked = 0usize;
+    let mut state = FrozenDiffState {
+        observed_looser: std::collections::HashSet::new(),
+        observed_stricter: std::collections::HashSet::new(),
+        mismatches: Vec::new(),
+    };
+    let mut count_mismatches = Vec::new();
+    let mut python_keys = std::collections::HashSet::new();
+    let expected = ExpectedDeltas::load();
     let dialects = [
         (
             DialectConfig::CYPHER_NEO4J,
@@ -976,6 +1049,23 @@ fn shell_statement_count_and_governance_match_frozen_base_corpus() {
                 continue;
             }
             let entry: CorpusEntry = serde_json::from_str(trimmed).unwrap();
+            for key in python_layer_b_keys(
+                &entry.id,
+                &entry.kind,
+                &entry.targets,
+                entry.surfaces.as_ref(),
+                entry.dialect.as_deref(),
+                entry.explain_analyze,
+            ) {
+                python_keys.insert(key);
+            }
+            if entry
+                .surfaces
+                .as_ref()
+                .is_some_and(|surfaces| !surfaces.iter().any(|value| value == "cli_exec"))
+            {
+                continue;
+            }
             if entry.kind == "statement" {
                 let Some(stmt) = entry.statement.as_deref() else {
                     continue;
@@ -983,7 +1073,13 @@ fn shell_statement_count_and_governance_match_frozen_base_corpus() {
                 for (live_d, frozen_d) in dialects {
                     let live = statement_count(stmt, live_d);
                     let frozen = legacy_5cd7a72::statement_count(stmt, frozen_d);
-                    assert_eq!(live, frozen, "shell count mismatch for {}", entry.id);
+                    if live != frozen {
+                        count_mismatches.push(format!(
+                            "{}\t{}\tlivemut={live}\tfrozen={frozen}",
+                            entry.id,
+                            dialect_config_label(live_d)
+                        ));
+                    }
                     if live > 1 {
                         let err = multiple_statement_error(stmt, live);
                         assert_eq!(err.error_code, voyager_ogm::ErrorCode::ExecutionError);
@@ -994,11 +1090,14 @@ fn shell_statement_count_and_governance_match_frozen_base_corpus() {
                     let raw_res = enforce_raw_governance(conn, "shell", stmt);
                     let frozen_raw =
                         frozen_gov_5cd7a72::enforce_raw_governance(conn, "shell", stmt);
-                    assert_eq!(
+                    record_frozen_diff(
+                        "raw",
+                        &entry.id,
+                        name,
                         failure_code(&raw_res),
                         failure_code(&frozen_raw),
-                        "shell raw governance mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
                     let input = ResolvedInput {
                         statement: stmt.to_string(),
@@ -1008,11 +1107,14 @@ fn shell_statement_count_and_governance_match_frozen_base_corpus() {
                     let analyze_res = enforce_analyze_governance(conn, "shell", &input, true);
                     let frozen_analyze =
                         frozen_gov_5cd7a72::enforce_analyze_governance(conn, "shell", &input, true);
-                    assert_eq!(
+                    record_frozen_diff(
+                        "analyze",
+                        &entry.id,
+                        name,
                         failure_code(&analyze_res),
                         failure_code(&frozen_analyze),
-                        "shell analyze governance mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
                     checked += 1;
                 }
@@ -1034,26 +1136,76 @@ fn shell_statement_count_and_governance_match_frozen_base_corpus() {
                     let cur_comp = enforce_compiled_governance(conn, "shell", Some(&cq));
                     let frozen_comp =
                         frozen_gov_5cd7a72::enforce_compiled_governance(conn, "shell", Some(&cq));
-                    assert_eq!(
+                    record_frozen_diff(
+                        "compiled",
+                        &entry.id,
+                        name,
                         failure_code(&cur_comp),
                         failure_code(&frozen_comp),
-                        "shell compiled governance mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
                     let cur_an = enforce_analyze_governance(conn, "shell", &input, true);
                     let frozen_an =
                         frozen_gov_5cd7a72::enforce_analyze_governance(conn, "shell", &input, true);
-                    assert_eq!(
+                    record_frozen_diff(
+                        "compiled_analyze",
+                        &entry.id,
+                        name,
                         failure_code(&cur_an),
                         failure_code(&frozen_an),
-                        "shell compiled analyze mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
                     checked += 1;
                 }
             }
         }
     }
+    assert!(
+        count_mismatches.is_empty(),
+        "unexpected shell count diffs ({}):\n{}",
+        count_mismatches.len(),
+        count_mismatches.join("\n")
+    );
+    assert!(
+        state.mismatches.is_empty(),
+        "unexpected shell governance diffs ({}):\n{}",
+        state.mismatches.len(),
+        state.mismatches.join("\n")
+    );
+    let targets = [
+        "ro_neo4j",
+        "prot_neo4j",
+        "ro_falkor",
+        "prot_falkor",
+        "ro_pg",
+        "prot_pg",
+        "ro_age",
+        "prot_age",
+    ];
+    let stale: Vec<String> = expected
+        .stale_looser_keys(&state.observed_looser, "layer_b", &targets)
+        .into_iter()
+        .filter(|key| !python_keys.contains(key))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale shell looser keys never observed ({}):\n{}",
+        stale.len(),
+        stale.join("\n")
+    );
+    let stale_stricter: Vec<String> = expected
+        .stale_stricter_keys(&state.observed_stricter, "layer_b", &targets)
+        .into_iter()
+        .filter(|key| !python_keys.contains(key))
+        .collect();
+    assert!(
+        stale_stricter.is_empty(),
+        "stale shell stricter keys never observed ({}):\n{}",
+        stale_stricter.len(),
+        stale_stricter.join("\n")
+    );
     assert!(checked > 0);
 }
 
@@ -1124,6 +1276,7 @@ fn shell_dialect_scs_and_bolt_product_profile_match_frozen_base() {
         Some("Custom"),
     ];
     let mut checked = 0usize;
+    let mut dialect_mismatches = Vec::new();
     for (name, conn) in &conns {
         for scs in [true, false] {
             for product in products {
@@ -1135,15 +1288,37 @@ fn shell_dialect_scs_and_bolt_product_profile_match_frozen_base() {
                     product,
                     scs,
                 );
-                assert_eq!(
-                    live,
-                    frozen_shell_dialect_config(frozen),
-                    "shell dialect mismatch for {name} (scs={scs}, product={product:?})"
-                );
+                let frozen_cfg = frozen_shell_dialect_config(frozen);
+                if live != frozen_cfg {
+                    let product_label = product.unwrap_or("none");
+                    let live_label = dialect_config_label(live);
+                    let frozen_label = dialect_config_label(frozen_cfg);
+                    let allowed =
+                        ALLOWED_SHELL_DIALECT_DIFFS
+                            .iter()
+                            .any(|&(n, s, p, live_e, frozen_e)| {
+                                n == *name
+                                    && s == scs
+                                    && p == product_label
+                                    && live_e == live_label
+                                    && frozen_e == frozen_label
+                            });
+                    if !allowed {
+                        dialect_mismatches.push(format!(
+                            "{name}\tscs={scs}\tproduct={product_label}\tlive={live_label}\tfrozen={frozen_label}"
+                        ));
+                    }
+                }
                 checked += 1;
             }
         }
     }
+    assert!(
+        dialect_mismatches.is_empty(),
+        "unexpected shell dialect diffs ({}):\n{}",
+        dialect_mismatches.len(),
+        dialect_mismatches.join("\n")
+    );
     // Base 5cd7a72 maps `duck_pgq`/`duckpgq` to SQL_DUCKPGQ and other DuckDb
     // dialect strings to SQL_DUCKDB; the frozen copy keeps that arm distinct.
     for (dialect, expected) in [
@@ -1169,14 +1344,66 @@ fn shell_dialect_scs_and_bolt_product_profile_match_frozen_base() {
                     "frozen DuckDb arm mismatch for {dialect:?}"
                 );
                 let conn = make_shell_conn_with_dialect("duckdb://", dialect, false, true);
-                assert_eq!(
-                    shell_dialect(&conn, product, scs),
-                    frozen_shell_dialect_config(frozen),
-                    "live DuckDb arm mismatch for {dialect:?} (scs={scs}, product={product:?})"
-                );
+                let live = shell_dialect(&conn, product, scs);
+                let frozen_cfg = frozen_shell_dialect_config(frozen);
+                if live != frozen_cfg {
+                    let product_label = product.unwrap_or("none");
+                    let live_label = dialect_config_label(live);
+                    let frozen_label = dialect_config_label(frozen_cfg);
+                    let allowed =
+                        ALLOWED_SHELL_DIALECT_DIFFS
+                            .iter()
+                            .any(|&(n, s, p, live_e, frozen_e)| {
+                                n == "duckdb_arm"
+                                    && s == scs
+                                    && p == product_label
+                                    && live_e == live_label
+                                    && frozen_e == frozen_label
+                            });
+                    assert!(
+                        allowed,
+                        "unexpected live DuckDb arm mismatch for {dialect:?} (scs={scs}, product={product:?}): live={live_label}, frozen={frozen_label}"
+                    );
+                }
                 checked += 1;
             }
         }
     }
     assert!(checked > 0);
+}
+
+#[test]
+fn shell_dialect_prefers_confirmed_product_over_explicit_dialect() {
+    let memgraph =
+        make_shell_conn_with_dialect("bolt://127.0.0.1:1", Some("memgraph"), false, true);
+    assert_eq!(
+        shell_dialect(&memgraph, Some("FalkorDB/4.14.0"), true),
+        DialectConfig::CYPHER_FALKORDB
+    );
+    assert_eq!(
+        shell_dialect(&memgraph, Some("Neo4j/5.26.0"), true),
+        DialectConfig::CYPHER_NEO4J
+    );
+    assert_eq!(
+        shell_dialect(&memgraph, Some("Memgraph/3.14.0"), true),
+        DialectConfig::CYPHER_MEMGRAPH
+    );
+    assert_eq!(
+        shell_dialect(&memgraph, None, true),
+        DialectConfig::CYPHER_MEMGRAPH
+    );
+    assert_eq!(
+        shell_dialect(&memgraph, Some("CustomBolt/1.0"), true),
+        DialectConfig::CYPHER_MEMGRAPH
+    );
+    let iso = make_shell_conn_with_dialect("bolt://127.0.0.1:1", Some("iso_gql"), false, true);
+    assert_eq!(
+        shell_dialect(&iso, Some("Neo4j/5.26.0"), true),
+        DialectConfig::CYPHER_NEO4J
+    );
+    assert_eq!(
+        shell_dialect(&iso, Some("FalkorDB/4.14.0"), true),
+        DialectConfig::CYPHER_FALKORDB
+    );
+    assert_eq!(shell_dialect(&iso, None, true), DialectConfig::ISO_GQL);
 }

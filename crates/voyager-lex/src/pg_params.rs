@@ -523,6 +523,28 @@ fn unicode_quoted_ident_body(raw: &str) -> Option<&str> {
     rest.strip_prefix('"')?.strip_suffix('"')
 }
 
+/// Decodes a quoted identifier at `index`, including PostgreSQL `U&"..."`
+/// escapes with an optional following `UESCAPE` clause and `\+XXXXXX`
+/// escapes, and returns the decoded name and the number of tokens consumed.
+///
+/// Non-`U&` quoted identifiers are returned with doubled quotes collapsed.
+#[must_use]
+pub fn decode_quoted_ident(tokens: &[Token], index: usize, src: &str) -> Option<(String, usize)> {
+    let tok = *tokens.get(index)?;
+    if tok.kind != TokenKind::QuotedIdent {
+        return None;
+    }
+    let raw = tok.text(src);
+    if let Some(body) = unicode_quoted_ident_body(raw) {
+        let escape = following_unicode_escape_char(tokens, index + 1, src);
+        let consumed = 1 + uescape_clause_len(tokens, index + 1, src);
+        Some((decode_unicode_escaped(body, escape), consumed))
+    } else {
+        let body = raw.strip_prefix('"')?.strip_suffix('"')?;
+        Some((body.replace("\"\"", "\""), 1))
+    }
+}
+
 fn matches_cypher_call_name(
     tokens: &[Token],
     index: usize,

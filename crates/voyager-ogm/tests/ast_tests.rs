@@ -1211,7 +1211,7 @@ fn test_governance_allows_listed_read_procedures() {
         "CALL apoc.path.expand(n, 'KNOWS>', '', 1, 2)",
         "CALL apoc.algo.dijkstra(n, m, 'KNOWS', 'w')",
     ] {
-        let info = classify_statement_governance(statement);
+        let info = classify_statement_governance_for_syntax(statement, GovernanceSyntax::Cypher);
         assert!(info.recognized, "{statement} must be recognized as a read");
         assert!(
             !info.contains_destructive_mutation,
@@ -1458,7 +1458,7 @@ fn test_governance_allows_new_read_forms_and_blocks_destructive_inside_each() {
         "CALL db.idx.fulltext.queryNodes('idx', 'q') YIELD node RETURN node",
         "CALL db.idx.vector.queryNodes('idx', 5, [0.1]) YIELD node RETURN node",
     ] {
-        let info = classify_statement_governance(allowed);
+        let info = classify_statement_governance_for_syntax(allowed, GovernanceSyntax::Cypher);
         assert!(info.recognized, "{allowed} must be recognized: {info:?}");
         assert!(
             !info.contains_destructive_mutation,
@@ -2506,7 +2506,7 @@ fn test_governance_procedure_clauses_unchanged_by_identifier_named_call() {
         "CALL { MATCH (n) RETURN n } RETURN n",
         "MATCH (n) CALL (n) { MATCH (n) RETURN n } RETURN n",
     ] {
-        let info = classify_statement_governance(statement);
+        let info = classify_statement_governance_for_syntax(statement, GovernanceSyntax::Cypher);
         assert!(
             info.recognized,
             "{statement} must stay recognized as a read: {info:?}"

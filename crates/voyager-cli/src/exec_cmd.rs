@@ -21,8 +21,9 @@ use voyager_drivers::{
 };
 use voyager_ogm::CompiledQuery;
 use voyager_ogm::ast::{ExecutionMode, LiteralValue};
-use voyager_ogm::governance::legacy::classify_statement_mutations;
-use voyager_ogm::governance::{GovernanceTarget, classify_statement};
+use voyager_ogm::governance::{
+    CopyStreamingKind, GovernanceTarget, Strictness, classify_statement, evaluate_policy,
+};
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::spec::SpecCompileOptions;
 
@@ -377,6 +378,32 @@ fn is_connect_handshake_timeout(error: &voyager_drivers::NetError) -> bool {
     )
 }
 
+async fn server_info_with_retry(
+    client: &NativeClient,
+) -> Result<ServerInfo, voyager_drivers::NetError> {
+    match client.server_info().await {
+        // A connection that stalls during the Bolt handshake has not sent the
+        // statement yet; retry once on a fresh pooled connection.
+        Err(error) if is_connect_handshake_timeout(&error) => {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client.server_info().await
+        }
+        other => other,
+    }
+}
+
+async fn standard_conforming_strings_with_retry(
+    client: &NativeClient,
+) -> Result<bool, voyager_drivers::NetError> {
+    match client.standard_conforming_strings().await {
+        Err(error) if is_connect_handshake_timeout(&error) => {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client.standard_conforming_strings().await
+        }
+        other => other,
+    }
+}
+
 pub(crate) async fn run_exec(
     args: ExecArgs,
     env_file: Option<PathBuf>,
@@ -450,20 +477,34 @@ pub(crate) async fn run_exec(
     )
     .map_err(|error| net_failure("exec", error))?;
 
-    if needs_spec_engine_detection(
+    let cancel = CancelHandle::new();
+    let _active = ActiveCancelGuard::install(cancel.clone());
+    let spec_needs_info = needs_spec_engine_detection(
         &resolved,
         explicit_engine,
         explicit_engine_version,
         parsed_spec.as_ref(),
-    ) {
-        let info = match client.server_info().await {
-            Ok(info) => info,
-            Err(error) => {
+    );
+    let wants_server_info =
+        spec_needs_info || resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Bolt;
+    let mut post_connect_info: Option<ServerInfo> = None;
+    if wants_server_info {
+        let info = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
                 let _ = client.close().await;
-                return Err(net_failure("exec", error));
+                return Err(cancellation_failure("exec"));
             }
+            info = server_info_with_retry(&client) => match info {
+                Ok(info) => info,
+                Err(error) => {
+                    let _ = client.close().await;
+                    return Err(net_failure("exec", error));
+                }
+            },
         };
-        if let Some(parsed_spec) = parsed_spec.as_ref()
+        if spec_needs_info
+            && let Some(parsed_spec) = parsed_spec.as_ref()
             && let Err(failure) = validate_post_connect_spec(
                 "exec",
                 &resolved,
@@ -477,10 +518,56 @@ pub(crate) async fn run_exec(
             let _ = client.close().await;
             return Err(failure);
         }
+        post_connect_info = Some(info);
+    }
+    if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Postgres {
+        let standard_conforming_strings = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = client.close().await;
+                return Err(cancellation_failure("exec"));
+            }
+            value = standard_conforming_strings_with_retry(&client) => match value {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = client.close().await;
+                    return Err(net_failure("exec", error));
+                }
+            },
+        };
+        if !standard_conforming_strings {
+            let target = governance_target_with_engine(
+                &resolved,
+                post_connect_info
+                    .as_ref()
+                    .and_then(|info| info.product.as_deref()),
+                false,
+            );
+            let enforced = read_only_server_enforced(&resolved, target);
+            if let Err(failure) =
+                enforce_exec_governance_with_target(&resolved, &input, target, enforced)
+            {
+                let _ = client.close().await;
+                return Err(failure);
+            }
+        }
+    } else if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Bolt {
+        let product = post_connect_info
+            .as_ref()
+            .and_then(|info| info.product.as_deref());
+        let target = governance_target_with_engine(&resolved, product, true);
+        let enforced = !matches!(
+            target,
+            GovernanceTarget::CypherFalkorDb | GovernanceTarget::CypherBoltAmbiguous
+        );
+        if let Err(failure) =
+            enforce_exec_governance_with_target(&resolved, &input, target, enforced)
+        {
+            let _ = client.close().await;
+            return Err(failure);
+        }
     }
 
-    let cancel = CancelHandle::new();
-    let _active = ActiveCancelGuard::install(cancel.clone());
     let mut exec_options = ExecuteOptions::default().with_cancel(cancel.clone());
     if let Some(timeout) = timeout {
         exec_options = exec_options.with_timeout(timeout);
@@ -1300,60 +1387,175 @@ fn enforce_exec_governance(
     enforce_raw_governance(connection, "exec", &input.statement)
 }
 
-fn governance_target(connection: &ResolvedConnection) -> GovernanceTarget {
+fn enforce_exec_governance_with_target(
+    connection: &ResolvedConnection,
+    input: &ResolvedInput,
+    target: GovernanceTarget,
+    read_only_server_enforced: bool,
+) -> Result<(), Failure> {
+    if let Some(compiled) = input.compiled.as_ref() {
+        return enforce_compiled_governance(connection, "exec", Some(compiled));
+    }
+    enforce_raw_governance_with(
+        connection,
+        "exec",
+        &input.statement,
+        target,
+        read_only_server_enforced,
+    )
+}
+
+pub(crate) fn governance_target_with_engine(
+    connection: &ResolvedConnection,
+    server_product: Option<&str>,
+    standard_conforming_strings: bool,
+) -> GovernanceTarget {
     match connection.parsed.protocol {
-        DatabaseProtocol::Postgres => GovernanceTarget::PostgresPgq {
-            standard_conforming_strings: true,
-        },
+        DatabaseProtocol::Postgres => {
+            if connection_uses_age(connection) {
+                GovernanceTarget::Age {
+                    standard_conforming_strings,
+                }
+            } else {
+                GovernanceTarget::PostgresPgq {
+                    standard_conforming_strings,
+                }
+            }
+        }
         DatabaseProtocol::DuckDb => GovernanceTarget::DuckPgq,
-        DatabaseProtocol::Bolt => GovernanceTarget::CypherNeo4j,
         DatabaseProtocol::Redis => GovernanceTarget::CypherFalkorDb,
+        DatabaseProtocol::Bolt => {
+            // The handshake product decides the guardrail target when it names
+            // a known product, overriding a contradicting explicit dialect.
+            let product = server_product.map(str::to_ascii_lowercase);
+            if product.as_deref().is_some_and(|p| p.contains("falkor")) {
+                return GovernanceTarget::CypherFalkorDb;
+            }
+            if product.as_deref().is_some_and(|p| p.contains("memgraph")) {
+                return GovernanceTarget::CypherMemgraph;
+            }
+            if product.as_deref().is_some_and(|p| p.contains("neo4j")) {
+                return GovernanceTarget::CypherNeo4j;
+            }
+            let dialect = connection.cfg.effective.dialect.trim().to_ascii_lowercase();
+            match dialect.as_str() {
+                "iso_gql" | "gql" => GovernanceTarget::IsoGql,
+                "memgraph" => GovernanceTarget::CypherMemgraph,
+                "falkordb" | "falkor" => GovernanceTarget::CypherFalkorDb,
+                _ => GovernanceTarget::CypherBoltAmbiguous,
+            }
+        }
+    }
+}
+
+pub(crate) fn governance_target(connection: &ResolvedConnection) -> GovernanceTarget {
+    governance_target_with_engine(connection, None, true)
+}
+
+pub(crate) fn read_only_server_enforced(
+    connection: &ResolvedConnection,
+    target: GovernanceTarget,
+) -> bool {
+    match connection.parsed.protocol {
+        DatabaseProtocol::Postgres => true,
+        DatabaseProtocol::DuckDb => false,
+        DatabaseProtocol::Redis => true,
+        DatabaseProtocol::Bolt => match target {
+            GovernanceTarget::CypherFalkorDb => false,
+            GovernanceTarget::CypherNeo4j | GovernanceTarget::CypherMemgraph => true,
+            // Pre-connect generic Bolt keeps server-enforced semantics until the
+            // handshake identifies a product that does not enforce read mode.
+            GovernanceTarget::CypherBoltAmbiguous => true,
+            _ => true,
+        },
     }
 }
 
 /// Applies the protected and read-only guardrails to a raw statement before it
 /// is sent to an engine.
-///
-/// Read-only profiles reject statements the lexical classifier recognizes as
-/// mutating. On other engines the server still enforces read-only mode for
-/// anything else; on FalkorDB over Bolt the driver also rejects recognized
-/// mutations client-side because the listener ignores Bolt read mode. Because
-/// the classifier is lexical, identifiers spelled like mutation keywords are
-/// refused too.
-/// Protected profiles classify the statement by the target engine's syntax and
-/// refuse destructive or unrecognized statements.
 pub(crate) fn enforce_raw_governance(
     connection: &ResolvedConnection,
     command: &str,
     statement: &str,
 ) -> Result<(), Failure> {
-    let mutations = classify_statement_mutations(statement);
-    if connection.read_only && mutations.contains_mutation {
-        let clause = mutations.mutation_clause.unwrap_or("mutation");
-        let message = format!("cannot execute mutating query ({clause}) on a read-only profile");
-        return Err(
-            Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+    let target = governance_target(connection);
+    let server_enforced = read_only_server_enforced(connection, target);
+    enforce_raw_governance_with(connection, command, statement, target, server_enforced)
+}
+
+pub(crate) fn enforce_raw_governance_with(
+    connection: &ResolvedConnection,
+    command: &str,
+    statement: &str,
+    target: GovernanceTarget,
+    read_only_server_enforced: bool,
+) -> Result<(), Failure> {
+    let verdict = classify_statement(statement, target);
+    if connection.read_only {
+        let mut ro_verdict = verdict.clone();
+        if target != GovernanceTarget::DuckPgq {
+            let dual = classify_statement(statement, GovernanceTarget::Unknown);
+            ro_verdict.merge_flag_only_verdict(&dual);
+        }
+        if ro_verdict.contains_mutation {
+            let clause = ro_verdict
+                .destructive_clause
+                .or(ro_verdict.mutation_clause)
+                .or(verdict.destructive_clause)
+                .or(verdict.mutation_clause)
+                .unwrap_or("mutation");
+            let message =
+                format!("cannot execute mutating query ({clause}) on a read-only profile");
+            return Err(
+                Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                    .with_command(command)
+                    .with_context("clause", Value::String(clause.to_string())),
+            );
+        }
+        if let Err(refusal) = evaluate_policy(
+            &ro_verdict,
+            Strictness::ReadOnly {
+                server_enforced: read_only_server_enforced,
+            },
+        ) {
+            let clause = refusal
+                .clause
+                .or(ro_verdict.destructive_clause)
+                .or(ro_verdict.mutation_clause)
+                .or(ro_verdict.read_only_disallowed)
+                .unwrap_or("mutation");
+            let message = if refusal.code == voyager_ogm::ErrorCode::UnsupportedFeature {
+                match ro_verdict.copy_streaming {
+                    Some(CopyStreamingKind::FromStdin) => "COPY ... FROM STDIN streaming is not supported by the PostgreSQL driver; use SELECT or parameterized queries instead".to_string(),
+                    Some(CopyStreamingKind::ToStdout) => "COPY ... TO STDOUT streaming is not supported by the PostgreSQL driver; use SELECT to query rows instead".to_string(),
+                    None | Some(_) => format!("statement ({clause}) is refused on a read-only profile"),
+                }
+            } else if refusal.code == voyager_ogm::ErrorCode::ReadOnlyViolation {
+                format!("cannot execute mutating query ({clause}) on a read-only profile")
+            } else {
+                format!("statement ({clause}) is refused on a read-only profile")
+            };
+            return Err(Failure::new(refusal.code, message)
                 .with_command(command)
-                .with_context("clause", Value::String(clause.to_string())),
-        );
+                .with_context("clause", Value::String(clause.to_string())));
+        }
     }
     if !connection.cfg.effective.protected || connection.cfg.effective.allow_destructive {
         return Ok(());
     }
-    let classification = classify_statement(statement, governance_target(connection));
-    if !classification.contains_destructive && classification.recognized {
-        return Ok(());
-    }
-    let clause = classification
-        .destructive_clause
-        .or(classification.mutation_clause)
-        .unwrap_or("raw statement");
-    let message = format!("destructive clause ({clause}) is blocked on a protected profile");
-    Err(
-        Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
+    if let Err(refusal) = evaluate_policy(&verdict, Strictness::ProtectedRaw) {
+        let clause = refusal
+            .clause
+            .or(verdict.destructive_clause)
+            .or(verdict.mutation_clause)
+            .or(verdict.read_only_disallowed)
+            .unwrap_or("raw statement");
+        let message = format!("destructive clause ({clause}) is blocked on a protected profile");
+        return Err(Failure::new(refusal.code, message)
             .with_command(command)
-            .with_context("clause", Value::String(clause.to_string())),
-    )
+            .with_context("clause", Value::String(clause.to_string())));
+    }
+    Ok(())
 }
 
 pub(crate) fn enforce_compiled_governance(
@@ -1397,6 +1599,19 @@ pub(crate) fn enforce_analyze_governance(
     input: &ResolvedInput,
     analyze: bool,
 ) -> Result<(), Failure> {
+    let target = governance_target(connection);
+    let server_enforced = read_only_server_enforced(connection, target);
+    enforce_analyze_governance_with(connection, command, input, analyze, target, server_enforced)
+}
+
+pub(crate) fn enforce_analyze_governance_with(
+    connection: &ResolvedConnection,
+    command: &str,
+    input: &ResolvedInput,
+    analyze: bool,
+    target: GovernanceTarget,
+    read_only_server_enforced: bool,
+) -> Result<(), Failure> {
     if !analyze {
         return Ok(());
     }
@@ -1408,22 +1623,17 @@ pub(crate) fn enforce_analyze_governance(
         // string and dollar-quoted bodies, and a SELECT wrapper can still execute a
         // write. Fail closed on protected profiles and on engines whose PROFILE path
         // has no read-only server-side mode.
-        let classification = classify_statement_mutations(&input.statement);
+        let classification = classify_statement(&input.statement, target);
         if protected && !allow_destructive {
+            let clause = classification
+                .destructive_clause
+                .or(classification.mutation_clause)
+                .unwrap_or("raw statement");
             let message = "--analyze executes a raw statement that cannot be proven non-mutating; destructive clauses are blocked on a protected profile (use --compiled for verified input or --allow-destructive)";
             return Err(
                 Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
                     .with_command(command)
-                    .with_context(
-                        "clause",
-                        Value::String(
-                            classification
-                                .destructive_clause
-                                .or(classification.mutation_clause)
-                                .unwrap_or("raw statement")
-                                .to_string(),
-                        ),
-                    ),
+                    .with_context("clause", Value::String(clause.to_string())),
             );
         }
         if connection.read_only && connection.parsed.protocol == DatabaseProtocol::Redis {
@@ -1434,16 +1644,47 @@ pub(crate) fn enforce_analyze_governance(
                     .with_context("clause", Value::String("GRAPH.PROFILE".to_string())),
             );
         }
-        if connection.read_only && classification.contains_mutation {
-            let clause = classification.mutation_clause.unwrap_or("mutation");
-            let message = format!(
-                "--analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
-            );
-            return Err(
-                Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+        if connection.read_only {
+            let mut ro_verdict = classification.clone();
+            if target != GovernanceTarget::DuckPgq {
+                let dual = classify_statement(&input.statement, GovernanceTarget::Unknown);
+                ro_verdict.merge_flag_only_verdict(&dual);
+            }
+            if ro_verdict.contains_mutation {
+                let clause = ro_verdict
+                    .destructive_clause
+                    .or(ro_verdict.mutation_clause)
+                    .or(classification.destructive_clause)
+                    .or(classification.mutation_clause)
+                    .unwrap_or("mutation");
+                let message = format!(
+                    "--analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
+                );
+                return Err(
+                    Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                        .with_command(command)
+                        .with_context("clause", Value::String(clause.to_string())),
+                );
+            }
+            if let Err(refusal) = evaluate_policy(
+                &ro_verdict,
+                Strictness::ReadOnly {
+                    server_enforced: read_only_server_enforced,
+                },
+            ) {
+                let clause = refusal
+                    .clause
+                    .or(ro_verdict.destructive_clause)
+                    .or(ro_verdict.mutation_clause)
+                    .or(ro_verdict.read_only_disallowed)
+                    .unwrap_or("mutation");
+                let message = format!(
+                    "--analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
+                );
+                return Err(Failure::new(refusal.code, message)
                     .with_command(command)
-                    .with_context("clause", Value::String(clause.to_string())),
-            );
+                    .with_context("clause", Value::String(clause.to_string())));
+            }
         }
         return Ok(());
     }
@@ -3094,6 +3335,41 @@ mod tests {
             parsed,
             read_only,
         }
+    }
+
+    #[test]
+    fn bolt_handshake_product_overrides_explicit_dialect_for_guardrails() {
+        let memgraph_dialect = connection_from_config(
+            "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"memgraph\"\n",
+        );
+        let falkor =
+            governance_target_with_engine(&memgraph_dialect, Some("FalkorDB/4.14.0"), true);
+        assert_eq!(falkor, GovernanceTarget::CypherFalkorDb);
+        assert!(!read_only_server_enforced(&memgraph_dialect, falkor));
+
+        let iso = connection_from_config(
+            "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"iso_gql\"\n",
+        );
+        assert_eq!(
+            governance_target_with_engine(&iso, Some("FalkorDB/6.0"), true),
+            GovernanceTarget::CypherFalkorDb
+        );
+        assert_eq!(
+            governance_target_with_engine(&iso, Some("Memgraph/3.14.0"), true),
+            GovernanceTarget::CypherMemgraph
+        );
+
+        let falkor_dialect = connection_from_config(
+            "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"falkordb\"\n",
+        );
+        let neo4j = governance_target_with_engine(&falkor_dialect, Some("Neo4j/5.26.0"), true);
+        assert_eq!(neo4j, GovernanceTarget::CypherNeo4j);
+        assert!(read_only_server_enforced(&falkor_dialect, neo4j));
+
+        assert_eq!(
+            governance_target_with_engine(&memgraph_dialect, None, true),
+            GovernanceTarget::CypherMemgraph
+        );
     }
 
     #[test]

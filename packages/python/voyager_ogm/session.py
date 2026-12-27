@@ -5100,14 +5100,29 @@ class Session(_SessionBase):
                 writable client, and on directly constructed read-only transactions, where
                 recognized mutations are refused with ``READ_ONLY_VIOLATION`` using the
                 same mutation classifier as the native driver; because that classifier is
-                lexical, identifiers spelled like mutation keywords (for example
-                ``n.create`` or ```Set```, including backticked spellings) are also refused.
+                lexical, unquoted identifiers spelled like mutation keywords (for example
+                ``n.create`` or `:Set`) are also refused, while backticked identifiers are quoted
+                names. Raw statement strings are lexed with the target engine's rules on these
+                client-side checks.
                 A backend that cannot enforce read-only raises ``READ_ONLY_UNSUPPORTED`` at
                 construction instead of running writes.
-            protected: Block destructive clauses (``DELETE``, ``DETACH DELETE``, ``REMOVE``,
-                known destructive procedures, and schema drops) unless
-                ``allow_destructive=True`` is also set. Raw statement strings are not
-                keyword-scanned, so use the guarded helpers for portable protection.
+            protected: Block destructive ``Query`` and ``CompiledQuery`` operations, known
+                destructive procedures, schema drops and destructive or unclassifiable bulk-plan
+                statements unless ``allow_destructive=True`` is also set. Raw statement strings
+                passed directly to a Python session are not keyword-scanned client-side; protected
+                profiles and ``enforce_statement_policy(..., protected=True)`` lex raw statements
+                with the target engine's rules and refuse destructive clauses, schema and admin
+                statements, lexical errors, unknown statement kinds and any procedure call in a
+                Cypher statement that is not on its Cypher target's read-only allowlist (including
+                calls after ``YIELD``, after another ``CALL``, or inside subqueries; PostgreSQL,
+                PostgreSQL SQL/PGQ, Apache AGE outer SQL and ``cypher()`` bodies and DuckDB have
+                no known read procedures, so SQL ``CALL`` is refused there and on target
+                ``unknown``; DuckDB keeps its own SQL read-statement allowlist), classify SQL
+                ``SELECT ... INTO`` as a schema-creating write when a statement whose main verb is
+                ``SELECT`` (including after ``WITH``/CTEs and inside ``EXPLAIN``) has any top-level
+                ``INTO`` keyword not directly preceded by ``AS`` or ``.`` and not part of
+                ``INSERT INTO``, ``MERGE INTO`` or ``COPY ... INTO``, and treat backticked names as
+                quoted identifiers rather than keywords.
             allow_destructive: Explicitly permit destructive operations on a protected session.
         """
         super().__init__(
@@ -7339,14 +7354,29 @@ class AsyncSession(_SessionBase):
                 writable client, and on directly constructed read-only transactions, where
                 recognized mutations are refused with ``READ_ONLY_VIOLATION`` using the
                 same mutation classifier as the native driver; because that classifier is
-                lexical, identifiers spelled like mutation keywords (for example
-                ``n.create`` or ```Set```, including backticked spellings) are also refused.
+                lexical, unquoted identifiers spelled like mutation keywords (for example
+                ``n.create`` or `:Set`) are also refused, while backticked identifiers are quoted
+                names. Raw statement strings are lexed with the target engine's rules on these
+                client-side checks.
                 A backend that cannot enforce read-only raises ``READ_ONLY_UNSUPPORTED`` at
                 construction instead of running writes.
-            protected: Block destructive clauses (``DELETE``, ``DETACH DELETE``, ``REMOVE``,
-                known destructive procedures, and schema drops) unless
-                ``allow_destructive=True`` is also set. Raw statement strings are not
-                keyword-scanned, so use the guarded helpers for portable protection.
+            protected: Block destructive ``Query`` and ``CompiledQuery`` operations, known
+                destructive procedures, schema drops and destructive or unclassifiable bulk-plan
+                statements unless ``allow_destructive=True`` is also set. Raw statement strings
+                passed directly to a Python session are not keyword-scanned client-side; protected
+                profiles and ``enforce_statement_policy(..., protected=True)`` lex raw statements
+                with the target engine's rules and refuse destructive clauses, schema and admin
+                statements, lexical errors, unknown statement kinds and any procedure call in a
+                Cypher statement that is not on its Cypher target's read-only allowlist (including
+                calls after ``YIELD``, after another ``CALL``, or inside subqueries; PostgreSQL,
+                PostgreSQL SQL/PGQ, Apache AGE outer SQL and ``cypher()`` bodies and DuckDB have
+                no known read procedures, so SQL ``CALL`` is refused there and on target
+                ``unknown``; DuckDB keeps its own SQL read-statement allowlist), classify SQL
+                ``SELECT ... INTO`` as a schema-creating write when a statement whose main verb is
+                ``SELECT`` (including after ``WITH``/CTEs and inside ``EXPLAIN``) has any top-level
+                ``INTO`` keyword not directly preceded by ``AS`` or ``.`` and not part of
+                ``INSERT INTO``, ``MERGE INTO`` or ``COPY ... INTO``, and treat backticked names as
+                quoted identifiers rather than keywords.
             allow_destructive: Explicitly permit destructive operations on a protected session.
         """
         super().__init__(

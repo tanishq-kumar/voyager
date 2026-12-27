@@ -2099,7 +2099,7 @@ impl PostgresConnection {
     ///
     /// PostgreSQL defaults to `on`, and PostgreSQL 19 removed the `off` mode, so
     /// an absent parameter means `on`.
-    fn standard_conforming_strings(&self) -> bool {
+    pub fn standard_conforming_strings(&self) -> bool {
         self.server_parameters
             .get("standard_conforming_strings")
             .is_none_or(|value| !value.eq_ignore_ascii_case("off"))
@@ -3175,6 +3175,10 @@ fn enforce_sql_guards(
 
 #[async_trait]
 impl AsyncConnection for PostgresConnection {
+    fn standard_conforming_strings(&self) -> bool {
+        PostgresConnection::standard_conforming_strings(self)
+    }
+
     async fn execute(
         &mut self,
         query: &str,

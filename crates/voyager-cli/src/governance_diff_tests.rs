@@ -3069,6 +3069,14 @@ struct CorpusEntry {
     id: String,
     kind: String,
     #[serde(default)]
+    targets: Vec<String>,
+    #[serde(default)]
+    surfaces: Option<Vec<String>>,
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    explain_analyze: bool,
+    #[serde(default)]
     statement: Option<String>,
     #[serde(default)]
     contains_mutation: Option<bool>,
@@ -3080,13 +3088,24 @@ struct CorpusEntry {
     destructive_clause: Option<String>,
 }
 
+fn extra_corpus_dir() -> Option<PathBuf> {
+    std::env::var("VOYAGER_EXTRA_CORPUS_DIR")
+        .ok()
+        .map(|extra| extra.trim().to_string())
+        .filter(|extra| !extra.is_empty())
+        .map(PathBuf::from)
+}
+
 fn corpus_files() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut dirs = vec![root.join("test_data/governance_corpus")];
-    if let Ok(extra) = std::env::var("VOYAGER_EXTRA_CORPUS_DIR")
-        && !extra.trim().is_empty()
-    {
-        dirs.push(PathBuf::from(extra));
+    if let Some(extra) = extra_corpus_dir() {
+        assert!(
+            extra.is_dir(),
+            "VOYAGER_EXTRA_CORPUS_DIR does not exist or is not a directory: {}",
+            extra.display()
+        );
+        dirs.push(extra);
     }
     let mut files = Vec::new();
     for dir in dirs {
@@ -3137,11 +3156,374 @@ fn failure_code(res: &Result<(), Failure>) -> Option<voyager_ogm::ErrorCode> {
     res.as_ref().err().map(|f| f.error_code)
 }
 
+fn expected_key_surface_gate(surface: &str) -> Option<&'static str> {
+    match surface {
+        "cli_exec"
+        | "cli_explain_analyze"
+        | "cli_exec_compiled"
+        | "cli_explain_analyze_compiled"
+        | "cli_migrate_plan"
+        | "cli_exec_spec" => Some("cli_exec"),
+        "py_rs_mutations" => Some("py_rs_mutations"),
+        "py_session_prot_raw"
+        | "py_session_ro_raw"
+        | "py_async_session_prot_raw"
+        | "py_tx_prot_raw"
+        | "py_async_tx_prot_raw"
+        | "py_session_prot_compiled"
+        | "py_session_ro_compiled"
+        | "py_tx_prot_compiled"
+        | "py_tx_ro_compiled"
+        | "py_session_prot_compiled_none" => Some("py_session"),
+        "py_bolt_bridge_ro"
+        | "py_falkordb_bridge_ro"
+        | "py_relate_bridge_prot"
+        | "py_pg_bridge_ro"
+        | "py_async_pg_bridge_ro"
+        | "py_duckdb_bridge_ro"
+        | "py_duckdb_bridge_ro_stream"
+        | "py_duckdb_bridge_ro_arrow"
+        | "py_duckdb_bridge_ro_polars"
+        | "py_duckdb_bridge_ro_bulk"
+        | "py_duckdb_bridge_ro_async" => Some("py_bridge"),
+        "py_validate_graph_name" => Some("py_validate_graph_name"),
+        "rust_ddl_graph_name" => Some("rust_ddl_graph_name"),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ExpectedDeltas {
+    keys: std::collections::HashSet<String>,
+    looser_keys: std::collections::HashSet<String>,
+    reasons: std::collections::HashSet<String>,
+}
+
+impl ExpectedDeltas {
+    pub(crate) fn load() -> Self {
+        let mut expected = Self::default();
+        expected.add_document(include_str!(
+            "../../../test_data/governance_corpus/expected_deltas.json"
+        ));
+        if let Some(dir) = extra_corpus_dir() {
+            assert!(
+                dir.is_dir(),
+                "VOYAGER_EXTRA_CORPUS_DIR does not exist or is not a directory: {}",
+                dir.display()
+            );
+            let path = dir.join("expected_deltas.json");
+            if path.is_file() {
+                let text = fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+                expected.add_document(&text);
+            } else {
+                let has_jsonl = fs::read_dir(&dir)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "failed to read extra corpus directory {}: {err}",
+                            dir.display()
+                        )
+                    })
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"));
+                assert!(
+                    !has_jsonl,
+                    "extra corpus directory {} has JSONL files but no expected_deltas.json",
+                    dir.display()
+                );
+            }
+        }
+        expected.validate_against_corpus();
+        expected
+    }
+
+    fn add_document(&mut self, text: &str) {
+        let doc: serde_json::Value = serde_json::from_str(text).expect("expected_deltas.json");
+        if let Some(values) = doc.get("keys").and_then(|value| value.as_array()) {
+            self.keys.extend(
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string)),
+            );
+        }
+        if let Some(values) = doc.get("looser_keys").and_then(|value| value.as_array()) {
+            self.looser_keys.extend(
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string)),
+            );
+        }
+        if let Some(reasons) = doc.get("reasons").and_then(|value| value.as_object()) {
+            self.reasons.extend(reasons.keys().cloned());
+        }
+    }
+
+    fn validate_against_corpus(&self) {
+        let mut corpus: std::collections::HashMap<String, Option<Vec<String>>> =
+            std::collections::HashMap::new();
+        for path in corpus_files() {
+            let text = fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let entry: CorpusEntry = serde_json::from_str(trimmed).unwrap();
+                corpus.insert(entry.id, entry.surfaces);
+            }
+        }
+        for key in self.keys.iter().chain(self.looser_keys.iter()) {
+            let parts: Vec<&str> = key.split('|').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "expected_deltas key is not layer|surface|target|case: {key:?}"
+            );
+            let surface = parts[1];
+            let case_id = parts[3];
+            let Some(surfaces) = corpus.get(case_id) else {
+                panic!(
+                    "expected_deltas key {key:?} references case id {case_id:?} that is not in the loaded corpora"
+                );
+            };
+            if let Some(surfaces) = surfaces {
+                let gate = expected_key_surface_gate(surface);
+                let valid = surfaces.iter().any(|value| value == surface)
+                    || gate.is_some_and(|gate| surfaces.iter().any(|value| value == gate));
+                assert!(
+                    valid,
+                    "expected_deltas key {key:?} uses surface {surface:?}, which is not valid for case {case_id:?} with surfaces {surfaces:?}"
+                );
+            }
+        }
+        for key in &self.keys {
+            let case_id = key.rsplit('|').next().unwrap_or("");
+            assert!(
+                self.reasons.contains(case_id),
+                "expected_deltas stricter key {key:?} has no entry in reasons for case {case_id:?}"
+            );
+        }
+    }
+
+    pub(crate) fn allows_stricter(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+
+    pub(crate) fn allows_looser(&self, key: &str) -> bool {
+        self.looser_keys.contains(key)
+    }
+
+    fn stale_keys(
+        expected: &std::collections::HashSet<String>,
+        observed: &std::collections::HashSet<String>,
+        layer_prefix: &str,
+        targets: &[&str],
+    ) -> Vec<String> {
+        let prefix = format!("{layer_prefix}|");
+        let mut stale: Vec<String> = expected
+            .iter()
+            .filter(|key| {
+                key.starts_with(&prefix)
+                    && key
+                        .split('|')
+                        .nth(2)
+                        .is_some_and(|target| targets.contains(&target))
+                    && !observed.contains(*key)
+            })
+            .cloned()
+            .collect();
+        stale.sort();
+        stale
+    }
+
+    pub(crate) fn stale_looser_keys(
+        &self,
+        observed: &std::collections::HashSet<String>,
+        layer_prefix: &str,
+        targets: &[&str],
+    ) -> Vec<String> {
+        Self::stale_keys(&self.looser_keys, observed, layer_prefix, targets)
+    }
+
+    pub(crate) fn stale_stricter_keys(
+        &self,
+        observed: &std::collections::HashSet<String>,
+        layer_prefix: &str,
+        targets: &[&str],
+    ) -> Vec<String> {
+        Self::stale_keys(&self.keys, observed, layer_prefix, targets)
+    }
+}
+
+fn frozen_cli_surface(surface: &str) -> Option<&'static str> {
+    match surface {
+        "raw" => Some("cli_exec"),
+        "analyze" => Some("cli_explain_analyze"),
+        "compiled" => Some("cli_exec_compiled"),
+        "compiled_analyze" => Some("cli_explain_analyze_compiled"),
+        _ => None,
+    }
+}
+
+fn frozen_cli_profile(target: &str) -> Option<&'static str> {
+    match target {
+        "bolt_ro" => Some("ro_neo4j"),
+        "bolt_prot" => Some("prot_neo4j"),
+        "redis_ro" => Some("ro_falkor"),
+        "redis_prot" => Some("prot_falkor"),
+        "pg_ro" => Some("ro_pg"),
+        "pg_prot" => Some("prot_pg"),
+        "age_ro" => Some("ro_age"),
+        "age_prot" => Some("prot_age"),
+        _ => None,
+    }
+}
+
+pub(crate) fn frozen_cli_key(surface: &str, case_id: &str, target: &str) -> Option<String> {
+    Some(format!(
+        "layer_b|{}|{}|{}",
+        frozen_cli_surface(surface)?,
+        frozen_cli_profile(target)?,
+        case_id
+    ))
+}
+
+pub(crate) struct FrozenDiffState {
+    pub observed_looser: std::collections::HashSet<String>,
+    pub observed_stricter: std::collections::HashSet<String>,
+    pub mismatches: Vec<String>,
+}
+
+pub(crate) fn python_layer_b_keys(
+    case_id: &str,
+    kind: &str,
+    targets: &[String],
+    surfaces: Option<&Vec<String>>,
+    dialect: Option<&str>,
+    explain_analyze: bool,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    if kind == "statement" {
+        if surfaces.is_some_and(|surfaces| !surfaces.iter().any(|value| value == "cli_exec")) {
+            return keys;
+        }
+        let default_targets;
+        let target_list: &[String] = if targets.is_empty() {
+            default_targets = vec!["unknown".to_string()];
+            &default_targets
+        } else {
+            targets
+        };
+        let mut profiles: Vec<&'static str> = Vec::new();
+        for target in target_list {
+            let target_profiles: &[&'static str] = match target.as_str() {
+                "cypher_neo4j" | "cypher_memgraph" | "unknown" => &["ro_neo4j", "prot_neo4j"],
+                "cypher_bolt_ambiguous" => {
+                    &["ro_neo4j", "prot_neo4j", "ro_bolt_ambig", "prot_bolt_ambig"]
+                }
+                "cypher_falkordb" => &[
+                    "ro_falkor",
+                    "prot_falkor",
+                    "ro_falkor_bolt",
+                    "prot_falkor_bolt",
+                ],
+                "postgres_pgq" => &["ro_pg", "prot_pg"],
+                "age" => &["ro_age", "prot_age"],
+                _ => &[],
+            };
+            for profile in target_profiles {
+                if !profiles.contains(profile) {
+                    profiles.push(profile);
+                }
+            }
+        }
+        for profile in profiles {
+            keys.push(format!("layer_b|cli_exec|{profile}|{case_id}"));
+            if profile.starts_with("prot_") {
+                keys.push(format!("layer_b|cli_explain_analyze|{profile}|{case_id}"));
+            }
+        }
+    } else if kind == "compiled" || kind == "compiled_malformed" {
+        let dialect = dialect.unwrap_or("cypher");
+        let profiles: &[&str] = if explain_analyze {
+            &["ro_falkor", "prot_falkor"]
+        } else if dialect == "sql"
+            || (targets
+                .iter()
+                .any(|target| matches!(target.as_str(), "postgres_pgq" | "age" | "duck_pgq"))
+                && !targets.iter().any(|target| target.starts_with("cypher_")))
+        {
+            if targets.len() == 1 && targets[0] == "age" {
+                &["ro_age", "prot_age"]
+            } else {
+                &["ro_pg", "prot_pg"]
+            }
+        } else {
+            &["ro_neo4j", "prot_neo4j"]
+        };
+        let surface = if explain_analyze {
+            "cli_explain_analyze_compiled"
+        } else {
+            "cli_exec_compiled"
+        };
+        for profile in profiles {
+            keys.push(format!("layer_b|{surface}|{profile}|{case_id}"));
+        }
+    }
+    keys
+}
+
+pub(crate) fn record_frozen_diff(
+    surface: &str,
+    case_id: &str,
+    target: &str,
+    cur: Option<voyager_ogm::ErrorCode>,
+    base: Option<voyager_ogm::ErrorCode>,
+    expected: &ExpectedDeltas,
+    state: &mut FrozenDiffState,
+) {
+    let cur_label = format!("{cur:?}");
+    let base_label = format!("{base:?}");
+    if cur_label == base_label {
+        return;
+    }
+    let direction = if base_label == "None" && cur_label != "None" {
+        "stricter"
+    } else if base_label != "None" && cur_label == "None" {
+        "looser"
+    } else {
+        "changed"
+    };
+    let key = frozen_cli_key(surface, case_id, target).unwrap_or_default();
+    if direction == "looser" {
+        state.observed_looser.insert(key.clone());
+    } else {
+        state.observed_stricter.insert(key.clone());
+    }
+    let allowed = if direction == "looser" {
+        expected.allows_looser(&key)
+    } else {
+        expected.allows_stricter(&key)
+    };
+    if !allowed {
+        state.mismatches.push(format!(
+            "{surface}\t{case_id}\t{target}\t{cur_label}\t{base_label}\t{direction}"
+        ));
+    }
+}
+
 #[test]
 fn cli_governance_matches_frozen_base_corpus() {
     let files = corpus_files();
     assert!(!files.is_empty());
     let mut checked = 0usize;
+    let mut state = FrozenDiffState {
+        observed_looser: std::collections::HashSet::new(),
+        observed_stricter: std::collections::HashSet::new(),
+        mismatches: Vec::new(),
+    };
+    let mut python_keys = std::collections::HashSet::new();
+    let expected = ExpectedDeltas::load();
     let conns = [
         ("bolt_ro", make_conn("bolt://127.0.0.1:1", true, false)),
         ("bolt_prot", make_conn("bolt://127.0.0.1:1", false, true)),
@@ -3173,6 +3555,23 @@ fn cli_governance_matches_frozen_base_corpus() {
                 continue;
             }
             let entry: CorpusEntry = serde_json::from_str(trimmed).unwrap();
+            for key in python_layer_b_keys(
+                &entry.id,
+                &entry.kind,
+                &entry.targets,
+                entry.surfaces.as_ref(),
+                entry.dialect.as_deref(),
+                entry.explain_analyze,
+            ) {
+                python_keys.insert(key);
+            }
+            if entry
+                .surfaces
+                .as_ref()
+                .is_some_and(|surfaces| !surfaces.iter().any(|value| value == "cli_exec"))
+            {
+                continue;
+            }
             if entry.kind == "statement" {
                 let Some(stmt) = entry.statement.as_deref() else {
                     continue;
@@ -3187,11 +3586,14 @@ fn cli_governance_matches_frozen_base_corpus() {
                 for (name, conn) in &conns {
                     let cur = enforce_raw_governance(conn, "exec", stmt);
                     let base = legacy_5cd7a72::enforce_raw_governance(conn, "exec", stmt);
-                    assert_eq!(
+                    record_frozen_diff(
+                        "raw",
+                        &entry.id,
+                        name,
                         failure_code(&cur),
                         failure_code(&base),
-                        "raw mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
 
                     let input = ResolvedInput {
@@ -3202,11 +3604,14 @@ fn cli_governance_matches_frozen_base_corpus() {
                     let cur_an = enforce_analyze_governance(conn, "explain", &input, true);
                     let base_an =
                         legacy_5cd7a72::enforce_analyze_governance(conn, "explain", &input, true);
-                    assert_eq!(
+                    record_frozen_diff(
+                        "analyze",
+                        &entry.id,
+                        name,
                         failure_code(&cur_an),
                         failure_code(&base_an),
-                        "analyze mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
                     checked += 1;
                 }
@@ -3227,25 +3632,69 @@ fn cli_governance_matches_frozen_base_corpus() {
                 for (name, conn) in &conns {
                     let cur = enforce_compiled_governance(conn, "exec", Some(&cq));
                     let base = legacy_5cd7a72::enforce_compiled_governance(conn, "exec", Some(&cq));
-                    assert_eq!(
+                    record_frozen_diff(
+                        "compiled",
+                        &entry.id,
+                        name,
                         failure_code(&cur),
                         failure_code(&base),
-                        "compiled mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
                     let cur_an = enforce_analyze_governance(conn, "explain", &input, true);
                     let base_an =
                         legacy_5cd7a72::enforce_analyze_governance(conn, "explain", &input, true);
-                    assert_eq!(
+                    record_frozen_diff(
+                        "compiled_analyze",
+                        &entry.id,
+                        name,
                         failure_code(&cur_an),
                         failure_code(&base_an),
-                        "compiled analyze mismatch for {} on {name}",
-                        entry.id
+                        &expected,
+                        &mut state,
                     );
                     checked += 1;
                 }
             }
         }
     }
+    assert!(
+        state.mismatches.is_empty(),
+        "unexpected CLI governance diffs ({}):\n{}",
+        state.mismatches.len(),
+        state.mismatches.join("\n")
+    );
+    let targets = [
+        "ro_neo4j",
+        "prot_neo4j",
+        "ro_falkor",
+        "prot_falkor",
+        "ro_pg",
+        "prot_pg",
+        "ro_age",
+        "prot_age",
+    ];
+    let stale: Vec<String> = expected
+        .stale_looser_keys(&state.observed_looser, "layer_b", &targets)
+        .into_iter()
+        .filter(|key| !python_keys.contains(key))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale CLI looser keys never observed ({}):\n{}",
+        stale.len(),
+        stale.join("\n")
+    );
+    let stale_stricter: Vec<String> = expected
+        .stale_stricter_keys(&state.observed_stricter, "layer_b", &targets)
+        .into_iter()
+        .filter(|key| !python_keys.contains(key))
+        .collect();
+    assert!(
+        stale_stricter.is_empty(),
+        "stale CLI stricter keys never observed ({}):\n{}",
+        stale_stricter.len(),
+        stale_stricter.join("\n")
+    );
     assert!(checked > 0);
 }
