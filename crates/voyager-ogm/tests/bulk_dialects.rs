@@ -83,17 +83,10 @@ fn sql_pgq_merge_and_relationship_bulk_writes_are_rejected() {
         .expect_err("SQL/PGQ bulk merge must not fall back to Cypher");
     assert_eq!(merge.code(), ErrorCode::UnsupportedFeature);
 
-    let merge_split = compile_bulk_merge_split(&BulkMergeConfig {
-        label: "Person",
-        key_property: "id",
-        properties: &["name"],
-        create_only_properties: &[],
-        extra_labels: &[],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "duckpgq",
-        graph_name: Some("zz_graph"),
-    })
+    let merge_split = compile_bulk_merge_split(
+        &BulkMergeConfig::new("Person", "id", &["name"], "duckpgq")
+            .with_graph_name(Some("zz_graph")),
+    )
     .expect_err("DuckPGQ bulk merge must not fall back to Cypher");
     assert_eq!(merge_split.code(), ErrorCode::UnsupportedFeature);
 
@@ -111,18 +104,7 @@ fn sql_pgq_merge_and_relationship_bulk_writes_are_rejected() {
     .expect_err("SQL/PGQ bulk relationship write must not fall back to Cypher");
     assert_eq!(rel.code(), ErrorCode::UnsupportedFeature);
 
-    let rel_config = BulkRelConfig {
-        rel_type: "KNOWS",
-        properties: &[],
-        from_label: "Person",
-        from_key: "id",
-        to_label: "Person",
-        to_key: "id",
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "duck_pgq",
-        graph_name: None,
-    };
+    let rel_config = BulkRelConfig::new("KNOWS", "Person", "id", "Person", "id", "duck_pgq");
     let rel_config_error = voyager_ogm::bulk::compile_bulk_create_rel_with_config(&rel_config)
         .expect_err("DuckPGQ bulk relationship write must not fall back to Cypher");
     assert_eq!(rel_config_error.code(), ErrorCode::UnsupportedFeature);

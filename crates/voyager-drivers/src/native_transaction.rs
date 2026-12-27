@@ -13,6 +13,7 @@ use crate::stream::{ResultChunk, StreamCursor, StreamOptions, TransactionStream}
 
 /// Lifecycle state of a native transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NativeTransactionState {
     /// The transaction accepts statements.
     Active,

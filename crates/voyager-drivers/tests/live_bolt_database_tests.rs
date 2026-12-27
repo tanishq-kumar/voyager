@@ -21,8 +21,9 @@ fn test_host() -> String {
 }
 
 async fn connect_neo4j(host: &str, database: Option<&str>) -> Option<BoltConnection> {
-    let mut config =
-        ConnectionConfig::from_uri(format!("bolt://{host}:7687")).with_auth(NEO4J_USER, NEO4J_PASS);
+    let mut config = ConnectionConfig::try_from_uri(format!("bolt://{host}:7687"))
+        .ok()?
+        .with_auth(NEO4J_USER, NEO4J_PASS);
     if let Some(database) = database {
         config = config.with_database(database);
     }
@@ -189,7 +190,7 @@ async fn test_live_neo4j_database_selection() {
 #[tokio::test]
 async fn test_live_memgraph_keeps_working_without_a_database() {
     let host = test_host();
-    let config = ConnectionConfig::from_uri(format!("bolt://{host}:7688"));
+    let config = ConnectionConfig::try_from_uri(format!("bolt://{host}:7688")).expect("config");
     let Ok(mut conn) = BoltConnection::connect(&config).await else {
         eprintln!("[SKIP] Memgraph is not reachable on {host}:7688");
         return;
@@ -244,7 +245,7 @@ async fn test_live_neo4j_error_then_next_query_recovers_on_same_connection() {
 #[tokio::test]
 async fn test_live_memgraph_error_then_next_query_recovers_on_same_connection() {
     let host = test_host();
-    let config = ConnectionConfig::from_uri(format!("bolt://{host}:7688"));
+    let config = ConnectionConfig::try_from_uri(format!("bolt://{host}:7688")).expect("config");
     let Ok(conn) = BoltConnection::connect(&config).await else {
         eprintln!("[SKIP] Memgraph is not reachable on {host}:7688");
         return;

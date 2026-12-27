@@ -60,7 +60,7 @@ client.close().await;
 # }
 ```
 
-For a single connection with credentials, use `ConnectionConfig::from_uri(uri).with_auth(user, pass)` and `BoltConnection::connect(&config).await`. A runnable version is in [`crates/voyager-drivers/examples/live_connect_and_query.rs`](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-drivers/examples/live_connect_and_query.rs).
+For a single connection with credentials, use `ConnectionConfig::try_from_uri(uri)?.with_auth(user, pass)` and `BoltConnection::connect(&config).await`. A runnable version is in [`crates/voyager-drivers/examples/live_connect_and_query.rs`](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-drivers/examples/live_connect_and_query.rs).
 
 ## Protocols and URI schemes
 
@@ -132,7 +132,7 @@ parameters), or passed to `PostgresConnection::connect_with_tls` and
 ```rust
 use voyager_drivers::{ConnectionConfig, TlsMode, TlsOptions};
 
-let config = ConnectionConfig::from_uri("bolt://db.internal:7687")
+let config = ConnectionConfig::try_from_uri("bolt://db.internal:7687")?
     .with_auth("neo4j", "secret")
     .with_tls(TlsMode::Required)
     .with_tls_options(
@@ -142,6 +142,7 @@ let config = ConnectionConfig::from_uri("bolt://db.internal:7687")
             .with_server_name("db.internal"),
     );
 assert_eq!(config.tls, TlsMode::Required);
+# Ok::<(), voyager_drivers::NetError>(())
 ```
 
 `BoltConnection::is_tls()`, `PostgresConnection::is_tls()` and `RedisConnection::is_tls()`

@@ -2699,7 +2699,7 @@ class Query:
                 ``graph_name``).
             optimize: Optional override to enable/disable AST optimization.
             optimization_level: Optional override for optimization level ('none', 'standard', 'aggressive').
-            engine: Optional target engine profile name ('postgres19', 'duckpgq',
+            engine: Optional target engine profile name ('postgres_pgq', 'duck_pgq',
                 'age', 'neo4j_community', 'neo4j_enterprise', 'memgraph',
                 'falkordb') for engine-specific compile guards. With
                 ``engine="memgraph"`` and the ``cypher`` dialect, a zoned time

@@ -5,45 +5,31 @@ use std::path::PathBuf;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use voyager_ogm::migrations::{
-    CompileMigrationOptions, LoadedRevision, MIGRATION_SCHEMA_VERSION, MigrationChain,
-    MigrationDirection, MigrationRevision, MigrationStep, NodeStepSpec, PropertyStepSpec,
-    compile_plan,
+    CompileMigrationOptions, LoadedRevision, MigrationChain, MigrationDirection, MigrationRevision,
+    MigrationStep, NodeStepSpec, PropertyStepSpec, compile_plan,
 };
 use voyager_ogm::schema_diff::EngineTarget;
 
 fn node_revision(index: usize, parent: Option<&str>) -> LoadedRevision {
     let id = format!("{index:04}_node");
     let label = format!("ZzBenchNode{index}");
-    let node = NodeStepSpec {
-        name: label.clone(),
-        labels: vec![label],
-        primary_key: Some("id".to_string()),
-        properties: BTreeMap::from([(
-            "id".to_string(),
-            PropertyStepSpec {
-                type_name: Some("INTEGER".to_string()),
-                nullable: false,
-                primary_key: true,
-                ..PropertyStepSpec::default()
-            },
-        )]),
-        fulltext_indexes: Vec::new(),
-        description: None,
-    };
-    let revision = MigrationRevision {
-        schema_version: MIGRATION_SCHEMA_VERSION,
-        id: id.clone(),
-        parent: parent.map(str::to_string),
-        description: None,
-        upgrade: vec![MigrationStep::CreateNode(node.clone())],
-        downgrade: vec![MigrationStep::DropNode(node)],
-    };
-    LoadedRevision {
+    let mut prop_spec = PropertyStepSpec::new();
+    prop_spec.type_name = Some("INTEGER".to_string());
+    prop_spec.nullable = false;
+    prop_spec.primary_key = true;
+    let node = NodeStepSpec::new(label.clone())
+        .with_labels(vec![label])
+        .with_primary_key(Some("id".to_string()))
+        .with_properties(BTreeMap::from([("id".to_string(), prop_spec)]));
+    let revision = MigrationRevision::new(id.clone())
+        .with_parent(parent.map(str::to_string))
+        .with_upgrade(vec![MigrationStep::CreateNode(node.clone())])
+        .with_downgrade(vec![MigrationStep::DropNode(node)]);
+    LoadedRevision::new(
         revision,
-        checksum: format!("sha256:{id}"),
-        source_path: PathBuf::from(format!("{id}.json")),
-        raw_files: BTreeMap::new(),
-    }
+        format!("sha256:{id}"),
+        PathBuf::from(format!("{id}.json")),
+    )
 }
 
 fn chain(len: usize) -> MigrationChain {
@@ -58,10 +44,7 @@ fn chain(len: usize) -> MigrationChain {
 }
 
 fn benchmark_plan_compilation(c: &mut Criterion) {
-    let opts = CompileMigrationOptions {
-        graph_name: Some("zz_pgq531_bench".to_string()),
-        ..CompileMigrationOptions::default()
-    };
+    let opts = CompileMigrationOptions::new().with_graph_name(Some("zz_pgq531_bench".to_string()));
     let chain_1 = chain(1);
     let chain_100 = chain(100);
 
@@ -73,7 +56,7 @@ fn benchmark_plan_compilation(c: &mut Criterion) {
                     MigrationDirection::Upgrade,
                     None,
                     None,
-                    EngineTarget::Postgres19,
+                    EngineTarget::PostgresPgq,
                     &opts,
                 )
                 .expect("compile plan");

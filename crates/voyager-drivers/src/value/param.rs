@@ -38,6 +38,7 @@ impl ParamTimezone {
 /// Genuine strings stay `ParamValue::Json(serde_json::Value::String(_))` and are never
 /// reinterpreted as dates, UUIDs, or numbers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ParamValue {
     /// Plain JSON scalar or container value (`null`, `bool`, `int`/`float`, `str`, JSON list/map).
     Json(serde_json::Value),
@@ -401,6 +402,12 @@ fn literal_to_param_depth(
                 feature: format!(
                     "unresolved parameter reference '{name}' cannot be bound as a concrete driver parameter value"
                 ),
+            },
+        )),
+        _ => Err(crate::error::NetError::CoreError(
+            voyager_ogm::Error::UnsupportedFeature {
+                dialect: "driver_params".to_string(),
+                feature: "unsupported literal parameter value".to_string(),
             },
         )),
     }

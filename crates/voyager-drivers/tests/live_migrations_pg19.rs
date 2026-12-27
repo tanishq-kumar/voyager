@@ -12,8 +12,7 @@ use voyager_drivers::migrations::{self, MigrationRunOptions};
 use voyager_drivers::postgres::PostgresConnection;
 use voyager_ogm::EntityKind;
 use voyager_ogm::migrations::{
-    MIGRATION_SCHEMA_VERSION, MigrationRevision, MigrationStep, NodeStepSpec, PropertyStepSpec,
-    RelationshipStepSpec,
+    MigrationRevision, MigrationStep, NodeStepSpec, PropertyStepSpec, RelationshipStepSpec,
 };
 
 const HOST_ENV: &str = "VOYAGER_TEST_HOST";
@@ -116,30 +115,17 @@ impl Drop for LiveCleanup {
 }
 
 fn node_revision(id: &str, parent: Option<&str>, label: &str) -> MigrationRevision {
-    let node = NodeStepSpec {
-        name: label.to_string(),
-        labels: vec![label.to_string()],
-        primary_key: Some("id".to_string()),
-        properties: BTreeMap::from([(
-            "id".to_string(),
-            PropertyStepSpec {
-                type_name: Some("INTEGER".to_string()),
-                nullable: false,
-                primary_key: true,
-                ..PropertyStepSpec::default()
-            },
-        )]),
-        fulltext_indexes: Vec::new(),
-        description: None,
-    };
-    MigrationRevision {
-        schema_version: MIGRATION_SCHEMA_VERSION,
-        id: id.to_string(),
-        parent: parent.map(str::to_string),
-        description: None,
-        upgrade: vec![MigrationStep::CreateNode(node.clone())],
-        downgrade: vec![MigrationStep::DropNode(node)],
-    }
+    let mut prop = PropertyStepSpec::new();
+    prop.type_name = Some("INTEGER".to_string());
+    prop.nullable = false;
+    prop.primary_key = true;
+    let node = NodeStepSpec::new(label)
+        .with_primary_key(Some("id".to_string()))
+        .with_properties(BTreeMap::from([("id".to_string(), prop)]));
+    MigrationRevision::new(id)
+        .with_parent(parent.map(str::to_string))
+        .with_upgrade(vec![MigrationStep::CreateNode(node.clone())])
+        .with_downgrade(vec![MigrationStep::DropNode(node)])
 }
 
 fn write_revision(dir: &Path, revision: &MigrationRevision) {
@@ -247,11 +233,9 @@ async fn test_live_pg19_in_place_graph_updates_crash_recovery_and_repair() {
     write_revision(dir.path(), &rev3);
 
     let uri = ParsedUri::parse(&format!("{base}?graph={graph}")).expect("graph uri");
-    let mut options = MigrationRunOptions {
-        migrations_dir: dir.path().to_path_buf(),
-        graph_name: Some(graph.clone()),
-        ..MigrationRunOptions::default()
-    };
+    let mut options = MigrationRunOptions::new()
+        .with_migrations_dir(dir.path().to_path_buf())
+        .with_graph_name(Some(graph.clone()));
 
     // Apply r1 and r2, then fail inside r3 at the gate query. The failure leaves
     // the graph at the r2 boundary, which must still be valid and queryable.
@@ -334,26 +318,16 @@ async fn test_live_pg19_in_place_graph_updates_crash_recovery_and_repair() {
     }
 
     // Relationship creation adds an edge table in place.
-    let relationship = RelationshipStepSpec {
-        name: rel_label.clone(),
-        type_name: rel_label.clone(),
-        source_labels: vec![labels[0].clone()],
-        target_labels: vec![labels[2].clone()],
-        directed: true,
-        properties: BTreeMap::new(),
-        fulltext_indexes: Vec::new(),
-        description: None,
-    };
+    let relationship = RelationshipStepSpec::new(rel_label.clone())
+        .with_endpoints(vec![labels[0].clone()], vec![labels[2].clone()]);
     write_revision(
         dir.path(),
-        &MigrationRevision {
-            schema_version: MIGRATION_SCHEMA_VERSION,
-            id: "0005_rel".to_string(),
-            parent: Some("0004_d".to_string()),
-            description: None,
-            upgrade: vec![MigrationStep::CreateRelationship(relationship.clone())],
-            downgrade: vec![MigrationStep::DropRelationship(relationship.clone())],
-        },
+        &MigrationRevision::new("0005_rel")
+            .with_parent(Some("0004_d".to_string()))
+            .with_upgrade(vec![MigrationStep::CreateRelationship(
+                relationship.clone(),
+            )])
+            .with_downgrade(vec![MigrationStep::DropRelationship(relationship.clone())]),
     );
     let created = migrations::upgrade(&uri, &options)
         .await
@@ -371,24 +345,18 @@ async fn test_live_pg19_in_place_graph_updates_crash_recovery_and_repair() {
 
     // Property changes replace the vertex table element (and its dependent edge)
     // in place without dropping the whole graph.
+    let mut extra_prop = PropertyStepSpec::new();
+    extra_prop.type_name = Some("INTEGER".to_string());
     write_revision(
         dir.path(),
-        &MigrationRevision {
-            schema_version: MIGRATION_SCHEMA_VERSION,
-            id: "0006_prop".to_string(),
-            parent: Some("0005_rel".to_string()),
-            description: None,
-            upgrade: vec![MigrationStep::AddProperty {
+        &MigrationRevision::new("0006_prop")
+            .with_parent(Some("0005_rel".to_string()))
+            .with_upgrade(vec![MigrationStep::AddProperty {
                 entity: EntityKind::Node,
                 label_or_type: labels[0].clone(),
                 property: "extra".to_string(),
-                spec: PropertyStepSpec {
-                    type_name: Some("INTEGER".to_string()),
-                    ..PropertyStepSpec::default()
-                },
-            }],
-            downgrade: Vec::new(),
-        },
+                spec: extra_prop,
+            }]),
     );
     let added_prop = migrations::upgrade(&uri, &options)
         .await
@@ -415,18 +383,13 @@ async fn test_live_pg19_in_place_graph_updates_crash_recovery_and_repair() {
 
     write_revision(
         dir.path(),
-        &MigrationRevision {
-            schema_version: MIGRATION_SCHEMA_VERSION,
-            id: "0007_drop_prop".to_string(),
-            parent: Some("0006_prop".to_string()),
-            description: None,
-            upgrade: vec![MigrationStep::DropProperty {
+        &MigrationRevision::new("0007_drop_prop")
+            .with_parent(Some("0006_prop".to_string()))
+            .with_upgrade(vec![MigrationStep::DropProperty {
                 entity: EntityKind::Node,
                 label_or_type: labels[0].clone(),
                 property: "extra".to_string(),
-            }],
-            downgrade: Vec::new(),
-        },
+            }]),
     );
     let dropped_prop = migrations::upgrade(&uri, &options)
         .await
@@ -441,14 +404,9 @@ async fn test_live_pg19_in_place_graph_updates_crash_recovery_and_repair() {
     // edge table itself is dropped.
     write_revision(
         dir.path(),
-        &MigrationRevision {
-            schema_version: MIGRATION_SCHEMA_VERSION,
-            id: "0008_drop_rel".to_string(),
-            parent: Some("0007_drop_prop".to_string()),
-            description: None,
-            upgrade: vec![MigrationStep::DropRelationship(relationship)],
-            downgrade: Vec::new(),
-        },
+        &MigrationRevision::new("0008_drop_rel")
+            .with_parent(Some("0007_drop_prop".to_string()))
+            .with_upgrade(vec![MigrationStep::DropRelationship(relationship)]),
     );
     let dropped_rel = migrations::upgrade(&uri, &options)
         .await

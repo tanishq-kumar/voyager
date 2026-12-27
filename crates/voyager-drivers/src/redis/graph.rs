@@ -22,6 +22,7 @@ use crate::value::{DurationParts, Point2D, Point3D, days_to_ymd, ymd_to_days};
 
 /// Parsed execution statistics from FalkorDB query execution.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct FalkorStatistics {
     /// Number of graph nodes created.
     pub nodes_created: u64,

@@ -151,7 +151,7 @@ print(memgraph.statement)
 ```
 
 `Query.compile(..., engine=...)` and `compile_query_from_spec(..., engine=...)`
-accept `postgres19`, `duckpgq`, `age`, `neo4j_community`, `neo4j_enterprise`,
+accept `postgres_pgq`, `duck_pgq`, `age`, `neo4j_community`, `neo4j_enterprise`,
 `memgraph`, and `falkordb`; `engine_version=` optionally supplies the server
 version for version-gated FalkorDB guards (`compile_query_from_spec` takes
 `engine=` and `engine_version=` as keyword-only arguments). `Session` and

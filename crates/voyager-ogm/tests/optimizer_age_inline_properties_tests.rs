@@ -456,10 +456,7 @@ fn age_moves_query_spec_node_and_edge_maps_to_where() {
         }],
         "projections": [["field", "b", "name", "b_name"]]
     });
-    let options = SpecCompileOptions {
-        use_cache: false,
-        ..SpecCompileOptions::default()
-    };
+    let options = SpecCompileOptions::new().with_use_cache(false);
     let compiled = compile_spec(&spec, "age", &options).expect("spec should compile for AGE");
 
     assert!(

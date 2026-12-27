@@ -365,7 +365,7 @@ def test_duckdb_uri_strips_query_and_stores_graph_name(
     assert b6.graph_name == "zz_primary"
 
     session = AsyncSession(bridge=b1) if is_async else Session(bridge=b1)
-    assert session.dialect == "duckpgq"
+    assert session.dialect == "duck_pgq"
     assert session.graph_name == "zz_g1"
 
 

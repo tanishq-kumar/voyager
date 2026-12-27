@@ -12,6 +12,7 @@ use crate::redact::{RedactedParams, redact_uri, redact_userinfo};
 
 /// Supported graph and relational wire database protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DatabaseProtocol {
     /// Neo4j / Memgraph Bolt binary wire protocol (`bolt://`, `neo4j://`).
     Bolt,
@@ -91,6 +92,7 @@ impl fmt::Display for DatabaseProtocol {
 /// [`ParsedUri::auth`], the userinfo of [`ParsedUri::raw`], and credential-named
 /// query parameters appear as `"***"`.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParsedUri {
     /// Resolved database protocol.
     pub protocol: DatabaseProtocol,

@@ -10,6 +10,7 @@ pub type Result<T> = std::result::Result<T, NetError>;
 /// The statement is the query that failed, with credentials redacted by the
 /// caller. Positions are optional because not every engine reports them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DatabaseErrorDetails {
     /// Human-readable error message, including the engine-native status code.
     pub message: String,

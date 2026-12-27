@@ -308,16 +308,15 @@ pub(crate) fn build_with_physical(
         if let Some(attnum) = row.get("attnum").and_then(Value::as_i64) {
             entry.columns.insert(attnum, property.clone());
             if row.get("not_null").and_then(Value::as_bool) == Some(true) {
-                builder.add_constraint(ConstraintEntry {
-                    entity,
-                    label_or_type: label.clone(),
-                    properties: vec![property],
-                    kind: ConstraintKind::Exists,
-                    property_type: None,
-                    name: None,
-                    engine_type: "NOT NULL".to_string(),
-                    confidence: None,
-                });
+                builder.add_constraint(
+                    ConstraintEntry::new(
+                        entity,
+                        label.clone(),
+                        vec![property],
+                        ConstraintKind::Exists,
+                    )
+                    .with_engine_type("NOT NULL"),
+                );
             }
         }
     }
@@ -372,16 +371,11 @@ pub(crate) fn build_with_physical(
             _ => continue,
         };
         for (label, entity, names) in single_labels(element, &int_list(row, "columns")) {
-            builder.add_constraint(ConstraintEntry {
-                entity,
-                label_or_type: label,
-                properties: names,
-                kind,
-                property_type: None,
-                name: parse::string(row, "name"),
-                engine_type: engine_type.to_string(),
-                confidence: None,
-            });
+            builder.add_constraint(
+                ConstraintEntry::new(entity, label, names, kind)
+                    .with_name(parse::string(row, "name"))
+                    .with_engine_type(engine_type),
+            );
         }
     }
 
@@ -403,29 +397,24 @@ pub(crate) fn build_with_physical(
         for (label, entity, names) in single_labels(element, &columns) {
             if is_unique && owning_constraint.is_none() {
                 // A unique index without a constraint still enforces uniqueness.
-                builder.add_constraint(ConstraintEntry {
-                    entity,
-                    label_or_type: label.clone(),
-                    properties: names.clone(),
-                    kind: ConstraintKind::Unique,
-                    property_type: None,
-                    name: name.clone(),
-                    engine_type: "UNIQUE INDEX".to_string(),
-                    confidence: None,
-                });
+                builder.add_constraint(
+                    ConstraintEntry::new(
+                        entity,
+                        label.clone(),
+                        names.clone(),
+                        ConstraintKind::Unique,
+                    )
+                    .with_name(name.clone())
+                    .with_engine_type("UNIQUE INDEX"),
+                );
                 owning_constraint = name.clone();
             }
-            builder.add_index(IndexEntry {
-                entity,
-                labels_or_types: vec![label],
-                properties: names,
-                index_type: index_kind(&method),
-                name: name.clone(),
-                owning_constraint: owning_constraint.clone(),
-                engine_type: method.clone(),
-                options: None,
-                confidence: None,
-            });
+            builder.add_index(
+                IndexEntry::new(entity, vec![label], names, index_kind(&method))
+                    .with_name(name.clone())
+                    .with_owning_constraint(owning_constraint.clone())
+                    .with_engine_type(method.clone()),
+            );
         }
     }
 
@@ -440,26 +429,29 @@ pub(crate) fn build_with_physical(
                 };
                 let relid = row.get("relid").and_then(Value::as_u64)?;
                 let alias = parse::string(row, "alias")?;
-                Some(PgqElementMapping {
-                    kind,
-                    relid,
-                    table: parse::string(row, "table_name"),
-                    alias,
-                    labels: parse::string_list(row, "labels"),
-                    key: parse::string_list(row, "key"),
-                    source_key: parse::string_list(row, "source_key"),
-                    source_alias: parse::string(row, "source_alias"),
-                    source_ref: parse::string_list(row, "source_ref"),
-                    destination_key: parse::string_list(row, "destination_key"),
-                    destination_alias: parse::string(row, "destination_alias"),
-                    destination_ref: parse::string_list(row, "destination_ref"),
-                })
+                Some(
+                    PgqElementMapping::new(
+                        kind,
+                        relid,
+                        alias,
+                        parse::string_list(row, "labels"),
+                        parse::string_list(row, "key"),
+                    )
+                    .with_table(parse::string(row, "table_name"))
+                    .with_source(
+                        parse::string_list(row, "source_key"),
+                        parse::string(row, "source_alias"),
+                        parse::string_list(row, "source_ref"),
+                    )
+                    .with_destination(
+                        parse::string_list(row, "destination_key"),
+                        parse::string(row, "destination_alias"),
+                        parse::string_list(row, "destination_ref"),
+                    ),
+                )
             })
             .collect();
-        builder.set_physical(PgqPhysicalSchema {
-            graph: graph_name.to_string(),
-            elements: parsed_elements,
-        });
+        builder.set_physical(PgqPhysicalSchema::new(graph_name, parsed_elements));
     }
 }
 

@@ -290,7 +290,7 @@ async fn exercise_bolt(
     run_outer_order: bool,
 ) -> bool {
     let started = Instant::now();
-    let mut config = ConnectionConfig::from_uri(uri);
+    let mut config = ConnectionConfig::try_from_uri(uri).expect("config");
     if let Some((user, password)) = auth {
         config = config.with_auth(user, password);
     }

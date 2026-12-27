@@ -42,6 +42,7 @@ use voyager_lex::{DialectConfig, Lexer, Span, Token, TokenKind};
 
 /// Options controlling DDL compilation and guardrails for a migration plan.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct CompileMigrationOptions {
     /// Graph name for FalkorDB, PostgreSQL SQL/PGQ, or Apache AGE.
     pub graph_name: Option<String>,
@@ -59,8 +60,58 @@ pub struct CompileMigrationOptions {
     pub expected_plan_hash: Option<String>,
 }
 
+impl CompileMigrationOptions {
+    /// Creates default migration compilation options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the target graph name.
+    pub fn with_graph_name(mut self, graph_name: Option<String>) -> Self {
+        self.graph_name = graph_name;
+        self
+    }
+
+    /// Sets the target database name bound into `plan_hash`.
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+
+    /// Configures whether unsupported constructs are skipped with warnings.
+    pub fn with_allow_unsupported(mut self, allow_unsupported: bool) -> Self {
+        self.allow_unsupported = allow_unsupported;
+        self
+    }
+
+    /// Configures read-only guardrail mode.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Configures protected guardrail mode.
+    pub fn with_protected(mut self, protected: bool) -> Self {
+        self.protected = protected;
+        self
+    }
+
+    /// Configures whether destructive steps are allowed under protected mode.
+    pub fn with_allow_destructive(mut self, allow_destructive: bool) -> Self {
+        self.allow_destructive = allow_destructive;
+        self
+    }
+
+    /// Sets the expected `plan_hash` that must match the compiled plan.
+    pub fn with_expected_plan_hash(mut self, expected_plan_hash: Option<String>) -> Self {
+        self.expected_plan_hash = expected_plan_hash;
+        self
+    }
+}
+
 /// One compiled migration step with its generated statements and safety classification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PlannedStep {
     /// Zero-based step index inside the revision.
     pub step_index: usize,
@@ -84,6 +135,7 @@ pub struct PlannedStep {
 /// How a revision synchronizes the PostgreSQL SQL/PGQ property graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum GraphSyncMode {
     /// Drop the graph and recreate it from the complete schema state.
     Rebuild,
@@ -112,6 +164,7 @@ impl fmt::Display for GraphSyncMode {
 
 /// One compiled revision inside a [`MigrationPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PlannedRevision {
     /// Revision identifier.
     pub id: String,
@@ -131,6 +184,7 @@ pub struct PlannedRevision {
 
 /// Complete compiled migration plan (usable for `plan`, `--dry-run`, `--plan-hash`, and execution).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MigrationPlan {
     /// `upgrade` or `downgrade`.
     pub direction: MigrationDirection,
@@ -1013,7 +1067,7 @@ fn ddl_dialect_for_engine(target: EngineTarget) -> (&'static str, DdlDialect) {
         }
         EngineTarget::Memgraph => ("memgraph", DdlDialect::Memgraph),
         EngineTarget::FalkorDb => ("falkordb", DdlDialect::FalkorDb),
-        EngineTarget::Postgres19 => ("postgres", DdlDialect::Sql),
+        EngineTarget::PostgresPgq => ("postgres", DdlDialect::Sql),
         EngineTarget::Age => ("age", DdlDialect::Age),
         EngineTarget::DuckPgq => ("duckdb", DdlDialect::DuckDb),
     }
@@ -2204,16 +2258,19 @@ fn compile_raw_statements(
             }
             EngineTarget::Memgraph => vec!["memgraph", "cypher"],
             EngineTarget::FalkorDb => vec!["falkordb", "falkor", "cypher"],
-            EngineTarget::Postgres19 => vec![
-                "postgres19",
+            EngineTarget::PostgresPgq => vec![
+                "postgres_pgq",
+                "sql_pgq",
                 "postgresql",
                 "postgres",
+                "postgres19",
+                "postgresql19",
+                "pg19",
                 "sql",
-                "sql_pgq",
                 "pgq",
             ],
             EngineTarget::Age => vec!["age", "apache_age", "postgres_age", "sql"],
-            EngineTarget::DuckPgq => vec!["duckpgq", "duck_pgq", "duckdb", "sql"],
+            EngineTarget::DuckPgq => vec!["duck_pgq", "duckpgq", "duckdb", "sql"],
         };
         for key in candidates {
             if let Some(list) = statements_by_dialect.get(key) {
@@ -3323,7 +3380,7 @@ fn attach_graph_statements(
 /// Returns the default database name used by drivers when no database is named in a URI or profile.
 pub fn default_database_for_target(target: EngineTarget) -> Option<&'static str> {
     match target {
-        EngineTarget::Postgres19 | EngineTarget::Age => Some("postgres"),
+        EngineTarget::PostgresPgq | EngineTarget::Age => Some("postgres"),
         EngineTarget::Neo4jCommunity | EngineTarget::Neo4jEnterprise => Some("neo4j"),
         EngineTarget::Memgraph => Some("memgraph"),
         EngineTarget::FalkorDb => Some(crate::DEFAULT_FALKORDB_GRAPH),

@@ -196,7 +196,7 @@ async fn live_introspect_neo4j() {
     let lower = prefix.to_ascii_lowercase();
     let uri = format!("bolt://neo4j:voyagerpass123@{}:7687", host());
 
-    let config = ConnectionConfig::from_uri(uri.clone());
+    let config = ConnectionConfig::try_from_uri(uri.clone()).expect("config");
     let mut connection = BoltConnection::connect(&config).await.expect("connect");
     let setup = [
         format!(
@@ -271,7 +271,7 @@ async fn live_introspect_memgraph() {
     let acted_in = format!("{prefix}ActedIn");
     let uri = format!("bolt://{}:7688", host());
 
-    let config = ConnectionConfig::from_uri(uri.clone());
+    let config = ConnectionConfig::try_from_uri(uri.clone()).expect("config");
     let mut connection = BoltConnection::connect(&config).await.expect("connect");
     let setup = [
         format!("CREATE CONSTRAINT ON (n:{person}) ASSERT n.email IS UNIQUE"),
@@ -536,7 +536,7 @@ async fn live_introspect_falkordb_over_bolt() {
     let prefix = unique;
     let uri = format!("bolt://{}:7689", host());
 
-    let config = ConnectionConfig::from_uri(uri.clone());
+    let config = ConnectionConfig::try_from_uri(uri.clone()).expect("config");
     let mut connection = match BoltConnection::connect(&config).await {
         Ok(connection) => connection,
         Err(error) => {

@@ -9,7 +9,7 @@ use voyager_drivers::engine::AsyncConnection;
 const MEMGRAPH_URI: &str = "bolt://127.0.0.1:7688";
 
 async fn is_memgraph_online() -> bool {
-    let config = ConnectionConfig::from_uri(MEMGRAPH_URI);
+    let config = ConnectionConfig::try_from_uri(MEMGRAPH_URI).expect("config");
     match BoltConnection::connect(&config).await {
         Ok(mut conn) => {
             let _ = conn.close().await;
@@ -29,7 +29,7 @@ async fn test_live_memgraph_bolt_crud_and_arrow() {
         return;
     }
 
-    let config = ConnectionConfig::from_uri(MEMGRAPH_URI);
+    let config = ConnectionConfig::try_from_uri(MEMGRAPH_URI).expect("config");
     let mut conn = BoltConnection::connect(&config)
         .await
         .expect("Failed to connect to live Memgraph");
@@ -114,7 +114,7 @@ async fn test_live_memgraph_fluent_builder_with_clause_and_pagination() {
     use voyager_ogm::emitters::CypherEmitter;
     use voyager_ogm::visitor::AstVisitor;
 
-    let config = ConnectionConfig::from_uri(MEMGRAPH_URI);
+    let config = ConnectionConfig::try_from_uri(MEMGRAPH_URI).expect("config");
     let mut conn = BoltConnection::connect(&config)
         .await
         .expect("Failed to connect to live Memgraph");
@@ -244,7 +244,7 @@ async fn test_live_memgraph_simultaneous_explain_and_profile_connections() {
     use voyager_ogm::emitters::CypherEmitter;
     use voyager_ogm::visitor::AstVisitor;
 
-    let config = ConnectionConfig::from_uri(MEMGRAPH_URI);
+    let config = ConnectionConfig::try_from_uri(MEMGRAPH_URI).expect("config");
 
     // Seed test records using a setup connection
     let mut setup_conn = BoltConnection::connect(&config)

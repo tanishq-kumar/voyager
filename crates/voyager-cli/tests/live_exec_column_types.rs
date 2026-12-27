@@ -98,6 +98,7 @@ fn literal_to_json(value: &LiteralValue) -> Value {
             json!({"srid": srid, "x": x, "y": y, "z": z})
         }
         LiteralValue::ParameterRef(name) => Value::String(name.clone()),
+        _ => Value::Null,
     }
 }
 

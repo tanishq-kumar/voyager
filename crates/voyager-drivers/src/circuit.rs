@@ -32,6 +32,7 @@ use voyager_ogm::ErrorCode;
 /// Operational lifecycle state of a [`CircuitRouter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CircuitState {
     /// Normal operation: requests are routed to the primary native engine.
     Closed,
@@ -76,6 +77,7 @@ impl std::fmt::Display for CircuitState {
 /// Execution destination determined by the [`CircuitRouter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BackendRoute {
     /// Route execution to high-throughput native Rust engine.
     Native,
@@ -115,6 +117,7 @@ impl std::fmt::Display for BackendRoute {
 /// Classification of execution errors for circuit-breaker accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ErrorClassification {
     /// Query syntax, semantic, type, or constraint error. Never trips the circuit breaker.
     Semantic,
@@ -723,6 +726,7 @@ pub fn classify_driver_exception(
 
 /// Configuration settings for [`CircuitRouter`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CircuitConfig {
     /// Number of consecutive transient failures required to trip the circuit to `Open`.
     pub failure_threshold: u32,
@@ -757,10 +761,23 @@ impl CircuitConfig {
         self.success_threshold = threshold.max(1);
         self
     }
+
+    /// Sets the consecutive failure threshold before tripping to `Open`.
+    pub fn with_failure_threshold(mut self, threshold: u32) -> Self {
+        self.failure_threshold = threshold.max(1);
+        self
+    }
+
+    /// Sets the cooldown duration before transitioning from `Open` to `HalfOpen`.
+    pub fn with_cooldown_duration(mut self, duration: Duration) -> Self {
+        self.cooldown_duration = duration;
+        self
+    }
 }
 
 /// Telemetry snapshot of circuit breaker metrics and current state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CircuitSnapshot {
     /// Active state of the circuit breaker.
     pub state: CircuitState,

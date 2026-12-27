@@ -43,6 +43,7 @@ pub const TLS_AVAILABLE: bool = cfg!(feature = "tls");
 /// [`ConnectionConfig`](crate::ConnectionConfig) can also set them programmatically,
 /// in which case each field set there wins over the URI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TlsOptions {
     /// PEM file with the CA certificates that sign the server certificate. When set, only
     /// these CAs are trusted; when unset, the operating system's root store is used.
@@ -119,6 +120,7 @@ impl TlsOptions {
 
 /// How the server certificate is checked during the TLS handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TlsVerification {
     /// Verify the chain against the trusted roots and the hostname (or `tls_server_name`).
     Full,
@@ -143,6 +145,7 @@ impl TlsVerification {
 
 /// PostgreSQL `sslmode`, with libpq semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SslMode {
     /// Plaintext only.
     Disable,

@@ -13,7 +13,9 @@ const NEO4J_USER: &str = "neo4j";
 const NEO4J_PASS: &str = "voyagerpass123";
 
 async fn is_neo4j_online() -> bool {
-    let config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let config = ConnectionConfig::try_from_uri(NEO4J_URI)
+        .expect("config")
+        .with_auth(NEO4J_USER, NEO4J_PASS);
     match BoltConnection::connect(&config).await {
         Ok(mut conn) => {
             let _ = conn.close().await;
@@ -33,7 +35,9 @@ async fn test_live_neo4j_bolt_crud_and_arrow() {
         return;
     }
 
-    let config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let config = ConnectionConfig::try_from_uri(NEO4J_URI)
+        .expect("config")
+        .with_auth(NEO4J_USER, NEO4J_PASS);
     let mut conn = BoltConnection::connect(&config)
         .await
         .expect("Failed to connect to live Neo4j");
@@ -155,7 +159,9 @@ async fn test_live_neo4j_connection_pool_concurrency() {
         return;
     }
 
-    let config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let config = ConnectionConfig::try_from_uri(NEO4J_URI)
+        .expect("config")
+        .with_auth(NEO4J_USER, NEO4J_PASS);
     let factory = Arc::new(LiveBoltFactory {
         config: config.clone(),
     });
@@ -201,7 +207,9 @@ async fn test_live_neo4j_fluent_builder_with_clause_and_pagination() {
     use voyager_ogm::emitters::CypherEmitter;
     use voyager_ogm::visitor::AstVisitor;
 
-    let config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let config = ConnectionConfig::try_from_uri(NEO4J_URI)
+        .expect("config")
+        .with_auth(NEO4J_USER, NEO4J_PASS);
     let mut conn = BoltConnection::connect(&config)
         .await
         .expect("Failed to connect to live Neo4j");
@@ -325,7 +333,9 @@ async fn test_live_neo4j_simultaneous_explain_and_profile_connections() {
     use voyager_ogm::emitters::CypherEmitter;
     use voyager_ogm::visitor::AstVisitor;
 
-    let config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let config = ConnectionConfig::try_from_uri(NEO4J_URI)
+        .expect("config")
+        .with_auth(NEO4J_USER, NEO4J_PASS);
 
     // Seed test records using a setup connection
     let mut setup_conn = BoltConnection::connect(&config)
@@ -790,12 +800,9 @@ async fn test_live_neo4j_native_transaction_rollback_after_query_timeout() {
     use voyager_drivers::engine::ResultMode;
     use voyager_drivers::{NativeTransaction, NativeTransactionState, NetError};
 
-    let cfg = PoolConfig {
-        max_size: 1,
-        ..Default::default()
-    };
+    let cfg = PoolConfig::new().with_max_size(1);
     let pool: ConnectionPool<Box<dyn AsyncConnection>> = ConnectionPool::from_fn(cfg, || async {
-        let bcfg = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+        let bcfg = ConnectionConfig::try_from_uri(NEO4J_URI)?.with_auth(NEO4J_USER, NEO4J_PASS);
         let mut c = BoltConnection::connect(&bcfg).await?;
         c.set_query_timeout(Some(Duration::from_millis(120)));
         Ok(Box::new(c) as Box<dyn AsyncConnection>)
@@ -844,7 +851,9 @@ async fn test_live_neo4j_execute_updates_last_bookmark() {
 
     use voyager_drivers::engine::ResultMode;
 
-    let bcfg = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let bcfg = ConnectionConfig::try_from_uri(NEO4J_URI)
+        .expect("config")
+        .with_auth(NEO4J_USER, NEO4J_PASS);
     let mut conn = BoltConnection::connect(&bcfg).await.unwrap();
     assert!(conn.last_bookmark.is_none());
 

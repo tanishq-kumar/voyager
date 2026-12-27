@@ -74,6 +74,7 @@ pub struct PoolMetrics {
 
 /// Snapshot of pool telemetry metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PoolMetricsSnapshot {
     /// Total number of checkout acquire requests.
     pub acquire_count: u64,

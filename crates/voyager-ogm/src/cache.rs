@@ -12,6 +12,7 @@ use crate::visitor::CompiledQuery;
 
 /// Snapshot of cache performance metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheMetrics {
     /// Number of cache lookup hits.
     pub hits: u64,

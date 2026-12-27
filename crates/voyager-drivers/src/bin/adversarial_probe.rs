@@ -11,7 +11,7 @@ const NEO4J_PASS: &str = "voyagerpass123";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let config = ConnectionConfig::try_from_uri(NEO4J_URI)?.with_auth(NEO4J_USER, NEO4J_PASS);
     let mut conn = BoltConnection::connect(&config).await?;
 
     println!(

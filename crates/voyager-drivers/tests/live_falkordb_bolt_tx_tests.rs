@@ -53,7 +53,8 @@ async fn require_falkordb_bolt() -> Option<String> {
     if !port_open(&host, 7689) {
         return skip_or_fail(&format!("FalkorDB Bolt is not reachable on {host}:7689"));
     }
-    let mut config = ConnectionConfig::from_uri(format!("bolt://{host}:7689"));
+    let mut config = ConnectionConfig::try_from_uri(format!("bolt://{host}:7689"))
+        .expect("FalkorDB URI must parse");
     config.connect_timeout = Duration::from_secs(2);
     match BoltConnection::connect(&config).await {
         Ok(mut connection) => {

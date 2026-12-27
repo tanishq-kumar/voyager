@@ -695,7 +695,7 @@ class DuckDbBridge:
         self._install_duckpgq = install_duckpgq
         self.read_only = False
         self._duckpgq_loaded = False
-        self.dialect = "duckpgq"
+        self.dialect = "duck_pgq"
 
     @property
     def graph_name(self) -> str | None:

@@ -970,3 +970,63 @@ def test_plan_never_stores_a_step_without_statements(tmp_path: Path) -> None:
                 for revision in plan["revisions"]:
                     for step in revision["steps"]:
                         assert step["statements"], (body, kind, options, step)
+
+
+def test_engine_target_canonical_and_alias_names(tmp_path: Path) -> None:
+    pg_dir = tmp_path / "pg_prio"
+    pg_dir.mkdir()
+    (pg_dir / "0001_pg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_pg",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "statements_by_dialect": {
+                            "postgres_pgq": ["SELECT 1;"],
+                            "postgres19": ["SELECT 19;"],
+                        },
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    canonical_plan = plan_migrations_offline(pg_dir, "postgres_pgq")
+    alias_plan = plan_migrations_offline(pg_dir, "postgres19")
+    assert canonical_plan["engine_target"] == "postgres_pgq"
+    assert alias_plan["engine_target"] == "postgres_pgq"
+    assert canonical_plan["plan_hash"] == alias_plan["plan_hash"]
+    assert canonical_plan["revisions"][0]["steps"][0]["statements"] == ["SELECT 1;"]
+
+    duck_dir = tmp_path / "duck_prio"
+    duck_dir.mkdir()
+    (duck_dir / "0001_duck.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_duck",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "statements_by_dialect": {
+                            "duck_pgq": ["SELECT 2;"],
+                            "duckpgq": ["SELECT 20;"],
+                        },
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    duck_canonical = plan_migrations_offline(duck_dir, "duck_pgq")
+    duck_alias = plan_migrations_offline(duck_dir, "duckpgq")
+    assert duck_canonical["engine_target"] == "duck_pgq"
+    assert duck_alias["engine_target"] == "duck_pgq"
+    assert duck_canonical["plan_hash"] == duck_alias["plan_hash"]
+    assert duck_canonical["revisions"][0]["steps"][0]["statements"] == ["SELECT 2;"]

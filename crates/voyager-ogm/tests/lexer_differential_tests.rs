@@ -17,10 +17,9 @@ use voyager_ogm::governance::legacy::{
     classify_statement_governance_for_syntax, classify_statement_mutations,
 };
 use voyager_ogm::migrations::{
-    CompileMigrationOptions, LoadedRevision, MIGRATION_SCHEMA_VERSION, MigrationChain,
-    MigrationDirection, MigrationRevision, MigrationStep, StepSafety, compile_plan, sha256_hex,
-    split_raw_statements, split_raw_statements_for_dialect,
-    split_raw_statements_for_dialect_checked,
+    CompileMigrationOptions, LoadedRevision, MigrationChain, MigrationDirection, MigrationRevision,
+    MigrationStep, StepSafety, compile_plan, sha256_hex, split_raw_statements,
+    split_raw_statements_for_dialect, split_raw_statements_for_dialect_checked,
 };
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::topology::GraphTopology;
@@ -251,25 +250,17 @@ fn corpus_and_seed_queries_match_branch_base_snapshot() {
 
         let target = parse_engine_target(&expected.engine_target);
         let chain = MigrationChain {
-            revisions: vec![LoadedRevision {
-                revision: MigrationRevision {
-                    schema_version: MIGRATION_SCHEMA_VERSION,
-                    id: "0001_snapshot".to_string(),
-                    parent: None,
-                    description: None,
-                    upgrade: vec![MigrationStep::Raw {
-                        dialect: expected.split_dialect.clone(),
-                        statement: None,
-                        statements: actual_split,
-                        statements_by_dialect: BTreeMap::new(),
-                        safety: None,
-                    }],
-                    downgrade: Vec::new(),
-                },
-                checksum: "sha256:snapshot".to_string(),
-                source_path: path.clone(),
-                raw_files: BTreeMap::new(),
-            }],
+            revisions: vec![LoadedRevision::new(
+                MigrationRevision::new("0001_snapshot").with_upgrade(vec![MigrationStep::Raw {
+                    dialect: expected.split_dialect.clone(),
+                    statement: None,
+                    statements: actual_split,
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }]),
+                "sha256:snapshot",
+                path.clone(),
+            )],
         };
         let plan = compile_plan(
             &chain,

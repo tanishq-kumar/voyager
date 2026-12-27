@@ -73,8 +73,9 @@ async fn test_compile_driver_params_and_execute_on_mock() {
 
 #[tokio::test]
 async fn test_compile_and_execute_live_neo4j() {
-    let config =
-        ConnectionConfig::from_uri("bolt://127.0.0.1:7687").with_auth("neo4j", "voyagerpass123");
+    let config = ConnectionConfig::try_from_uri("bolt://127.0.0.1:7687")
+        .expect("config")
+        .with_auth("neo4j", "voyagerpass123");
     let mut conn = match voyager_drivers::BoltConnection::connect(&config).await {
         Ok(c) => c,
         Err(e) => {

@@ -615,6 +615,7 @@ fn shell_dialect_for(
                 _ => DialectConfig::CYPHER_NEO4J,
             }
         }
+        _ => DialectConfig::CYPHER_NEO4J,
     }
 }
 
@@ -2378,7 +2379,7 @@ pub(crate) fn keywords_for(
     let sql = matches!(protocol, voyager_drivers::DatabaseProtocol::Postgres)
         || matches!(
             dialect.to_ascii_lowercase().as_str(),
-            "age" | "sql_pgq" | "duck_pgq"
+            "age" | "sql_pgq" | "duck_pgq" | "duckpgq"
         );
     if sql {
         for word in [
@@ -2981,12 +2982,10 @@ impl ShellSession {
         let client = NativeClient::new_with_options(
             &resolved.parsed.raw,
             Some(shell_pool_config()),
-            ConnectOptions {
-                age: connection_uses_age(&resolved),
-                database: connect_database(&resolved),
-                read_only: resolved.read_only,
-                ..ConnectOptions::default()
-            },
+            ConnectOptions::new()
+                .with_age(connection_uses_age(&resolved))
+                .with_database(connect_database(&resolved))
+                .with_read_only(resolved.read_only),
         )
         .map_err(|error| net_failure("shell", error))?;
         client
@@ -4044,14 +4043,13 @@ impl ShellSession {
             Some((engine, version)) => (Some(engine), version),
             None => (None, None),
         };
-        let options = SpecCompileOptions {
-            graph_name: self.resolved.cfg.effective.graph_name.clone(),
-            optimize: self.resolved.cfg.effective.optimize,
-            optimization_level: self.resolved.cfg.effective.optimization_level.clone(),
-            use_cache: false,
-            engine,
-            engine_version,
-        };
+        let options = SpecCompileOptions::new()
+            .with_graph_name(self.resolved.cfg.effective.graph_name.clone())
+            .with_optimize(self.resolved.cfg.effective.optimize)
+            .with_optimization_level(self.resolved.cfg.effective.optimization_level.clone())
+            .with_use_cache(false)
+            .with_engine(engine)
+            .with_engine_version(engine_version);
         match voyager_ogm::spec::compile(
             &parsed.spec,
             &self.resolved.cfg.effective.dialect,
@@ -4361,9 +4359,7 @@ impl ShellSession {
         }
         let schema = match voyager_drivers::introspect::introspect(
             &self.resolved.parsed,
-            &IntrospectOptions {
-                sample_size: SHELL_SCHEMA_SAMPLE_SIZE,
-            },
+            &IntrospectOptions::new().with_sample_size(SHELL_SCHEMA_SAMPLE_SIZE),
         )
         .await
         {

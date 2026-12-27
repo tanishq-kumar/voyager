@@ -308,7 +308,7 @@ fn live_sql_and_age_migrations_apply_on_pg19_and_age() {
             MigrationDirection::Upgrade,
             None,
             None,
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             &CompileMigrationOptions::default(),
         )
         .expect("compile pg19 sql migration");
@@ -372,10 +372,7 @@ fn live_sql_and_age_migrations_apply_on_pg19_and_age() {
             None,
             None,
             EngineTarget::Age,
-            &CompileMigrationOptions {
-                graph_name: Some(graph.to_string()),
-                ..CompileMigrationOptions::default()
-            },
+            &CompileMigrationOptions::new().with_graph_name(Some(graph.to_string())),
         )
         .expect("compile age sql migration");
         let stmts = plan.revisions[0].steps[0].statements.clone();

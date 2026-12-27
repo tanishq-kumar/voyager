@@ -578,7 +578,7 @@ mod tls_enabled {
     // ---------------------------------------------------------------------------
 
     async fn bolt(uri: String) -> Result<BoltConnection, NetError> {
-        BoltConnection::connect(&ConnectionConfig::from_uri(uri)).await
+        BoltConnection::connect(&ConnectionConfig::try_from_uri(uri)?).await
     }
 
     #[tokio::test]
@@ -626,9 +626,11 @@ mod tls_enabled {
         .expect("server name override");
 
         // A ConnectionConfig option wins over the URI parameter.
-        let config =
-            ConnectionConfig::from_uri(format!("bolt+s://localhost:{port}?tls_ca_file={other}"))
-                .with_tls_options(TlsOptions::new().with_ca_file(&pki.ca_file));
+        let config = ConnectionConfig::try_from_uri(format!(
+            "bolt+s://localhost:{port}?tls_ca_file={other}"
+        ))
+        .unwrap()
+        .with_tls_options(TlsOptions::new().with_ca_file(&pki.ca_file));
         BoltConnection::connect(&config)
             .await
             .expect("config CA overrides the URI CA");
@@ -1132,7 +1134,8 @@ mod tls_enabled {
     /// `ConnectionConfig::with_tls(SelfSigned)` cannot weaken a verified `+s` URI.
     #[tokio::test]
     async fn config_cannot_weaken_a_verified_bolt_uri() {
-        let config = ConnectionConfig::from_uri("bolt+s://localhost:1")
+        let config = ConnectionConfig::try_from_uri("bolt+s://localhost:1")
+            .unwrap()
             .with_tls(voyager_drivers::TlsMode::SelfSigned);
         let message = assert_tls_error(
             BoltConnection::connect(&config).await.map(|_| ()),
@@ -1307,7 +1310,9 @@ mod tls_enabled {
         }
 
         let ca = url_path(&pki.ca_file);
-        let cfg = ConnectionConfig::from_uri(format!("bolt+s://localhost:{port}?tls_ca_file={ca}"));
+        let cfg =
+            ConnectionConfig::try_from_uri(format!("bolt+s://localhost:{port}?tls_ca_file={ca}"))
+                .unwrap();
         let pool = ConnectionPool::new(
             PoolConfig::new()
                 .with_min_idle(0)

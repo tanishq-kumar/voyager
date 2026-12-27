@@ -56,6 +56,7 @@ pub enum Confidence {
 
 /// Origin metadata for a [`SchemaDocument`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SchemaSource {
     /// Whether this document is `declared` or `observed`.
     pub kind: SourceKind,
@@ -72,10 +73,10 @@ pub struct SchemaSource {
 }
 
 impl SchemaSource {
-    /// Creates a `declared` source descriptor with no target engine attached.
-    pub fn declared() -> Self {
+    /// Creates a source descriptor of `kind` with no engine metadata attached.
+    pub fn new(kind: SourceKind) -> Self {
         Self {
-            kind: SourceKind::Declared,
+            kind,
             engine: None,
             server_version: None,
             edition: None,
@@ -84,16 +85,44 @@ impl SchemaSource {
         }
     }
 
+    /// Creates a `declared` source descriptor with no target engine attached.
+    pub fn declared() -> Self {
+        Self::new(SourceKind::Declared)
+    }
+
     /// Creates an `observed` source descriptor for a named engine.
     pub fn observed(engine: impl Into<String>) -> Self {
-        Self {
-            kind: SourceKind::Observed,
-            engine: Some(engine.into()),
-            server_version: None,
-            edition: None,
-            database: None,
-            sample_size: None,
-        }
+        Self::new(SourceKind::Observed).with_engine(Some(engine.into()))
+    }
+
+    /// Sets the target or observed engine name.
+    pub fn with_engine(mut self, engine: Option<String>) -> Self {
+        self.engine = engine;
+        self
+    }
+
+    /// Sets the reported server version string.
+    pub fn with_server_version(mut self, server_version: Option<String>) -> Self {
+        self.server_version = server_version;
+        self
+    }
+
+    /// Sets the server edition string.
+    pub fn with_edition(mut self, edition: Option<String>) -> Self {
+        self.edition = edition;
+        self
+    }
+
+    /// Sets the database, graph key, or property graph name.
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+
+    /// Sets the maximum entities sampled per label/type.
+    pub fn with_sample_size(mut self, sample_size: Option<usize>) -> Self {
+        self.sample_size = sample_size;
+        self
     }
 }
 
@@ -110,6 +139,7 @@ pub enum EntityKind {
 /// Normalized constraint kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ConstraintKind {
     /// Uniqueness over the listed properties.
     Unique,
@@ -123,6 +153,7 @@ pub enum ConstraintKind {
 
 /// A schema constraint entry on a label or relationship type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ConstraintEntry {
     /// Node or relationship.
     pub entity: EntityKind,
@@ -144,6 +175,49 @@ pub struct ConstraintEntry {
 }
 
 impl ConstraintEntry {
+    /// Creates a constraint catalog entry with default `engine_type = format!("{kind:?}")`.
+    pub fn new(
+        entity: EntityKind,
+        label_or_type: impl Into<String>,
+        properties: Vec<String>,
+        kind: ConstraintKind,
+    ) -> Self {
+        Self {
+            entity,
+            label_or_type: label_or_type.into(),
+            properties,
+            kind,
+            property_type: None,
+            name: None,
+            engine_type: format!("{kind:?}"),
+            confidence: None,
+        }
+    }
+
+    /// Sets the normalized property type for `ConstraintKind::Type`.
+    pub fn with_property_type(mut self, property_type: Option<String>) -> Self {
+        self.property_type = property_type;
+        self
+    }
+
+    /// Sets the database constraint name.
+    pub fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Sets the engine-native or declared constraint type string.
+    pub fn with_engine_type(mut self, engine_type: impl Into<String>) -> Self {
+        self.engine_type = engine_type.into();
+        self
+    }
+
+    /// Sets the per-entry confidence override.
+    pub fn with_confidence(mut self, confidence: Option<Confidence>) -> Self {
+        self.confidence = confidence;
+        self
+    }
+
     /// Returns the effective confidence for this constraint given the document confidence.
     pub fn effective_confidence(&self, doc_confidence: Confidence) -> Confidence {
         self.confidence.unwrap_or(doc_confidence)
@@ -152,6 +226,7 @@ impl ConstraintEntry {
 
 /// A secondary or constraint-backing index entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct IndexEntry {
     /// Node or relationship.
     pub entity: EntityKind,
@@ -176,6 +251,57 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
+    /// Creates an index catalog entry with default `engine_type = index_type`.
+    pub fn new(
+        entity: EntityKind,
+        labels_or_types: Vec<String>,
+        properties: Vec<String>,
+        index_type: impl Into<String>,
+    ) -> Self {
+        let index_type = index_type.into();
+        Self {
+            entity,
+            labels_or_types,
+            properties,
+            engine_type: index_type.clone(),
+            index_type,
+            name: None,
+            owning_constraint: None,
+            options: None,
+            confidence: None,
+        }
+    }
+
+    /// Sets the database index name.
+    pub fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Sets the owning constraint name when this index backs a constraint.
+    pub fn with_owning_constraint(mut self, owning_constraint: Option<String>) -> Self {
+        self.owning_constraint = owning_constraint;
+        self
+    }
+
+    /// Sets the engine-native or declared index type string.
+    pub fn with_engine_type(mut self, engine_type: impl Into<String>) -> Self {
+        self.engine_type = engine_type.into();
+        self
+    }
+
+    /// Sets engine-specific index options.
+    pub fn with_options(mut self, options: Option<Value>) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Sets the per-entry confidence override.
+    pub fn with_confidence(mut self, confidence: Option<Confidence>) -> Self {
+        self.confidence = confidence;
+        self
+    }
+
     /// Returns the effective confidence for this index given the document confidence.
     pub fn effective_confidence(&self, doc_confidence: Confidence) -> Confidence {
         self.confidence.unwrap_or(doc_confidence)
@@ -184,6 +310,7 @@ impl IndexEntry {
 
 /// Vector index settings attached to a property.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VectorInfo {
     /// Embedding dimensionality, when known.
     pub dimensions: Option<i64>,
@@ -193,8 +320,44 @@ pub struct VectorInfo {
     pub index_name: Option<String>,
 }
 
+impl VectorInfo {
+    /// Creates an empty vector index metadata descriptor.
+    pub fn new() -> Self {
+        Self {
+            dimensions: None,
+            similarity: None,
+            index_name: None,
+        }
+    }
+
+    /// Sets the embedding dimensionality.
+    pub fn with_dimensions(mut self, dimensions: Option<i64>) -> Self {
+        self.dimensions = dimensions;
+        self
+    }
+
+    /// Sets the similarity metric.
+    pub fn with_similarity(mut self, similarity: Option<String>) -> Self {
+        self.similarity = similarity;
+        self
+    }
+
+    /// Sets the explicit index name.
+    pub fn with_index_name(mut self, index_name: Option<String>) -> Self {
+        self.index_name = index_name;
+        self
+    }
+}
+
+impl Default for VectorInfo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A property descriptor within a [`NodeEntry`] or [`RelationshipEntry`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PropertyEntry {
     /// Database property name.
     pub name: String,
@@ -273,6 +436,54 @@ impl PropertyEntry {
         Some(parsed)
     }
 
+    /// Sets the canonical base type name.
+    pub fn with_type_name(mut self, type_name: Option<String>) -> Self {
+        self.type_name = type_name;
+        self
+    }
+
+    /// Sets the element type for typed lists.
+    pub fn with_element_type(mut self, element_type: Option<String>) -> Self {
+        self.element_type = element_type;
+        self
+    }
+
+    /// Sets whether null / missing values are allowed.
+    pub fn with_nullable(mut self, nullable: bool) -> Self {
+        self.nullable = nullable;
+        self
+    }
+
+    /// Sets whether this property is a single-property primary key.
+    pub fn with_primary_key(mut self, primary_key: Option<bool>) -> Self {
+        self.primary_key = primary_key;
+        self
+    }
+
+    /// Sets whether this property has a single-property uniqueness constraint.
+    pub fn with_unique(mut self, unique: bool) -> Self {
+        self.unique = unique;
+        self
+    }
+
+    /// Sets whether this property has a standalone secondary index.
+    pub fn with_indexed(mut self, indexed: bool) -> Self {
+        self.indexed = indexed;
+        self
+    }
+
+    /// Sets the standalone index kind.
+    pub fn with_index_type(mut self, index_type: Option<String>) -> Self {
+        self.index_type = index_type;
+        self
+    }
+
+    /// Sets the per-property confidence override.
+    pub fn with_confidence(mut self, confidence: Option<Confidence>) -> Self {
+        self.confidence = confidence;
+        self
+    }
+
     /// Returns the effective confidence for this property given the document confidence.
     pub fn effective_confidence(&self, doc_confidence: Confidence) -> Confidence {
         self.confidence.unwrap_or(doc_confidence)
@@ -281,6 +492,7 @@ impl PropertyEntry {
 
 /// A node label / model entry in a [`SchemaDocument`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct NodeEntry {
     /// Model name (declared) or node label (observed).
     pub name: String,
@@ -302,6 +514,59 @@ pub struct NodeEntry {
 }
 
 impl NodeEntry {
+    /// Creates a node schema entry with `name` and `labels`.
+    pub fn new(name: impl Into<String>, labels: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            model: None,
+            labels,
+            description: None,
+            primary_key: None,
+            properties: BTreeMap::new(),
+            relationship_attributes: None,
+            confidence: None,
+        }
+    }
+
+    /// Sets the module-qualified model identity.
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// Sets the human-readable description.
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Sets the single-property primary key name.
+    pub fn with_primary_key(mut self, primary_key: Option<String>) -> Self {
+        self.primary_key = primary_key;
+        self
+    }
+
+    /// Sets property descriptors keyed by database property name.
+    pub fn with_properties(mut self, properties: BTreeMap<String, PropertyEntry>) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Sets declarative relationship navigation attributes.
+    pub fn with_relationship_attributes(
+        mut self,
+        attrs: Option<Vec<RelationshipDeclaration>>,
+    ) -> Self {
+        self.relationship_attributes = attrs;
+        self
+    }
+
+    /// Sets the per-node confidence override.
+    pub fn with_confidence(mut self, confidence: Option<Confidence>) -> Self {
+        self.confidence = confidence;
+        self
+    }
+
     /// Returns the effective confidence for this node entry.
     pub fn effective_confidence(&self, doc_confidence: Confidence) -> Confidence {
         self.confidence.unwrap_or(doc_confidence)
@@ -310,6 +575,7 @@ impl NodeEntry {
 
 /// A relationship type / model entry in a [`SchemaDocument`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RelationshipEntry {
     /// Model name (declared) or relationship type (observed).
     pub name: String,
@@ -334,6 +600,50 @@ pub struct RelationshipEntry {
 }
 
 impl RelationshipEntry {
+    /// Creates a directed relationship schema entry.
+    pub fn new(name: impl Into<String>, type_name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            model: None,
+            type_name: type_name.into(),
+            source_labels: Vec::new(),
+            target_labels: Vec::new(),
+            directed: true,
+            description: None,
+            properties: BTreeMap::new(),
+            confidence: None,
+        }
+    }
+
+    /// Sets allowed or sampled source and target node labels.
+    pub fn with_endpoints(
+        mut self,
+        source_labels: Vec<String>,
+        target_labels: Vec<String>,
+    ) -> Self {
+        self.source_labels = source_labels;
+        self.target_labels = target_labels;
+        self
+    }
+
+    /// Sets whether the relationship is directed.
+    pub fn with_directed(mut self, directed: bool) -> Self {
+        self.directed = directed;
+        self
+    }
+
+    /// Sets property descriptors keyed by database property name.
+    pub fn with_properties(mut self, properties: BTreeMap<String, PropertyEntry>) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Sets the per-relationship confidence override.
+    pub fn with_confidence(mut self, confidence: Option<Confidence>) -> Self {
+        self.confidence = confidence;
+        self
+    }
+
     /// Returns the effective confidence for this relationship entry.
     pub fn effective_confidence(&self, doc_confidence: Confidence) -> Confidence {
         self.confidence.unwrap_or(doc_confidence)
@@ -352,6 +662,7 @@ pub enum PgqElementKind {
 
 /// Physical mapping of one vertex or edge element from `pg_propgraph_element`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PgqElementMapping {
     /// Vertex or edge (`pgekind`).
     pub kind: PgqElementKind,
@@ -386,8 +697,67 @@ pub struct PgqElementMapping {
     pub destination_ref: Vec<String>,
 }
 
+impl PgqElementMapping {
+    /// Creates a physical SQL/PGQ element mapping.
+    pub fn new(
+        kind: PgqElementKind,
+        relid: u64,
+        alias: impl Into<String>,
+        labels: Vec<String>,
+        key: Vec<String>,
+    ) -> Self {
+        Self {
+            kind,
+            relid,
+            table: None,
+            alias: alias.into(),
+            labels,
+            key,
+            source_key: Vec::new(),
+            source_alias: None,
+            source_ref: Vec::new(),
+            destination_key: Vec::new(),
+            destination_alias: None,
+            destination_ref: Vec::new(),
+        }
+    }
+
+    /// Sets the resolved relation name.
+    pub fn with_table(mut self, table: Option<String>) -> Self {
+        self.table = table;
+        self
+    }
+
+    /// Sets the source vertex edge mapping fields.
+    pub fn with_source(
+        mut self,
+        source_key: Vec<String>,
+        source_alias: Option<String>,
+        source_ref: Vec<String>,
+    ) -> Self {
+        self.source_key = source_key;
+        self.source_alias = source_alias;
+        self.source_ref = source_ref;
+        self
+    }
+
+    /// Sets the destination vertex edge mapping fields.
+    pub fn with_destination(
+        mut self,
+        destination_key: Vec<String>,
+        destination_alias: Option<String>,
+        destination_ref: Vec<String>,
+    ) -> Self {
+        self.destination_key = destination_key;
+        self.destination_alias = destination_alias;
+        self.destination_ref = destination_ref;
+        self
+    }
+}
+
 /// Optional SQL/PGQ physical catalog block populated from `pg_propgraph_element`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PgqPhysicalSchema {
     /// Property graph name.
     pub graph: String,
@@ -395,9 +765,20 @@ pub struct PgqPhysicalSchema {
     pub elements: Vec<PgqElementMapping>,
 }
 
+impl PgqPhysicalSchema {
+    /// Creates a physical SQL/PGQ catalog block for `graph`.
+    pub fn new(graph: impl Into<String>, elements: Vec<PgqElementMapping>) -> Self {
+        Self {
+            graph: graph.into(),
+            elements,
+        }
+    }
+}
+
 /// Per-property declared metadata supplied by language bindings (such as Python
 /// `Field` constraints and static defaults) when building a declared [`SchemaDocument`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DeclaredPropertyExtras {
     /// Source language attribute name (when distinct from database property name).
     #[serde(default)]
@@ -419,6 +800,7 @@ pub struct DeclaredPropertyExtras {
 
 /// Per-model declared metadata supplied by language bindings when exporting a [`SchemaDocument`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DeclaredModelExtras {
     /// Module-qualified model identity string.
     #[serde(default)]
@@ -430,6 +812,7 @@ pub struct DeclaredModelExtras {
 
 /// Canonical Schema Spec v1 document shared across declared models and live introspection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SchemaDocument {
     /// Schema specification major version (always `1`).
     pub schema_version: u32,
@@ -463,6 +846,50 @@ impl SchemaDocument {
             indexes: Vec::new(),
             physical: None,
         }
+    }
+
+    /// Creates an empty observed [`SchemaDocument`] (`schema_version: 1`).
+    pub fn new_observed(source: SchemaSource, confidence: Confidence) -> Self {
+        Self {
+            schema_version: SCHEMA_SPEC_VERSION,
+            source,
+            confidence,
+            nodes: Vec::new(),
+            relationships: Vec::new(),
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            physical: None,
+        }
+    }
+
+    /// Sets node entries.
+    pub fn with_nodes(mut self, nodes: Vec<NodeEntry>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Sets relationship entries.
+    pub fn with_relationships(mut self, relationships: Vec<RelationshipEntry>) -> Self {
+        self.relationships = relationships;
+        self
+    }
+
+    /// Sets constraint entries.
+    pub fn with_constraints(mut self, constraints: Vec<ConstraintEntry>) -> Self {
+        self.constraints = constraints;
+        self
+    }
+
+    /// Sets index entries.
+    pub fn with_indexes(mut self, indexes: Vec<IndexEntry>) -> Self {
+        self.indexes = indexes;
+        self
+    }
+
+    /// Sets optional SQL/PGQ physical catalog block.
+    pub fn with_physical(mut self, physical: Option<PgqPhysicalSchema>) -> Self {
+        self.physical = physical;
+        self
     }
 
     /// Resolves a loaded label set to the node entry with the largest matching required signature.

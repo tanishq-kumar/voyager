@@ -148,49 +148,44 @@ fn schema_document_roundtrip_every_field_type_and_engine() {
 
     for (engine, edition, conf) in engines {
         let mut observed = declared.clone();
-        observed.source = SchemaSource {
-            kind: SourceKind::Observed,
-            engine: Some(engine.to_string()),
-            server_version: Some("1.0".to_string()),
-            edition: edition.map(str::to_string),
-            database: Some("zz_core496_db".to_string()),
-            sample_size: Some(1000),
-        };
+        observed.source = SchemaSource::observed(engine)
+            .with_server_version(Some("1.0".to_string()))
+            .with_edition(edition.map(str::to_string))
+            .with_database(Some("zz_core496_db".to_string()))
+            .with_sample_size(Some(1000));
         observed.confidence = conf;
         if engine == "postgresql" {
-            observed.physical = Some(PgqPhysicalSchema {
-                graph: "zz_core496_pg".to_string(),
-                elements: vec![
-                    PgqElementMapping {
-                        kind: PgqElementKind::Vertex,
-                        relid: 1001,
-                        table: Some("alltypes".to_string()),
-                        alias: "alltypes".to_string(),
-                        labels: vec!["AllTypes".to_string(), "Entity".to_string()],
-                        key: vec!["id".to_string()],
-                        source_key: Vec::new(),
-                        source_alias: None,
-                        source_ref: Vec::new(),
-                        destination_key: Vec::new(),
-                        destination_alias: None,
-                        destination_ref: Vec::new(),
-                    },
-                    PgqElementMapping {
-                        kind: PgqElementKind::Edge,
-                        relid: 1002,
-                        table: Some("rel".to_string()),
-                        alias: "rel".to_string(),
-                        labels: vec!["REL".to_string()],
-                        key: vec!["id".to_string()],
-                        source_key: vec!["src_id".to_string()],
-                        source_alias: Some("alltypes".to_string()),
-                        source_ref: vec!["id".to_string()],
-                        destination_key: vec!["dst_id".to_string()],
-                        destination_alias: Some("alltypes".to_string()),
-                        destination_ref: vec!["id".to_string()],
-                    },
+            observed.physical = Some(PgqPhysicalSchema::new(
+                "zz_core496_pg",
+                vec![
+                    PgqElementMapping::new(
+                        PgqElementKind::Vertex,
+                        1001,
+                        "alltypes",
+                        vec!["AllTypes".to_string(), "Entity".to_string()],
+                        vec!["id".to_string()],
+                    )
+                    .with_table(Some("alltypes".to_string())),
+                    PgqElementMapping::new(
+                        PgqElementKind::Edge,
+                        1002,
+                        "rel",
+                        vec!["REL".to_string()],
+                        vec!["id".to_string()],
+                    )
+                    .with_table(Some("rel".to_string()))
+                    .with_source(
+                        vec!["src_id".to_string()],
+                        Some("alltypes".to_string()),
+                        vec!["id".to_string()],
+                    )
+                    .with_destination(
+                        vec!["dst_id".to_string()],
+                        Some("alltypes".to_string()),
+                        vec!["id".to_string()],
+                    ),
                 ],
-            });
+            ));
         }
 
         let round = SchemaDocument::from_json_str(&observed.to_json_string().unwrap()).unwrap();
@@ -218,16 +213,9 @@ fn rejects_unsupported_schema_version_and_invalid_schema_json() {
     );
 
     let mut empty_node_doc = SchemaDocument::new_declared();
-    empty_node_doc.nodes.push(voyager_ogm::NodeEntry {
-        name: "   ".to_string(),
-        model: None,
-        labels: vec!["User".to_string()],
-        description: None,
-        primary_key: None,
-        properties: Default::default(),
-        relationship_attributes: None,
-        confidence: None,
-    });
+    empty_node_doc
+        .nodes
+        .push(voyager_ogm::NodeEntry::new("   ", vec!["User".to_string()]));
     let invalid_content = empty_node_doc.validate().unwrap_err();
     assert_eq!(
         invalid_content.code(),
@@ -244,7 +232,7 @@ fn rejects_unsupported_schema_version_and_invalid_schema_json() {
 
 #[test]
 fn per_engine_type_equivalence_classes() {
-    let pg = EngineCapabilities::for_engine(EngineTarget::Postgres19);
+    let pg = EngineCapabilities::for_engine(EngineTarget::PostgresPgq);
     assert!(pg.types_equivalent(&FieldType::String, &FieldType::Custom("VARCHAR".into())));
     assert!(pg.types_equivalent(&FieldType::String, &FieldType::Custom("TEXT".into())));
     assert!(pg.types_equivalent(&FieldType::String, &FieldType::Custom("UUID".into())));
@@ -304,32 +292,13 @@ fn doc_with_node(
         entry.element_type = ft.list_element_type();
         properties.insert(name.to_string(), entry);
     }
-    SchemaDocument {
-        schema_version: 1,
-        source: SchemaSource {
-            kind: SourceKind::Observed,
-            engine: None,
-            server_version: None,
-            edition: None,
-            database: None,
-            sample_size: None,
-        },
-        confidence,
-        nodes: vec![voyager_ogm::schema_ir::NodeEntry {
-            name: label.to_string(),
-            model: None,
-            labels: vec![label.to_string()],
-            description: None,
-            primary_key: None,
-            properties,
-            relationship_attributes: None,
-            confidence: None,
-        }],
-        relationships: Vec::new(),
-        constraints,
-        indexes,
-        physical: None,
-    }
+    SchemaDocument::new_observed(SchemaSource::new(SourceKind::Observed), confidence)
+        .with_nodes(vec![
+            voyager_ogm::schema_ir::NodeEntry::new(label, vec![label.to_string()])
+                .with_properties(properties),
+        ])
+        .with_constraints(constraints)
+        .with_indexes(indexes)
 }
 
 fn c(
@@ -341,16 +310,15 @@ fn c(
     name: Option<&str>,
     confidence: Option<Confidence>,
 ) -> ConstraintEntry {
-    ConstraintEntry {
+    ConstraintEntry::new(
         entity,
-        label_or_type: label.to_string(),
-        properties: props.iter().map(|s| s.to_string()).collect(),
+        label,
+        props.iter().map(|s| s.to_string()).collect(),
         kind,
-        property_type: prop_type.map(str::to_string),
-        name: name.map(str::to_string),
-        engine_type: format!("{kind:?}"),
-        confidence,
-    }
+    )
+    .with_property_type(prop_type.map(str::to_string))
+    .with_name(name.map(str::to_string))
+    .with_confidence(confidence)
 }
 
 fn ix(
@@ -362,17 +330,15 @@ fn ix(
     owning_constraint: Option<&str>,
     confidence: Option<Confidence>,
 ) -> IndexEntry {
-    IndexEntry {
+    IndexEntry::new(
         entity,
-        labels_or_types: vec![label.to_string()],
-        properties: props.iter().map(|s| s.to_string()).collect(),
-        index_type: index_type.to_string(),
-        name: name.map(str::to_string),
-        owning_constraint: owning_constraint.map(str::to_string),
-        engine_type: index_type.to_string(),
-        options: None,
-        confidence,
-    }
+        vec![label.to_string()],
+        props.iter().map(|s| s.to_string()).collect(),
+        index_type,
+    )
+    .with_name(name.map(str::to_string))
+    .with_owning_constraint(owning_constraint.map(str::to_string))
+    .with_confidence(confidence)
 }
 
 #[test]
@@ -480,22 +446,13 @@ fn semantic_matching_ignores_generated_names_and_backing_indexes() {
                 None,
                 None,
             ),
-            IndexEntry {
-                entity: EntityKind::Node,
-                labels_or_types: Vec::new(),
-                properties: Vec::new(),
-                index_type: "LOOKUP".to_string(),
-                name: Some("token_lookup".to_string()),
-                owning_constraint: None,
-                engine_type: "LOOKUP".to_string(),
-                options: None,
-                confidence: None,
-            },
+            IndexEntry::new(EntityKind::Node, Vec::new(), Vec::new(), "LOOKUP")
+                .with_name(Some("token_lookup".to_string())),
         ],
         Confidence::Catalog,
     );
 
-    let diff = SchemaDiff::diff(&declared, &observed, EngineTarget::Postgres19);
+    let diff = SchemaDiff::diff(&declared, &observed, EngineTarget::PostgresPgq);
     assert!(
         diff.is_empty(),
         "expected semantic match with zero diff, got: {:#?}",
@@ -516,7 +473,7 @@ fn table_driven_schema_diff_all_engines_four_buckets_and_sampled_rule() {
 
     let cases = [
         EngineCase {
-            engine: EngineTarget::Postgres19,
+            engine: EngineTarget::PostgresPgq,
             unsupported_constraint: None,
             unsupported_index: Some(ix(
                 EntityKind::Node,

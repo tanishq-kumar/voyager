@@ -311,11 +311,10 @@ fn test_age_ddl_graph_schema_targeting() {
     let doc_schema = NodeSchema::new("Doc", vec!["Doc".to_string()])
         .with_field(FieldDescriptor::new("id", FieldType::Int64).primary_key())
         .with_field(FieldDescriptor::new("title", FieldType::String))
-        .with_fulltext_index(FullTextIndexConfig {
-            name: "doc_ft_idx".to_string(),
-            properties: vec!["title".to_string()],
-            analyzer: Some("english".to_string()),
-        });
+        .with_fulltext_index(
+            FullTextIndexConfig::new("doc_ft_idx", vec!["title".to_string()])
+                .with_analyzer("english"),
+        );
 
     // 1. Default graph -> "age_graph"."Doc"
     let default_ddl = emit_node_index_ddl(&doc_schema, "age").unwrap();

@@ -235,7 +235,7 @@ fn other_engines_keep_union_in_call_byte_identical() {
         EngineTarget::Neo4jCommunity,
         EngineTarget::Neo4jEnterprise,
         EngineTarget::Memgraph,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         EngineTarget::DuckPgq,
         EngineTarget::Age,
     ] {
@@ -324,12 +324,10 @@ fn call_union_spec() -> Value {
 }
 
 fn spec_options(engine: Option<EngineTarget>, version: Option<&str>) -> SpecCompileOptions {
-    SpecCompileOptions {
-        use_cache: false,
-        engine,
-        engine_version: version.map(str::to_string),
-        ..SpecCompileOptions::default()
-    }
+    SpecCompileOptions::new()
+        .with_use_cache(false)
+        .with_engine(engine)
+        .with_engine_version(version.map(str::to_string))
 }
 
 #[test]
@@ -374,7 +372,7 @@ fn spec_compile_options_apply_the_falkordb_union_in_call_guard() {
         EngineTarget::Neo4jCommunity,
         EngineTarget::Neo4jEnterprise,
         EngineTarget::Memgraph,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         EngineTarget::DuckPgq,
         EngineTarget::Age,
     ] {
@@ -387,26 +385,19 @@ fn spec_compile_options_apply_the_falkordb_union_in_call_guard() {
 #[test]
 fn spec_compile_with_report_and_cache_distinguish_engine_version() {
     let spec = call_union_spec();
-    let affected = SpecCompileOptions {
-        use_cache: true,
-        engine: Some(EngineTarget::FalkorDb),
-        engine_version: Some("4.14.0".to_string()),
-        ..SpecCompileOptions::default()
-    };
+    let affected = SpecCompileOptions::new()
+        .with_use_cache(true)
+        .with_engine(Some(EngineTarget::FalkorDb))
+        .with_engine_version(Some("4.14.0".to_string()));
     let error = compile_spec(&spec, "falkordb", &affected).expect_err("affected version refused");
     assert_eq!(error.code(), ErrorCode::UnsupportedFeature);
-    let fixed = SpecCompileOptions {
-        use_cache: true,
-        engine: Some(EngineTarget::FalkorDb),
-        engine_version: Some("6.0.4".to_string()),
-        ..SpecCompileOptions::default()
-    };
+    let fixed = SpecCompileOptions::new()
+        .with_use_cache(true)
+        .with_engine(Some(EngineTarget::FalkorDb))
+        .with_engine_version(Some("6.0.4".to_string()));
     let compiled = compile_spec(&spec, "falkordb", &fixed).expect("fixed version allowed");
     assert!(compiled.compiled.statement.contains("UNION"));
-    let unguarded = SpecCompileOptions {
-        use_cache: true,
-        ..SpecCompileOptions::default()
-    };
+    let unguarded = SpecCompileOptions::new().with_use_cache(true);
     let baseline = compile_spec(&spec, "falkordb", &unguarded).expect("unguarded allowed");
     assert_eq!(compiled.compiled.statement, baseline.compiled.statement);
 

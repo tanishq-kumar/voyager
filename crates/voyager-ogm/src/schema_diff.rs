@@ -30,11 +30,29 @@ use crate::schema_ir::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[non_exhaustive]
 pub enum EngineTarget {
     /// PostgreSQL SQL/PGQ engine profile (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build).
-    Postgres19,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            rename = "postgres_pgq",
+            alias = "postgres19",
+            alias = "postgresql19",
+            alias = "pg19",
+            alias = "postgres",
+            alias = "postgresql",
+            alias = "sql",
+            alias = "sql_pgq",
+            alias = "pgq"
+        )
+    )]
+    PostgresPgq,
     /// DuckDB with DuckPGQ.
-    #[cfg_attr(feature = "serde", serde(rename = "duckpgq", alias = "duck_pgq"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(rename = "duck_pgq", alias = "duckpgq", alias = "duckdb")
+    )]
     DuckPgq,
     /// PostgreSQL with Apache AGE.
     Age,
@@ -53,8 +71,8 @@ impl EngineTarget {
     /// Canonical lowercase identifier for this engine profile.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Postgres19 => "postgres19",
-            Self::DuckPgq => "duckpgq",
+            Self::PostgresPgq => "postgres_pgq",
+            Self::DuckPgq => "duck_pgq",
             Self::Age => "age",
             Self::Neo4jCommunity => "neo4j_community",
             Self::Neo4jEnterprise => "neo4j_enterprise",
@@ -67,7 +85,7 @@ impl EngineTarget {
     pub fn is_cypher_family(self) -> bool {
         match self {
             Self::Neo4jCommunity | Self::Neo4jEnterprise | Self::Memgraph | Self::FalkorDb => true,
-            Self::Postgres19 | Self::DuckPgq | Self::Age => false,
+            Self::PostgresPgq | Self::DuckPgq | Self::Age => false,
         }
     }
 
@@ -76,9 +94,9 @@ impl EngineTarget {
         let norm = engine.trim().to_ascii_lowercase();
         let ed = edition.map(|e| e.trim().to_ascii_lowercase());
         match norm.as_str() {
-            "postgres" | "postgresql" | "pg19" | "postgres19" | "postgresql19" | "sql"
-            | "sql_pgq" | "pgq" => Ok(Self::Postgres19),
-            "duckdb" | "duckpgq" | "duck_pgq" => Ok(Self::DuckPgq),
+            "postgres_pgq" | "postgres" | "postgresql" | "pg19" | "postgres19"
+            | "postgresql19" | "sql" | "sql_pgq" | "pgq" => Ok(Self::PostgresPgq),
+            "duck_pgq" | "duckpgq" | "duckdb" => Ok(Self::DuckPgq),
             "age" | "apache_age" | "postgres_age" => Ok(Self::Age),
             "neo4j" | "cypher" | "cypher_25" | "opencypher" => match ed.as_deref() {
                 Some("enterprise") => Ok(Self::Neo4jEnterprise),
@@ -90,7 +108,7 @@ impl EngineTarget {
             "falkordb" | "falkor" => Ok(Self::FalkorDb),
             _ => Err(Error::UnsupportedDialect {
                 dialect: engine.to_string(),
-                feature: "schema capabilities and diffing (supported: postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb)".to_string(),
+                feature: "schema capabilities and diffing (supported: postgres_pgq, duck_pgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb)".to_string(),
             }),
         }
     }
@@ -117,6 +135,7 @@ impl FromStr for EngineTarget {
 
 /// Canonical per-engine type equivalence class used when comparing types in [`SchemaDiff`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TypeEquivalenceClass {
     /// Textual string family (`STRING`, `TEXT`, `VARCHAR`, `UUID`, ...).
     String,
@@ -150,6 +169,7 @@ pub enum TypeEquivalenceClass {
 
 /// Per-engine DDL, introspection, constraint, index, and type capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EngineCapabilities {
     /// Target engine profile.
     pub target: EngineTarget,
@@ -219,7 +239,7 @@ impl EngineCapabilities {
     /// Returns the capability profile for `target`.
     pub fn for_engine(target: EngineTarget) -> Self {
         match target {
-            EngineTarget::Postgres19 => Self {
+            EngineTarget::PostgresPgq => Self {
                 target,
                 supports_catalog_introspection: true,
                 supports_multi_label_nodes: true,
@@ -468,7 +488,7 @@ impl EngineCapabilities {
             FieldType::Point => TypeEquivalenceClass::Point,
             FieldType::Map => TypeEquivalenceClass::Map,
             FieldType::Any => match self.target {
-                EngineTarget::Postgres19 | EngineTarget::DuckPgq => TypeEquivalenceClass::String,
+                EngineTarget::PostgresPgq | EngineTarget::DuckPgq => TypeEquivalenceClass::String,
                 _ => TypeEquivalenceClass::Any,
             },
             FieldType::List(inner) => {
@@ -520,7 +540,7 @@ impl EngineCapabilities {
             "VECTOR"
                 if matches!(
                     self.target,
-                    EngineTarget::Postgres19 | EngineTarget::DuckPgq
+                    EngineTarget::PostgresPgq | EngineTarget::DuckPgq
                 ) =>
             {
                 TypeEquivalenceClass::List(Box::new(TypeEquivalenceClass::Float64))
@@ -540,7 +560,7 @@ impl EngineCapabilities {
         // On SQL engines `List(Any)` maps to `TEXT[]`, which matches `List(String)`.
         if matches!(
             self.target,
-            EngineTarget::Postgres19 | EngineTarget::DuckPgq
+            EngineTarget::PostgresPgq | EngineTarget::DuckPgq
         ) && matches!(
             (&ca, &cb),
             (TypeEquivalenceClass::List(x), TypeEquivalenceClass::List(y))
@@ -681,6 +701,7 @@ pub fn normalize_index_kind(raw: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[non_exhaustive]
 pub enum DiffSeverity {
     /// Safe addition (new label, property, constraint, index, or endpoint).
     Additive,
@@ -696,6 +717,7 @@ pub enum DiffSeverity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[non_exhaustive]
 pub enum DiffChangeKind {
     /// Add a new node label.
     AddNode,
@@ -736,6 +758,7 @@ pub enum DiffChangeKind {
 /// A single classified schema difference.
 #[cfg(feature = "serde")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SchemaChange {
     /// Classification bucket (`additive`, `destructive`, `unsupported_by_engine`, `unverifiable`).
     pub severity: DiffSeverity,
@@ -757,6 +780,7 @@ pub struct SchemaChange {
 /// under a target engine's [`EngineCapabilities`].
 #[cfg(feature = "serde")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SchemaDiff {
     /// Engine profile whose capabilities drove this diff.
     #[serde(rename = "engine_target")]

@@ -65,7 +65,7 @@ mod legacy_5cd7a72 {
                     return Err(err);
                 }
             }
-            BackendDialect::Postgres19 | BackendDialect::Age => {}
+            BackendDialect::PostgresPgq | BackendDialect::Age => {}
         }
         Ok(())
     }

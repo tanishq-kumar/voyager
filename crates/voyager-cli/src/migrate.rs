@@ -488,7 +488,7 @@ fn parse_engine_target(command: &str, raw: &str) -> Result<EngineTarget, Failure
         invalid_input(
             command,
             format!(
-                "unknown dialect '{raw}'; choose from: postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb"
+                "unknown dialect '{raw}'; choose from: postgres_pgq, duck_pgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb"
             ),
         )
     })
@@ -521,12 +521,13 @@ fn validate_migrations_dir(command: &str, path: &Path) -> Result<(), Failure> {
 
 fn engine_product_for_target(target: EngineTarget) -> (&'static str, &'static str) {
     match target {
-        EngineTarget::Postgres19 => ("postgresql", "postgres"),
+        EngineTarget::PostgresPgq => ("postgresql", "postgres"),
         EngineTarget::DuckPgq => ("duckdb", "duckdb"),
         EngineTarget::Age => ("age", "postgres"),
         EngineTarget::Neo4jCommunity | EngineTarget::Neo4jEnterprise => ("neo4j", "bolt"),
         EngineTarget::Memgraph => ("memgraph", "bolt"),
         EngineTarget::FalkorDb => ("falkordb", "redis"),
+        _ => ("unknown", "unknown"),
     }
 }
 
@@ -789,10 +790,7 @@ pub(crate) async fn run_migrate(
                 "status",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    migrations_dir: migrations_dir.clone(),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new().with_migrations_dir(migrations_dir.clone()),
                 out,
             )?;
             let parsed = resolve_cfg_uri("status", &cfg)?;
@@ -800,14 +798,13 @@ pub(crate) async fn run_migrate(
             validate_migrations_dir("status", &migrations_dir)?;
             let declared =
                 resolve_schema_input("status", schema.as_deref(), &cfg, trust_schema_command)?;
-            let drift_opts = DriftOptions {
-                sample_size: sample_size.unwrap_or(cfg.defaults.sample_size),
-                label_prefix,
-                graph_name: cfg.effective.graph_name.clone(),
-                database: cfg.effective.database.clone(),
-                dialect: explicit_dialect_override(&cfg, None),
-                sum_file: cfg.migrations.sum_file.clone(),
-            };
+            let drift_opts = DriftOptions::new()
+                .with_sample_size(sample_size.unwrap_or(cfg.defaults.sample_size))
+                .with_label_prefix(label_prefix)
+                .with_graph_name(cfg.effective.graph_name.clone())
+                .with_database(cfg.effective.database.clone())
+                .with_dialect(explicit_dialect_override(&cfg, None))
+                .with_sum_file(cfg.migrations.sum_file.clone());
             let report = {
                 let _spin = out.spinner("Checking migration status...");
                 crate::exec_cmd::run_with_cancel("migrate status", async {
@@ -885,13 +882,17 @@ pub(crate) async fn run_migrate(
                 "plan",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    migrations_dir: migrations_dir.clone(),
-                    protected: resolve_tri_bool(protected, no_protected),
-                    allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
-                    allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new()
+                    .with_migrations_dir(migrations_dir.clone())
+                    .with_protected(resolve_tri_bool(protected, no_protected))
+                    .with_allow_destructive(resolve_tri_bool(
+                        allow_destructive,
+                        no_allow_destructive,
+                    ))
+                    .with_allow_unsupported(resolve_tri_bool(
+                        allow_unsupported,
+                        no_allow_unsupported,
+                    )),
                 out,
             )?;
             if !confirm_guardrail_loosening("plan", &cfg, false, no_protected, out)? {
@@ -908,18 +909,16 @@ pub(crate) async fn run_migrate(
             let plan_result = if cfg.effective.uri.is_some() && cli_dialect.is_none() {
                 let parsed = resolve_cfg_uri("plan", &cfg)?;
                 validate_migrations_dir("plan", &migrations_dir)?;
-                let opts = MigrationRunOptions {
-                    migrations_dir,
-                    sum_file: cfg.migrations.sum_file.clone(),
-                    to: effective_to,
-                    protected: cfg.effective.protected,
-                    allow_destructive: cfg.effective.allow_destructive,
-                    allow_unsupported: cfg.effective.allow_unsupported,
-                    graph_name: cfg.effective.graph_name.clone(),
-                    database: cfg.effective.database.clone(),
-                    dialect: explicit_dialect_override(&cfg, None),
-                    ..MigrationRunOptions::default()
-                };
+                let opts = MigrationRunOptions::new()
+                    .with_migrations_dir(migrations_dir)
+                    .with_sum_file(cfg.migrations.sum_file.clone())
+                    .with_to(effective_to)
+                    .with_protected(cfg.effective.protected)
+                    .with_allow_destructive(cfg.effective.allow_destructive)
+                    .with_allow_unsupported(cfg.effective.allow_unsupported)
+                    .with_graph_name(cfg.effective.graph_name.clone())
+                    .with_database(cfg.effective.database.clone())
+                    .with_dialect(explicit_dialect_override(&cfg, None));
                 let _spin = out.spinner("Planning migrations...");
                 let plan = crate::exec_cmd::run_with_cancel("migrate plan", async {
                     live_plan(&parsed, dir_kind, &opts)
@@ -955,9 +954,10 @@ pub(crate) async fn run_migrate(
                         ),
                         DatabaseProtocol::Redis => target == EngineTarget::FalkorDb,
                         DatabaseProtocol::Postgres => {
-                            matches!(target, EngineTarget::Postgres19 | EngineTarget::Age)
+                            matches!(target, EngineTarget::PostgresPgq | EngineTarget::Age)
                         }
                         DatabaseProtocol::DuckDb => target == EngineTarget::DuckPgq,
+                        _ => false,
                     });
                 let identity = resolve_migration_target_identity(
                     configured_uri.as_ref(),
@@ -966,15 +966,12 @@ pub(crate) async fn run_migrate(
                     cfg.effective.database.as_deref(),
                 )
                 .map_err(|e| map_net_err("plan", e))?;
-                let opts = CompileMigrationOptions {
-                    graph_name: identity.graph_name,
-                    database: identity.database,
-                    allow_unsupported: cfg.effective.allow_unsupported,
-                    read_only: false,
-                    protected: cfg.effective.protected,
-                    allow_destructive: cfg.effective.allow_destructive,
-                    expected_plan_hash: None,
-                };
+                let opts = CompileMigrationOptions::new()
+                    .with_graph_name(identity.graph_name)
+                    .with_database(identity.database)
+                    .with_allow_unsupported(cfg.effective.allow_unsupported)
+                    .with_protected(cfg.effective.protected)
+                    .with_allow_destructive(cfg.effective.allow_destructive);
                 let compiled = compile_plan(
                     &chain,
                     dir_kind,
@@ -1024,14 +1021,18 @@ pub(crate) async fn run_migrate(
                 "apply",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    migrations_dir: migrations_dir.clone(),
-                    read_only: resolve_tri_bool(read_only, no_read_only),
-                    protected: resolve_tri_bool(protected, no_protected),
-                    allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
-                    allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new()
+                    .with_migrations_dir(migrations_dir.clone())
+                    .with_read_only(resolve_tri_bool(read_only, no_read_only))
+                    .with_protected(resolve_tri_bool(protected, no_protected))
+                    .with_allow_destructive(resolve_tri_bool(
+                        allow_destructive,
+                        no_allow_destructive,
+                    ))
+                    .with_allow_unsupported(resolve_tri_bool(
+                        allow_unsupported,
+                        no_allow_unsupported,
+                    )),
                 out,
             )?;
             if !confirm_guardrail_loosening("apply", &cfg, no_read_only, no_protected, out)? {
@@ -1041,23 +1042,23 @@ pub(crate) async fn run_migrate(
             emit_guardrail_override_warnings(&cfg, out);
             let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             validate_migrations_dir("apply", &migrations_dir)?;
-            let opts = MigrationRunOptions {
-                migrations_dir,
-                sum_file: cfg.migrations.sum_file.clone(),
-                to: normalize_upgrade_target(to.or_else(|| cfg.migrations.default_target.clone())),
-                dry_run,
-                plan_hash,
-                resume,
-                read_only: cfg.effective.read_only,
-                protected: cfg.effective.protected,
-                allow_destructive: cfg.effective.allow_destructive,
-                allow_unsupported: cfg.effective.allow_unsupported,
-                graph_name: cfg.effective.graph_name.clone(),
-                database: cfg.effective.database.clone(),
-                dialect: explicit_dialect_override(&cfg, None),
-                lock_ttl_seconds: lock_ttl.unwrap_or(cfg.migrations.lock_ttl_seconds),
-                owner_id: None,
-            };
+            let opts = MigrationRunOptions::new()
+                .with_migrations_dir(migrations_dir)
+                .with_sum_file(cfg.migrations.sum_file.clone())
+                .with_to(normalize_upgrade_target(
+                    to.or_else(|| cfg.migrations.default_target.clone()),
+                ))
+                .with_dry_run(dry_run)
+                .with_plan_hash(plan_hash)
+                .with_resume(resume)
+                .with_read_only(cfg.effective.read_only)
+                .with_protected(cfg.effective.protected)
+                .with_allow_destructive(cfg.effective.allow_destructive)
+                .with_allow_unsupported(cfg.effective.allow_unsupported)
+                .with_graph_name(cfg.effective.graph_name.clone())
+                .with_database(cfg.effective.database.clone())
+                .with_dialect(explicit_dialect_override(&cfg, None))
+                .with_lock_ttl_seconds(lock_ttl.unwrap_or(cfg.migrations.lock_ttl_seconds));
             let result = {
                 let _spin = out.spinner("Applying migrations...");
                 crate::exec_cmd::run_with_cancel("migrate apply", async {
@@ -1099,14 +1100,18 @@ pub(crate) async fn run_migrate(
                 "downgrade",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    migrations_dir: migrations_dir.clone(),
-                    read_only: resolve_tri_bool(read_only, no_read_only),
-                    protected: resolve_tri_bool(protected, no_protected),
-                    allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
-                    allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new()
+                    .with_migrations_dir(migrations_dir.clone())
+                    .with_read_only(resolve_tri_bool(read_only, no_read_only))
+                    .with_protected(resolve_tri_bool(protected, no_protected))
+                    .with_allow_destructive(resolve_tri_bool(
+                        allow_destructive,
+                        no_allow_destructive,
+                    ))
+                    .with_allow_unsupported(resolve_tri_bool(
+                        allow_unsupported,
+                        no_allow_unsupported,
+                    )),
                 out,
             )?;
             if !confirm_guardrail_loosening("downgrade", &cfg, no_read_only, no_protected, out)? {
@@ -1116,23 +1121,21 @@ pub(crate) async fn run_migrate(
             emit_guardrail_override_warnings(&cfg, out);
             let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             validate_migrations_dir("downgrade", &migrations_dir)?;
-            let opts = MigrationRunOptions {
-                migrations_dir,
-                sum_file: cfg.migrations.sum_file.clone(),
-                to,
-                dry_run,
-                plan_hash,
-                resume,
-                read_only: cfg.effective.read_only,
-                protected: cfg.effective.protected,
-                allow_destructive: cfg.effective.allow_destructive,
-                allow_unsupported: cfg.effective.allow_unsupported,
-                graph_name: cfg.effective.graph_name.clone(),
-                database: cfg.effective.database.clone(),
-                dialect: explicit_dialect_override(&cfg, None),
-                lock_ttl_seconds: lock_ttl.unwrap_or(cfg.migrations.lock_ttl_seconds),
-                owner_id: None,
-            };
+            let opts = MigrationRunOptions::new()
+                .with_migrations_dir(migrations_dir)
+                .with_sum_file(cfg.migrations.sum_file.clone())
+                .with_to(to)
+                .with_dry_run(dry_run)
+                .with_plan_hash(plan_hash)
+                .with_resume(resume)
+                .with_read_only(cfg.effective.read_only)
+                .with_protected(cfg.effective.protected)
+                .with_allow_destructive(cfg.effective.allow_destructive)
+                .with_allow_unsupported(cfg.effective.allow_unsupported)
+                .with_graph_name(cfg.effective.graph_name.clone())
+                .with_database(cfg.effective.database.clone())
+                .with_dialect(explicit_dialect_override(&cfg, None))
+                .with_lock_ttl_seconds(lock_ttl.unwrap_or(cfg.migrations.lock_ttl_seconds));
             // A dry run takes no lock and executes no DDL, so it never asks for confirmation
             // (matching `migrate apply --dry-run`).
             if !dry_run
@@ -1183,10 +1186,7 @@ pub(crate) async fn run_migrate(
                 "lint",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    migrations_dir: migrations_dir.clone(),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new().with_migrations_dir(migrations_dir.clone()),
                 out,
             )?;
             let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
@@ -1248,10 +1248,7 @@ pub(crate) async fn run_migrate(
                 "validate",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    migrations_dir: migrations_dir.clone(),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new().with_migrations_dir(migrations_dir.clone()),
                 out,
             )?;
             let check_db = !no_db && cfg.effective.uri.is_some();
@@ -1275,13 +1272,11 @@ pub(crate) async fn run_migrate(
             }
             if check_db {
                 let parsed = resolve_cfg_uri("validate", &cfg)?;
-                let drift_opts = DriftOptions {
-                    graph_name: cfg.effective.graph_name.clone(),
-                    database: cfg.effective.database.clone(),
-                    dialect: explicit_dialect_override(&cfg, None),
-                    sum_file: cfg.migrations.sum_file.clone(),
-                    ..DriftOptions::default()
-                };
+                let drift_opts = DriftOptions::new()
+                    .with_graph_name(cfg.effective.graph_name.clone())
+                    .with_database(cfg.effective.database.clone())
+                    .with_dialect(explicit_dialect_override(&cfg, None))
+                    .with_sum_file(cfg.migrations.sum_file.clone());
                 let st = {
                     let _spin = out.spinner("Validating migrations against database...");
                     crate::exec_cmd::run_with_cancel("migrate validate", async {
@@ -1354,14 +1349,13 @@ pub(crate) async fn run_migrate(
                             "Either --schema or [project] schema_command must be configured for `voyager migrate drift`",
                         )
                     })?;
-            let opts = DriftOptions {
-                sample_size: sample_size.unwrap_or(cfg.defaults.sample_size),
-                label_prefix,
-                graph_name: cfg.effective.graph_name.clone(),
-                database: cfg.effective.database.clone(),
-                dialect: explicit_dialect_override(&cfg, None),
-                sum_file: cfg.migrations.sum_file.clone(),
-            };
+            let opts = DriftOptions::new()
+                .with_sample_size(sample_size.unwrap_or(cfg.defaults.sample_size))
+                .with_label_prefix(label_prefix)
+                .with_graph_name(cfg.effective.graph_name.clone())
+                .with_database(cfg.effective.database.clone())
+                .with_dialect(explicit_dialect_override(&cfg, None))
+                .with_sum_file(cfg.migrations.sum_file.clone());
             let report = {
                 let _spin = out.spinner("Checking schema drift...");
                 crate::exec_cmd::run_with_cancel("migrate drift", async {
@@ -1409,10 +1403,7 @@ pub(crate) async fn run_migrate(
                 "unlock",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    read_only: resolve_tri_bool(read_only, no_read_only),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new().with_read_only(resolve_tri_bool(read_only, no_read_only)),
                 out,
             )?;
             if !confirm_guardrail_loosening("unlock", &cfg, no_read_only, false, out)? {
@@ -1492,10 +1483,7 @@ pub(crate) async fn run_migrate(
                 "progress clear",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    read_only: resolve_tri_bool(read_only, no_read_only),
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new().with_read_only(resolve_tri_bool(read_only, no_read_only)),
                 out,
             )?;
             if !confirm_guardrail_loosening("progress clear", &cfg, no_read_only, false, out)? {

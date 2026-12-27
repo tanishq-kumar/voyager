@@ -1290,14 +1290,9 @@ fn test_optimizer_aggressive_keeps_variables_used_in_bare_path_subquery() {
         "matches": [{"paths": [[["node", "_p_0", ["Person"]]]]}],
         "projections": [["expr", ["exists", path], "ok"]],
     });
-    let options = SpecCompileOptions {
-        graph_name: None,
-        optimize: true,
-        optimization_level: "aggressive".to_string(),
-        use_cache: false,
-        engine: None,
-        engine_version: None,
-    };
+    let options = SpecCompileOptions::new()
+        .with_optimization_level("aggressive")
+        .with_use_cache(false);
     let (compiled, report) = compile_with_report(&spec, "cypher", &options).unwrap();
 
     assert!(

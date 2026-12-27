@@ -90,17 +90,9 @@ fn test_compile_bulk_create_writes_every_declared_label() {
 
 #[test]
 fn test_compile_bulk_merge_adds_extra_labels_on_create_only() {
-    let query = compile_bulk_merge_split(&BulkMergeConfig {
-        label: "Person",
-        key_property: "id",
-        properties: &["name"],
-        create_only_properties: &[],
-        extra_labels: &["Employee"],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "cypher",
-        graph_name: None,
-    })
+    let query = compile_bulk_merge_split(
+        &BulkMergeConfig::new("Person", "id", &["name"], "cypher").with_extra_labels(&["Employee"]),
+    )
     .unwrap();
     assert_eq!(
         query.statement,
@@ -114,17 +106,9 @@ fn test_multi_label_writes_reject_age_and_iso_gql_merge() {
         .expect_err("Apache AGE has one label per vertex");
     assert_eq!(age_create.code(), ErrorCode::UnsupportedFeature);
 
-    let age_merge = compile_bulk_merge_split(&BulkMergeConfig {
-        label: "Person",
-        key_property: "id",
-        properties: &["name"],
-        create_only_properties: &[],
-        extra_labels: &["Employee"],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "age",
-        graph_name: None,
-    })
+    let age_merge = compile_bulk_merge_split(
+        &BulkMergeConfig::new("Person", "id", &["name"], "age").with_extra_labels(&["Employee"]),
+    )
     .expect_err("Apache AGE has one label per vertex");
     assert_eq!(age_merge.code(), ErrorCode::UnsupportedFeature);
     assert!(matches!(
@@ -132,17 +116,10 @@ fn test_multi_label_writes_reject_age_and_iso_gql_merge() {
         Error::UnsupportedFeature { feature, .. } if feature.contains("Apache AGE")
     ));
 
-    let gql_merge = compile_bulk_merge_split(&BulkMergeConfig {
-        label: "Person",
-        key_property: "id",
-        properties: &["name"],
-        create_only_properties: &[],
-        extra_labels: &["Employee"],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "iso_gql",
-        graph_name: None,
-    })
+    let gql_merge = compile_bulk_merge_split(
+        &BulkMergeConfig::new("Person", "id", &["name"], "iso_gql")
+            .with_extra_labels(&["Employee"]),
+    )
     .expect_err("ISO GQL UPSERT has no create-only branch");
     assert_eq!(gql_merge.code(), ErrorCode::UnsupportedFeature);
 }
@@ -194,17 +171,10 @@ fn test_compile_bulk_create_rejects_an_invalid_label_before_the_node_variable() 
 
 #[test]
 fn test_compile_bulk_merge_adds_multiple_extra_labels_on_create() {
-    let query = compile_bulk_merge_split(&BulkMergeConfig {
-        label: "Person",
-        key_property: "id",
-        properties: &["name"],
-        create_only_properties: &[],
-        extra_labels: &["Employee", "Manager"],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "cypher",
-        graph_name: None,
-    })
+    let query = compile_bulk_merge_split(
+        &BulkMergeConfig::new("Person", "id", &["name"], "cypher")
+            .with_extra_labels(&["Employee", "Manager"]),
+    )
     .unwrap();
     assert_eq!(
         query.statement,
@@ -214,17 +184,9 @@ fn test_compile_bulk_merge_adds_multiple_extra_labels_on_create() {
 
 #[test]
 fn test_compile_bulk_merge_deduplicates_extra_labels_and_drops_the_storage_label() {
-    let query = compile_bulk_merge_split(&BulkMergeConfig {
-        label: "A",
-        key_property: "id",
-        properties: &["name"],
-        create_only_properties: &[],
-        extra_labels: &["A", "B", "B"],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "cypher",
-        graph_name: None,
-    })
+    let query = compile_bulk_merge_split(
+        &BulkMergeConfig::new("A", "id", &["name"], "cypher").with_extra_labels(&["A", "B", "B"]),
+    )
     .unwrap();
     assert_eq!(
         query.statement,
@@ -236,17 +198,10 @@ fn test_compile_bulk_merge_deduplicates_extra_labels_and_drops_the_storage_label
 fn test_compile_bulk_merge_create_only_properties() {
     let props = ["name"];
     let create_only = ["status"];
-    let query = compile_bulk_merge_split(&BulkMergeConfig {
-        label: "Person",
-        key_property: "id",
-        properties: &props,
-        create_only_properties: &create_only,
-        extra_labels: &[],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "cypher",
-        graph_name: None,
-    })
+    let query = compile_bulk_merge_split(
+        &BulkMergeConfig::new("Person", "id", &props, "cypher")
+            .with_create_only_properties(&create_only),
+    )
     .unwrap();
 
     assert_eq!(

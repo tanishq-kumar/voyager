@@ -51,6 +51,7 @@ pub(crate) fn constraint_line(constraint: &ConstraintEntry) -> String {
         ConstraintKind::Exists => "exists",
         ConstraintKind::Key => "key",
         ConstraintKind::Type => "type",
+        _ => "other",
     };
     let mut line = format!(
         "  {kind} {} {}({})",

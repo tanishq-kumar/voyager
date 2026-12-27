@@ -186,6 +186,7 @@ impl<'a> IntoIterator for &'a ResultMap {
 
 /// Graph node decoded into [`ResultValue`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ResultNode {
     /// Internal integer node identifier.
     pub id: i64,
@@ -198,6 +199,22 @@ pub struct ResultNode {
 }
 
 impl ResultNode {
+    /// Creates a [`ResultNode`] with no Bolt v5+ element identifier.
+    pub fn new(id: i64, labels: Vec<Arc<str>>, properties: ResultMap) -> Self {
+        Self {
+            id,
+            labels,
+            properties,
+            element_id: None,
+        }
+    }
+
+    /// Sets the optional string element identifier (Bolt v5+).
+    pub fn with_element_id(mut self, element_id: Option<Arc<str>>) -> Self {
+        self.element_id = element_id;
+        self
+    }
+
     /// Converts this node into the canonical kind-tagged JSON object.
     pub fn to_canonical_json(&self) -> serde_json::Value {
         let mut labels: Vec<&str> = self.labels.iter().map(AsRef::as_ref).collect();
@@ -237,6 +254,7 @@ impl ResultNode {
 
 /// Graph relationship decoded into [`ResultValue`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ResultRelationship {
     /// Internal integer relationship identifier.
     pub id: i64,
@@ -257,6 +275,44 @@ pub struct ResultRelationship {
 }
 
 impl ResultRelationship {
+    /// Creates a [`ResultRelationship`] with no Bolt v5+ element identifiers.
+    pub fn new(
+        id: i64,
+        start_node_id: i64,
+        end_node_id: i64,
+        rel_type: Arc<str>,
+        properties: ResultMap,
+    ) -> Self {
+        Self {
+            id,
+            start_node_id,
+            end_node_id,
+            rel_type,
+            properties,
+            element_id: None,
+            start_element_id: None,
+            end_element_id: None,
+        }
+    }
+
+    /// Sets the optional relationship element identifier (Bolt v5+).
+    pub fn with_element_id(mut self, element_id: Option<Arc<str>>) -> Self {
+        self.element_id = element_id;
+        self
+    }
+
+    /// Sets the optional start node element identifier (Bolt v5+).
+    pub fn with_start_element_id(mut self, start_element_id: Option<Arc<str>>) -> Self {
+        self.start_element_id = start_element_id;
+        self
+    }
+
+    /// Sets the optional end node element identifier (Bolt v5+).
+    pub fn with_end_element_id(mut self, end_element_id: Option<Arc<str>>) -> Self {
+        self.end_element_id = end_element_id;
+        self
+    }
+
     /// Converts this relationship into the canonical kind-tagged JSON object.
     pub fn to_canonical_json(&self) -> serde_json::Value {
         let mut props = serde_json::Map::with_capacity(self.properties.len());
@@ -379,6 +435,7 @@ pub struct ResultTypedText {
 /// Lean, boxed output IR covering every scalar, temporal, spatial, container, and
 /// graph entity result value across Bolt, FalkorDB, PostgreSQL, and Apache AGE.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ResultValue {
     /// SQL / Cypher `NULL`.
     Null,

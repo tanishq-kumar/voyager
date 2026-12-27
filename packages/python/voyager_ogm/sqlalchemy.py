@@ -237,7 +237,7 @@ class PropertyGraph:
         The graph name must be a plain 1-63 character ASCII identifier.
 
         Args:
-            dialect: Target dialect ('sql_pgq' or 'duckpgq').
+            dialect: Target dialect ('sql_pgq' or 'duck_pgq').
 
         Returns:
             SQL DDL query string.

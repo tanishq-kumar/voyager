@@ -91,6 +91,7 @@ fn resolve_expression_name(arena: &QueryAstArena, handle: NodeHandle) -> Option<
 /// Result of compiling an AST query into a dialect-specific parameterized string.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct CompiledQuery {
     /// The formatted, dialect-specific query string.
     pub statement: String,
@@ -178,6 +179,27 @@ impl CompiledQuery {
             mutation_clause: None,
             destructive_clause: None,
         }
+    }
+
+    /// Attaches non-fatal compilation warnings to this compiled query.
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
+    /// Attaches known mutation and destructive classification metadata.
+    pub fn with_mutation_info(
+        mut self,
+        contains_mutation: Option<bool>,
+        contains_destructive_mutation: Option<bool>,
+        mutation_clause: Option<String>,
+        destructive_clause: Option<String>,
+    ) -> Self {
+        self.contains_mutation = contains_mutation;
+        self.contains_destructive_mutation = contains_destructive_mutation;
+        self.mutation_clause = mutation_clause;
+        self.destructive_clause = destructive_clause;
+        self
     }
 
     /// Returns the parameters sorted deterministically by key name.

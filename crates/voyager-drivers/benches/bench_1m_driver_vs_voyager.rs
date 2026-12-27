@@ -114,7 +114,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 1. Setup voyager-drivers pool (pre-warmed to 20 connections)
-    let voyager_config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let voyager_config =
+        ConnectionConfig::try_from_uri(NEO4J_URI)?.with_auth(NEO4J_USER, NEO4J_PASS);
     let voyager_factory = Arc::new(LiveBoltFactory {
         config: voyager_config.clone(),
     });

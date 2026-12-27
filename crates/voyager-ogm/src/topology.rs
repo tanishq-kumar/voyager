@@ -29,6 +29,7 @@ use voyager_lex::{DialectConfig, LexErrorKind, Lexer, TokenKind};
 /// A graph node extracted from query path patterns.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct TopologyNode {
     /// Unique identifier for the node (variable name or generated ID).
     pub id: String,
@@ -86,6 +87,7 @@ impl TopologyNode {
 /// A graph edge/relationship extracted from query path patterns.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct TopologyEdge {
     /// Unique identifier for the edge (e.g. `rel_0` or variable name).
     pub id: String,
@@ -173,6 +175,7 @@ fn default_topology_version() -> u32 {
 /// to depict the unified graph data model spanned by the query.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct GraphTopology {
     /// Topology schema payload version for forward/backward compatibility.
     #[cfg_attr(feature = "serde", serde(default = "default_topology_version"))]

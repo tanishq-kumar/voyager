@@ -1074,6 +1074,7 @@ fn literal_to_json(value: &LiteralValue) -> Value {
         | LiteralValue::Duration(value) => Value::String(value.clone()),
         LiteralValue::Point2D { x, y, .. } => serde_json::json!({"x": x, "y": y}),
         LiteralValue::Point3D { x, y, z, .. } => serde_json::json!({"x": x, "y": y, "z": z}),
+        _ => Value::Null,
     }
 }
 

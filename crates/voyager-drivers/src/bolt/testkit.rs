@@ -719,7 +719,15 @@ impl TestkitBackend {
                     .get("uri")
                     .and_then(|v| v.as_str())
                     .unwrap_or("bolt://127.0.0.1:7687");
-                let mut config = ConnectionConfig::from_uri(uri);
+                let mut config = match ConnectionConfig::try_from_uri(uri) {
+                    Ok(config) => config,
+                    Err(e) => {
+                        return json!({
+                            "name": "DriverError",
+                            "data": {"code": "Neo.ClientError.General.InvalidArguments", "msg": e.to_string()}
+                        });
+                    }
+                };
 
                 if let Some(auth_tok) = data
                     .get("authorizationToken")

@@ -488,7 +488,7 @@ def _pgq_ddl_dialect_for_session(session: Any, dialect: str | None) -> str:
     """Resolves the SQL/PGQ DDL dialect used by `create_property_graph`.
 
     An explicit ``dialect`` wins. Otherwise a DuckDB bridge or a session whose
-    dialect is ``duckdb``/``duckpgq`` selects the DuckPGQ DDL, and every other
+    dialect is ``duck_pgq`` (or alias ``duckpgq``/``duckdb``) selects the DuckPGQ DDL, and every other
     session keeps the PostgreSQL SQL/PGQ DDL that this method has always emitted.
     """
     if dialect is not None:
@@ -1352,9 +1352,9 @@ class SchemaManager:
         """Applies SQL:2023 PGQ `CREATE PROPERTY GRAPH` DDL to the active session.
 
         The DDL dialect follows the session: an embedded DuckDB bridge or a
-        `duckdb` / `duckpgq` session emits the DuckPGQ form (which omits the
+        `duck_pgq` (or alias `duckpgq` / `duckdb`) session emits the DuckPGQ form (which omits the
         PostgreSQL `KEY` and `PROPERTIES` clauses), and every other session emits
-        the PostgreSQL form. Pass ``dialect="duckdb"`` or ``dialect="postgres"``
+        the PostgreSQL form. Pass ``dialect="duck_pgq"`` (or ``"duckdb"``) or ``dialect="postgres"``
         to choose explicitly. DuckPGQ graph names must be plain 1-63 character
         ASCII identifiers and raise `INVALID_INPUT` before any I/O otherwise.
 

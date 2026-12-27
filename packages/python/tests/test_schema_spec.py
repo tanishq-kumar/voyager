@@ -211,7 +211,9 @@ def test_invalid_schema_documents_fail_json_schema(bad: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     ("engine", "edition"),
     [
+        ("postgres_pgq", None),
         ("postgres19", None),
+        ("duck_pgq", None),
         ("duckpgq", None),
         ("age", None),
         ("neo4j", "community"),

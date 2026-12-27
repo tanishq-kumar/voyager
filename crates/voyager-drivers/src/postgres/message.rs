@@ -514,6 +514,7 @@ pub enum AuthenticationRequest {
 
 /// Column/Field descriptor in a `RowDescription` (`'T'`) message.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FieldDescription {
     /// Field name / column alias.
     pub name: String,
@@ -533,6 +534,7 @@ pub struct FieldDescription {
 
 /// Server error or notice field dictionary.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct PgDiagnostic {
     /// Severity level (e.g. `ERROR`, `FATAL`, `PANIC`, `WARNING`, `NOTICE`).
     pub severity: String,

@@ -684,13 +684,7 @@ fn test_connect_options_default_is_not_age() {
             .prepared_statement_cache_size
             .is_none()
     );
-    assert!(
-        ConnectOptions {
-            age: true,
-            ..Default::default()
-        }
-        .age
-    );
+    assert!(ConnectOptions::new().with_age(true).age);
 }
 
 #[test]

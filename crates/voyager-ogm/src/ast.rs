@@ -66,6 +66,7 @@ impl fmt::Display for Direction {
 /// Path traversal search mode (ISO/IEC 39075:2024 GQL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum PathMode {
     /// Standard / Default traversal without explicit path mode modifier.
     #[default]
@@ -103,6 +104,7 @@ impl fmt::Display for PathMode {
 /// Unary operators for boolean negation, arithmetic inversion, and null checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum UnaryOp {
     /// Logical NOT (`NOT`)
     Not,
@@ -128,6 +130,7 @@ impl fmt::Display for UnaryOp {
 /// Binary operators for filters and arithmetic expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum BinaryOp {
     /// Equality (`=`)
     Eq,
@@ -204,6 +207,7 @@ impl fmt::Display for BinaryOp {
 /// Literal values representable in AST query nodes and parameter maps.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum LiteralValue {
     /// Null literal
     Null,
@@ -795,6 +799,7 @@ impl fmt::Display for PaginationValue {
 /// Standard aggregation functions supported across graph query dialects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum AggregationFunc {
     /// Total count of elements: `COUNT(x)`
     Count,
@@ -832,6 +837,7 @@ impl fmt::Display for AggregationFunc {
 /// Execution mode for graph query statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum ExecutionMode {
     /// Standard query execution without plan inspection.
     #[default]
@@ -953,6 +959,7 @@ impl ProjectionItem {
 /// One selector inside a map projection (`target { .prop, .*, key: expr }`).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum MapProjectionElement {
     /// Property selector: `.name`
     Property(String),
@@ -970,6 +977,7 @@ pub enum MapProjectionElement {
 /// Typed label expression supporting boolean combinations and wildcards.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum LabelExpression {
     /// Single label name (e.g. `Person`)
     Label(String),
@@ -1438,6 +1446,7 @@ impl QueryClause {
 /// The core Abstract Syntax Tree (AST) node enum.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum AstNode {
     /// Graph Node pattern: `(variable:Label1:Label2 { predicates })`
     NodePattern {
