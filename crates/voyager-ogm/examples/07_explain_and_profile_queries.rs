@@ -13,7 +13,7 @@
 //! - Crates: voyager-ogm
 //!
 //! Run with:
-//! `cargo run --example 07_explain_and_profile_queries`
+//! `cargo run -p voyager-ogm --example 07_explain_and_profile_queries`
 
 use voyager_ogm::ast::ExecutionMode;
 use voyager_ogm::builder::QueryBuilder;

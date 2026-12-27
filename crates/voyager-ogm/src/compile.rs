@@ -1,7 +1,14 @@
 //! Single typed query compilation entry point and target dialect selection.
 //!
 //! All query compilation callers—[`crate::QueryBuilder::compile`], Query Spec
-//! compilation in [`crate::spec`], bulk ingestion in [`crate::bulk`], Python
+#![cfg_attr(
+    feature = "serde",
+    doc = "compilation in [`crate::spec`], bulk ingestion in [`crate::bulk`], Python"
+)]
+#![cfg_attr(
+    not(feature = "serde"),
+    doc = "compilation (with the `serde` feature), bulk ingestion in [`crate::bulk`], Python"
+)]
 //! bindings, and the CLI—route through [`Dialect`] and [`compile`].
 
 use std::fmt;
@@ -86,7 +93,7 @@ impl Dialect {
     /// Collects non-fatal dialect warnings for the given path search mode.
     ///
     /// Query-level warnings that also inspect the AST (a Cypher 25 unbounded
-    /// `WALK`) are added by [`warnings_for_query_path_modes`], which every
+    /// `WALK`) are added by `warnings_for_query_path_modes`, which every
     /// compilation path uses.
     pub fn warnings_for_path_mode(&self, path_mode: Option<&str>) -> Vec<String> {
         let mut warnings = Vec::new();

@@ -107,7 +107,7 @@ pub enum ColumnHint {
         meta_type: Option<&'static str>,
     },
     /// PostgreSQL mixed-depth array column: retained as lossless nested
-    /// [`ResultValue::List`](crate::value::result::ResultValue::List) in row mode,
+    /// [`ResultValue::List`] in row mode,
     /// and serialized to `Utf8` with `voyager.encoding=json` (plus optional `voyager.type`)
     /// when Arrow is materialized.
     PgMixedArray {

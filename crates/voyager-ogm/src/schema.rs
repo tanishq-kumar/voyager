@@ -1976,6 +1976,7 @@ impl SchemaRegistry {
 
     /// Serializes the entire registry state to a JSON string.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn to_json(&self) -> Result<String> {
         let snap = self.snapshot();
         serde_json::to_string(&snap).map_err(|e| Error::SchemaError(e.to_string()))
@@ -1988,6 +1989,7 @@ impl SchemaRegistry {
     /// `nullable=False` or (after inference) the annotation implied it. Treating
     /// those fields as explicit keeps their generated DDL byte-identical.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn from_json(&self, json_str: &str) -> Result<()> {
         let mut snap: SchemaSnapshot =
             serde_json::from_str(json_str).map_err(|e| Error::SchemaError(e.to_string()))?;

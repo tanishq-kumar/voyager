@@ -1373,7 +1373,7 @@ pub fn emit_table_ddl(
 /// edge tables after the relationship type in lower case (see
 /// [`pgq_vertex_table_name`] and [`pgq_edge_table_name`]). Edge source and
 /// destination columns are `src_<node key>` and `dst_<node key>` (see
-/// [`pgq_edge_source_key`] and [`pgq_edge_destination_key`]), so a
+/// `pgq_edge_source_key` and `pgq_edge_destination_key`), so a
 /// self-relationship gets two distinct columns. All table, label, key and
 /// property identifiers are double-quoted to preserve their case on PostgreSQL.
 ///

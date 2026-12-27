@@ -394,6 +394,10 @@ jobs:
         with:
           tool: just
 
+      - name: Check Rust Documentation
+        if: matrix.os == 'ubuntu-latest'
+        run: just doc-check
+
       - name: Check CLI startup with a 1 MiB main-thread stack
         if: matrix.os == 'ubuntu-latest'
         run: just cli-stack-check

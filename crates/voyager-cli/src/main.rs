@@ -3,10 +3,12 @@
 //! The CLI compiles and validates Query Spec v1 JSON documents with the Rust
 //! consumer in [`voyager_ogm::spec`], diagnoses database connections through
 //! [`voyager_drivers`], and prints a live database schema with
-//! [`voyager_drivers::introspect`]. `compile`, `validate` and `fmt` consume Query
+//! [`voyager_drivers::introspect()`]. `compile`, `validate` and `fmt` consume Query
 //! Spec JSON; `exec`, `explain` and `shell` run raw query text (and `exec` and
 //! `explain` also accept a Query Spec or compiled JSON). The CLI does not
 //! reimplement the spec consumer.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::collections::HashMap;
 use std::env;
@@ -64,10 +66,12 @@ Exit codes:
     name = "voyager",
     author = "Voyager OGM Team",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Compile and validate Voyager Query Spec documents, check database connections and introspect live schemas",
-    long_about = "Compile and validate Voyager Query Spec documents, check database connections and introspect live schemas\n\n\
-                  Compiles Query Spec v1 JSON documents to openCypher, Apache AGE, ISO GQL, SQL/PGQ or \
-                  DuckPGQ, validates them without emitting a statement, checks database connections \
+    about = "Query, compile, validate, introspect and migrate Voyager graphs from the command line",
+    long_about = "Query, compile, validate, introspect and migrate Voyager graphs from the command line\n\n\
+                  Subcommands: shell, exec, explain, introspect, compile, validate, fmt, migrate, \
+                  init, config, trust, doctor, errors and completions. Compiles Query Spec v1 JSON \
+                  documents to cypher, cypher_25, falkordb, age, iso_gql, sql_pgq and duck_pgq, \
+                  validates them without emitting a statement, checks database connections \
                   (including TLS), and prints a live database's graph schema. Spec vector envelopes \
                   ({\"spec\": ...}) are accepted alongside bare specs.",
     after_help = EXIT_HELP

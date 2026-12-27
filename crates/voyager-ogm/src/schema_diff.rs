@@ -1,7 +1,14 @@
-//! Capability-aware [`SchemaDiff`] and per-engine [`EngineCapabilities`] / type-equivalence classes.
+//! Capability-aware schema diffing and per-engine [`EngineCapabilities`] /
+//! type-equivalence classes.
 //!
-//! Compares a declared [`SchemaDocument`] against an observed [`SchemaDocument`]
-//! semantically (never by database-generated constraint or index name) and
+#![cfg_attr(
+    feature = "serde",
+    doc = "Compares a declared [`SchemaDocument`] against an observed [`SchemaDocument`] and"
+)]
+#![cfg_attr(
+    not(feature = "serde"),
+    doc = "With the `serde` feature, compares a declared schema document against an observed one and"
+)]
 //! classifies each difference as `Additive`, `Destructive`, `UnsupportedByEngine`,
 //! or `Unverifiable`. Facts with `confidence = "sampled"` never produce
 //! `Destructive` changes.
@@ -133,7 +140,11 @@ impl FromStr for EngineTarget {
     }
 }
 
-/// Canonical per-engine type equivalence class used when comparing types in [`SchemaDiff`].
+/// Canonical per-engine type equivalence class.
+#[cfg_attr(
+    feature = "serde",
+    doc = "Used when comparing types in [`SchemaDiff`]."
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TypeEquivalenceClass {
@@ -609,6 +620,7 @@ impl EngineCapabilities {
 
     /// Returns `true` if this engine supports `UNIQUE` constraints on `entity`.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn supports_unique(&self, entity: EntityKind) -> bool {
         match entity {
             EntityKind::Node => self.node_unique,
@@ -618,6 +630,7 @@ impl EngineCapabilities {
 
     /// Returns `true` if this engine supports `EXISTS` (`NOT NULL`) constraints on `entity`.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn supports_exists(&self, entity: EntityKind) -> bool {
         match entity {
             EntityKind::Node => self.node_exists,
@@ -627,6 +640,7 @@ impl EngineCapabilities {
 
     /// Returns `true` if this engine supports `KEY` constraints on `entity`.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn supports_key(&self, entity: EntityKind) -> bool {
         match entity {
             EntityKind::Node => self.node_key,
@@ -636,6 +650,7 @@ impl EngineCapabilities {
 
     /// Returns `true` if this engine supports property `TYPE` constraints on `entity`.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn supports_type_constraint(&self, entity: EntityKind) -> bool {
         match entity {
             EntityKind::Node => self.node_type,
@@ -645,6 +660,7 @@ impl EngineCapabilities {
 
     /// Returns `true` if this engine supports the given constraint entry.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn supports_constraint(&self, constraint: &ConstraintEntry) -> bool {
         match constraint.kind {
             ConstraintKind::Unique => self.supports_unique(constraint.entity),
@@ -669,6 +685,7 @@ impl EngineCapabilities {
 
     /// Returns `true` if this engine supports the given index entry.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn supports_index(&self, index: &IndexEntry) -> bool {
         let kind = normalize_index_kind(&index.index_type);
         match (index.entity, kind.as_str()) {
@@ -697,7 +714,8 @@ pub fn normalize_index_kind(raw: &str) -> String {
     }
 }
 
-/// Classification bucket for a single [`SchemaChange`].
+/// Classification bucket for a single schema change.
+#[cfg_attr(feature = "serde", doc = "See [`SchemaChange`].")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -757,6 +775,7 @@ pub enum DiffChangeKind {
 
 /// A single classified schema difference.
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SchemaChange {
@@ -779,6 +798,7 @@ pub struct SchemaChange {
 /// Result of comparing a declared [`SchemaDocument`] against an observed [`SchemaDocument`]
 /// under a target engine's [`EngineCapabilities`].
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SchemaDiff {
@@ -790,6 +810,7 @@ pub struct SchemaDiff {
 }
 
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl SchemaDiff {
     /// Computes the semantic diff between `declared` and `observed` for `engine`.
     ///

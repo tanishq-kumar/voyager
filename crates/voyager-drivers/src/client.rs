@@ -244,6 +244,7 @@ impl NativeClient {
     /// on the physical pooled connection that performed the probe, so a replaced
     /// or reconnected connection probes again. Probe errors are never cached.
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     pub async fn pgq_support(&self) -> Result<Option<crate::introspect::PgqSupport>> {
         if self.protocol != DatabaseProtocol::Postgres {
             return Ok(None);
@@ -262,6 +263,7 @@ impl NativeClient {
     ///
     /// No-ops on non-PostgreSQL protocols.
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     pub async fn ensure_pgq_support(&self) -> Result<()> {
         if let Some(crate::introspect::PgqSupport::Unsupported { server_version, .. }) =
             self.pgq_support().await?

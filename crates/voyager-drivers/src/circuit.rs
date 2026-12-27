@@ -1,6 +1,6 @@
 //! Thread-safe native connection circuit breaker, failure counters, cooldown timers, and backend routing.
 //!
-//! Provides [`CircuitRouter`], an atomic and contention-free routing coordinator
+//! Provides [`CircuitRouter`], a thread-safe mutex-synchronized routing coordinator
 //! that manages failover transitions between high-throughput native Rust engine
 //! and fallback database bridges across concurrent threads and Tokio tasks.
 //!

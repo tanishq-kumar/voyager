@@ -10,7 +10,7 @@
 //! - Crates: voyager-ogm
 //!
 //! Run with:
-//! `cargo run --example 02_semantic_shortcuts`
+//! `cargo run -p voyager-ogm --example 02_semantic_shortcuts`
 
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::emitters::CypherEmitter;

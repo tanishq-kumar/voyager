@@ -335,6 +335,7 @@ fn json_value_safety(value: &serde_json::Value) -> BoundParamSafety {
 }
 
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl ParamSafetyLookup for HashMap<String, serde_json::Value> {
     fn lookup(&self, name: &str) -> BoundParamSafety {
         self.get(name)

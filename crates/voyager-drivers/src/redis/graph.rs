@@ -555,7 +555,7 @@ impl FalkorQueryResult {
         values_to_record_batch(&self.columns, &result_rows)
     }
 
-    /// Alias for [`to_arrow_record_batch`].
+    /// Alias for [`Self::to_arrow_record_batch`].
     pub fn to_record_batch(&self) -> Result<RecordBatch> {
         self.to_arrow_record_batch()
     }

@@ -125,6 +125,7 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
     /// probe runs under a savepoint so a probe failure cannot abort the caller's
     /// transaction, and probe errors are never cached as "unsupported".
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     pub async fn ensure_pgq_support(&mut self) -> Result<()> {
         if self.active_conn()?.cached_pgq_support() == Some(true) {
             return Ok(());

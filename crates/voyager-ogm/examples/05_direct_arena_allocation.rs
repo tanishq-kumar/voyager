@@ -11,7 +11,7 @@
 //! - Crates: voyager-ogm
 //!
 //! Run with:
-//! `cargo run --example 05_direct_arena_allocation`
+//! `cargo run -p voyager-ogm --example 05_direct_arena_allocation`
 
 use voyager_ogm::ast::*;
 use voyager_ogm::emitters::IsoGqlEmitter;

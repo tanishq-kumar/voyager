@@ -1,4 +1,4 @@
-//! Query Spec v1 consumer: JSON document to [`QueryBuilder`] and compiled query.
+//! Query Spec v1 consumer: JSON document to [`crate::builder::QueryBuilder`] and compiled query.
 //!
 //! The consumer accepts the same documents the Python bindings have always
 //! accepted, including the historical error messages and JSON Pointer paths.

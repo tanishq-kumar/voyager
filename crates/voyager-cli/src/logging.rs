@@ -12,6 +12,7 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 
+/// Filter controlling which `tracing` targets and levels are emitted.
 #[derive(Debug, Clone)]
 pub struct EnvFilter {
     default_level: Option<Level>,
@@ -19,6 +20,7 @@ pub struct EnvFilter {
 }
 
 impl EnvFilter {
+    /// Builds a filter from `RUST_LOG` when non-empty, otherwise from the CLI verbosity flags and JSON mode.
     pub fn from_cli_or_env(verbose: u8, quiet: bool, json_mode: bool) -> Self {
         if let Ok(raw) = std::env::var("RUST_LOG")
             && !raw.trim().is_empty()
@@ -41,6 +43,7 @@ impl EnvFilter {
         }
     }
 
+    /// Parses a `RUST_LOG`-style comma-separated filter specification.
     pub fn parse(spec: &str) -> Self {
         let mut default_level = Some(Level::WARN);
         let mut directives = Vec::new();
@@ -156,6 +159,7 @@ struct SpanState {
     fields: Vec<(String, String)>,
 }
 
+/// `tracing` subscriber that writes diagnostic events to stderr.
 pub struct StderrSubscriber {
     filter: EnvFilter,
     use_color: bool,
@@ -165,6 +169,7 @@ pub struct StderrSubscriber {
 }
 
 impl StderrSubscriber {
+    /// Creates a subscriber with the given filter and colour setting.
     pub fn new(filter: EnvFilter, use_color: bool) -> Self {
         Self {
             filter,
@@ -295,6 +300,7 @@ impl Subscriber for StderrSubscriber {
     }
 }
 
+/// Installs the CLI's stderr subscriber as the global default, ignoring an already-set subscriber.
 pub fn init_cli_logging(verbose: u8, quiet: bool, use_color: bool, json_mode: bool) {
     let filter = EnvFilter::from_cli_or_env(verbose, quiet, json_mode);
     let subscriber = StderrSubscriber::new(filter, use_color);

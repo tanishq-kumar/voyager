@@ -27,9 +27,9 @@ cargo add voyager-drivers --no-default-features --features bolt
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
 | `bolt` | yes | Bolt client (Neo4j, Memgraph) |
-| `postgres` | yes | PostgreSQL wire client (Apache AGE, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)) |
+| `postgres` | yes | PostgreSQL wire client (Apache AGE, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)) and the `rows_to_record_batch` / `rows_to_record_batch_with_age_columns` row helpers |
 | `redis` | yes | Redis RESP2/RESP3 client (FalkorDB) |
-| `arrow` | yes | Arrow result batches (`rows_to_record_batch`) |
+| `arrow` | yes | Multi-batch Arrow result concatenation (`arrow-select`); single-batch Arrow (`values_to_record_batch`) is always built and this feature does not enable `voyager-ogm/arrow` |
 | `tls` | yes | TLS for every protocol through [rustls](https://docs.rs/rustls) (ring provider, system root store) |
 | `testkit` | no | Mock engine and `BoltStubServer` for tests |
 
@@ -66,7 +66,7 @@ For a single connection with credentials, use `ConnectionConfig::try_from_uri(ur
 
 | Protocol | URI schemes | Default port | Versions |
 | :--- | :--- | :--- | :--- |
-| Bolt | `bolt://`, `neo4j://`, `memgraph://` | 7687 | Bolt v4.2, v4.4, v5.0, v5.4 (proposed in the handshake) |
+| Bolt | `bolt://`, `neo4j://`, `memgraph://` | 7687 | Bolt v5.4–v5.0, v4.4–v4.2 (proposed in the handshake) |
 | PostgreSQL wire | `postgresql://`, `postgres://`, `age://` | 5432 | Frontend/Backend v3.0 |
 | Redis RESP | `redis://`, `falkordb://`, `valkey://` | 6379 | RESP2 / RESP3 |
 

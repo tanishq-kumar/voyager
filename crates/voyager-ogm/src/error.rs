@@ -20,8 +20,16 @@ pub enum ErrorCode {
     /// - **Fix:** Use a supported dialect name (`cypher`, `cypher_25`, `falkordb`, `age`,
     ///   `iso_gql`, `sql_pgq`, `duck_pgq`) or switch to a dialect that supports the operation.
     ///
-    /// ```rust,ignore
-    /// let compiled = query.compile("cypher")?;
+    /// ```rust
+    /// use voyager_ogm::{CompileOptions, Dialect, QueryBuilder};
+    ///
+    /// let mut builder = QueryBuilder::new();
+    /// builder
+    ///     .match_node(Some("p"), vec!["Person"])
+    ///     .field("p", "name", None::<String>);
+    /// let compiled = builder.compile(Dialect::Cypher, &CompileOptions::default())?;
+    /// assert!(compiled.statement.starts_with("MATCH"));
+    /// # Ok::<(), voyager_ogm::Error>(())
     /// ```
     UnsupportedDialect,
     /// The target dialect does not support a query construct or function, or the connected engine
@@ -39,9 +47,22 @@ pub enum ErrorCode {
     ///   engine, compile for a dialect or engine target that implements the feature, or use a
     ///   supported connection-level operation such as auto-commit statements on FalkorDB over Bolt.
     ///
-    /// ```rust,ignore
+    /// ```rust
+    /// use voyager_ogm::builder::QueryBuilder;
+    ///
+    /// let mut builder = QueryBuilder::new();
     /// // Replace unbounded hops on SQL/PGQ with an explicit upper bound:
-    /// builder.hops(Some(1), Some(3));
+    /// builder
+    ///     .r#match()
+    ///     .node(Some("a"), vec!["Person"])
+    ///     .to(vec!["KNOWS"], None::<String>)
+    ///     .hops(1, 3)
+    ///     .node(Some("b"), vec!["Person"])
+    ///     .r#return()
+    ///     .field("a", "name", None::<String>);
+    /// let (arena, root) = builder.try_build()?;
+    /// assert!(!arena.get(root).is_err());
+    /// # Ok::<(), voyager_ogm::Error>(())
     /// ```
     UnsupportedFeature,
     /// A node label referenced by the query or operation is not registered in the schema.
@@ -52,8 +73,13 @@ pub enum ErrorCode {
     /// - **Fix:** Register the node model with `SchemaRegistry` before validating, or fix the typo
     ///   in the label name.
     ///
-    /// ```rust,ignore
-    /// registry.register_node(person_schema);
+    /// ```rust
+    /// use voyager_ogm::schema::{NodeSchema, SchemaRegistry};
+    ///
+    /// let registry = SchemaRegistry::new();
+    /// let person_schema = NodeSchema::new("Person", vec!["Person".to_string()]);
+    /// registry.register_node(person_schema)?;
+    /// # Ok::<(), voyager_ogm::Error>(())
     /// ```
     UnknownNodeLabel,
     /// A graph or schema namespace referenced by the query does not exist on the database.
@@ -75,8 +101,14 @@ pub enum ErrorCode {
     /// - **Fix:** Register the relationship model with `SchemaRegistry` before validating, or fix
     ///   the typo in the relationship type.
     ///
-    /// ```rust,ignore
-    /// registry.register_relationship(knows_schema);
+    /// ```rust
+    /// use voyager_ogm::schema::{RelationshipSchema, SchemaRegistry};
+    ///
+    /// let registry = SchemaRegistry::new();
+    /// let knows_schema = RelationshipSchema::new("Knows", "KNOWS")
+    ///     .with_endpoints(vec!["Person".to_string()], vec!["Person".to_string()]);
+    /// registry.register_relationship(knows_schema)?;
+    /// # Ok::<(), voyager_ogm::Error>(())
     /// ```
     UnknownRelationshipType,
     /// A property value or expression does not match the declared schema type.
@@ -179,8 +211,18 @@ pub enum ErrorCode {
     /// - **Fix:** Regenerate the topology document with a compatible Voyager OGM version or
     ///   upgrade Voyager OGM.
     ///
-    /// ```rust,ignore
-    /// let topology = extract_topology(&ast);
+    /// ```rust
+    /// use voyager_ogm::builder::QueryBuilder;
+    /// use voyager_ogm::topology::GraphTopology;
+    ///
+    /// let mut builder = QueryBuilder::new();
+    /// builder
+    ///     .match_node(Some("p"), vec!["Person"])
+    ///     .field("p", "name", None::<String>);
+    /// let (arena, root) = builder.try_build()?;
+    /// let topology = GraphTopology::from_arena(&arena, Some(root));
+    /// assert_eq!(topology.nodes.len(), 1);
+    /// # Ok::<(), voyager_ogm::Error>(())
     /// ```
     UnsupportedTopologyVersion,
     /// A query clause has invalid syntax, ordering, or variable scoping.
@@ -204,8 +246,18 @@ pub enum ErrorCode {
     /// - **Fix:** Fix the JSON document at the reported JSON Pointer according to
     ///   `spec/query_spec.v1.schema.json`.
     ///
-    /// ```rust,ignore
-    /// let compiled = voyager_ogm::spec::compile(&spec_json, "cypher", &opts)?;
+    /// ```rust
+    /// use serde_json::json;
+    /// use voyager_ogm::spec::{SpecCompileOptions, compile};
+    ///
+    /// let spec_json = json!({
+    ///     "spec_version": 1,
+    ///     "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+    ///     "projections": [["field", "p", "name", "n"]]
+    /// });
+    /// let compiled = compile(&spec_json, "cypher", &SpecCompileOptions::default())?;
+    /// assert_eq!(compiled.compiled.statement, "MATCH (p:Person) RETURN p.name AS n");
+    /// # Ok::<(), voyager_ogm::spec::SpecError>(())
     /// ```
     InvalidSpec,
     /// An internal AST node handle index is out of bounds in the arena.
@@ -250,8 +302,20 @@ pub enum ErrorCode {
     /// - **Fix:** Check the error detail for the offending construct; rewrite the expression or
     ///   report a Voyager OGM emitter bug.
     ///
-    /// ```rust,ignore
-    /// let compiled = CypherEmitter::default().emit(&ast)?;
+    /// ```rust
+    /// use voyager_ogm::builder::QueryBuilder;
+    /// use voyager_ogm::emitters::CypherEmitter;
+    /// use voyager_ogm::visitor::AstVisitor;
+    ///
+    /// let mut builder = QueryBuilder::new();
+    /// builder
+    ///     .match_node(Some("n"), vec!["Person"])
+    ///     .field("n", "name", None::<String>);
+    /// let (arena, root) = builder.try_build()?;
+    /// let mut emitter = CypherEmitter::new();
+    /// let compiled = emitter.visit_query(&arena, root)?;
+    /// assert!(compiled.statement.starts_with("MATCH"));
+    /// # Ok::<(), voyager_ogm::Error>(())
     /// ```
     EmissionError,
     /// A decoded wire element claimed a length larger than the available frame buffer.
@@ -621,8 +685,13 @@ pub enum ErrorCode {
     /// - **Fix:** Fix the Schema Spec v1 JSON document so `schema_version` is `1` and all
     ///   node and relationship names are valid.
     ///
-    /// ```rust,ignore
+    /// ```rust
+    /// use voyager_ogm::schema_ir::SchemaDocument;
+    ///
+    /// let json_str = SchemaDocument::new_declared().to_json_string()?;
     /// let doc = SchemaDocument::from_json_str(&json_str)?;
+    /// assert_eq!(doc.schema_version, 1);
+    /// # Ok::<(), voyager_ogm::Error>(())
     /// ```
     InvalidSchema,
     /// A write or schema-mutating operation was rejected in read-only mode.
@@ -997,6 +1066,7 @@ impl Error {
 }
 
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl From<crate::spec::SpecError> for Error {
     fn from(err: crate::spec::SpecError) -> Self {
         let message = err.to_string();
@@ -1052,6 +1122,7 @@ impl From<crate::spec::SpecError> for Error {
 }
 
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl From<crate::spec::export::SpecExportError> for Error {
     fn from(err: crate::spec::export::SpecExportError) -> Self {
         match err {
