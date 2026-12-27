@@ -214,7 +214,7 @@ def _default_dialect_for_uri(uri: str) -> str | None:
     ):
         return "sql_pgq"
     if scheme == "duckdb":
-        return "duckpgq"
+        return "duck_pgq"
     if scheme in (
         "falkordb",
         "falkordbs",
@@ -1509,7 +1509,7 @@ class _SessionBase:
             if isinstance(bridge_dialect, str) and bridge_dialect:
                 self._dialect = bridge_dialect
             elif isinstance(self._bridge, (DuckDbBridge, AsyncDuckDbBridge)):
-                self._dialect = "duckpgq"
+                self._dialect = "duck_pgq"
 
         # Single source of truth for graph name:
         # 1. Explicit graph_name parameter passed to Session / AsyncSession.
@@ -1614,7 +1614,7 @@ class _SessionBase:
             return True
         if graph_name is None:
             return False
-        return dialect not in ("sql_pgq", "duckpgq", "iso_gql")
+        return dialect not in ("sql_pgq", "duckpgq", "duck_pgq", "iso_gql")
 
     def _create_native_client(
         self,
@@ -4039,7 +4039,7 @@ class _SessionBase:
                 "pgq",
                 "sql",
             ):
-                target_dialect = "duckpgq"
+                target_dialect = "duck_pgq"
             compiled = self._compile_query_for_engine(
                 query_or_statement,
                 target_dialect,
@@ -4478,6 +4478,7 @@ def _hydrate_bound_model_rows(
         "sql",
         "postgres",
         "postgresql",
+        "postgres_pgq",
         "postgres19",
         "postgresql19",
         "duckdb",

@@ -195,7 +195,7 @@ fn db_of(extra: &HashMap<String, BoltValue>) -> Option<&str> {
 #[tokio::test]
 async fn bolt_5_4_run_and_begin_carry_the_uri_database() {
     let server = CaptureServer::start([0x00, 0x00, 0x04, 0x05]).await;
-    let config = ConnectionConfig::from_uri(server.uri(Some("zz_uri_db")));
+    let config = ConnectionConfig::try_from_uri(server.uri(Some("zz_uri_db"))).expect("config");
     let mut conn = BoltConnection::connect(&config).await.expect("connect");
 
     assert_eq!(conn.database(), Some("zz_uri_db"));
@@ -216,7 +216,7 @@ async fn bolt_5_4_run_and_begin_carry_the_uri_database() {
 #[tokio::test]
 async fn bolt_5_4_run_inside_a_transaction_omits_the_database() {
     let server = CaptureServer::start([0x00, 0x00, 0x04, 0x05]).await;
-    let config = ConnectionConfig::from_uri(server.uri(Some("zz_tx_db")));
+    let config = ConnectionConfig::try_from_uri(server.uri(Some("zz_tx_db"))).expect("config");
     let mut conn = BoltConnection::connect(&config).await.expect("connect");
 
     conn.begin_transaction().await.expect("begin transaction");
@@ -235,7 +235,7 @@ async fn bolt_5_4_run_inside_a_transaction_omits_the_database() {
 #[tokio::test]
 async fn no_configured_database_sends_no_db_field() {
     let server = CaptureServer::start([0x00, 0x00, 0x04, 0x05]).await;
-    let config = ConnectionConfig::from_uri(server.uri(None));
+    let config = ConnectionConfig::try_from_uri(server.uri(None)).expect("config");
     let mut conn = BoltConnection::connect(&config).await.expect("connect");
 
     assert_eq!(conn.database(), None);
@@ -253,7 +253,7 @@ async fn no_configured_database_sends_no_db_field() {
 #[tokio::test]
 async fn bolt_4_2_keeps_db_in_hello_and_adds_it_to_run() {
     let server = CaptureServer::start([0x00, 0x00, 0x02, 0x04]).await;
-    let config = ConnectionConfig::from_uri(server.uri(Some("zz_legacy_db")));
+    let config = ConnectionConfig::try_from_uri(server.uri(Some("zz_legacy_db"))).expect("config");
     let mut conn = BoltConnection::connect(&config).await.expect("connect");
 
     conn.execute("RETURN 1 AS n", &HashMap::new())
@@ -274,7 +274,7 @@ async fn bolt_handshake_proposes_ranges_and_handles_v52_v54_v44() {
 
     // 1. Handshake proposes 5.4..=5.0 and 4.4..=4.2
     let server_52 = CaptureServer::start([0x00, 0x00, 0x02, 0x05]).await;
-    let config_52 = ConnectionConfig::from_uri(server_52.uri(None));
+    let config_52 = ConnectionConfig::try_from_uri(server_52.uri(None)).expect("config");
     let mut conn_52 = BoltConnection::connect(&config_52)
         .await
         .expect("connect 5.2");
@@ -327,18 +327,20 @@ async fn bolt_handshake_proposes_ranges_and_handles_v52_v54_v44() {
 
     // 2. Bolt 5.4 HELLO includes bolt_agent and sends LOGON
     let server_54 = CaptureServer::start([0x00, 0x00, 0x04, 0x05]).await;
-    let conn_54 = BoltConnection::connect(&ConnectionConfig::from_uri(server_54.uri(None)))
-        .await
-        .expect("connect 5.4");
+    let conn_54 =
+        BoltConnection::connect(&ConnectionConfig::try_from_uri(server_54.uri(None)).unwrap())
+            .await
+            .expect("connect 5.4");
     assert_eq!(conn_54.version(), BoltVersion { major: 5, minor: 4 });
     assert!(server_54.extra(HELLO).contains_key("bolt_agent"));
     assert!(server_54.captured().iter().any(|c| c.tag == LOGON));
 
     // 3. Bolt 4.4 without utc patch requests patch_bolt=["utc"], keeps legacy 0x66
     let server_44 = CaptureServer::start([0x00, 0x00, 0x04, 0x04]).await;
-    let mut conn_44 = BoltConnection::connect(&ConnectionConfig::from_uri(server_44.uri(None)))
-        .await
-        .expect("connect 4.4");
+    let mut conn_44 =
+        BoltConnection::connect(&ConnectionConfig::try_from_uri(server_44.uri(None)).unwrap())
+            .await
+            .expect("connect 4.4");
     assert!(!conn_44.uses_utc_datetimes());
     let hello_44 = server_44.extra(HELLO);
     assert_eq!(
@@ -364,7 +366,7 @@ async fn bolt_handshake_proposes_ranges_and_handles_v52_v54_v44() {
     let server_44_utc =
         CaptureServer::start_with_patches([0x00, 0x00, 0x04, 0x04], vec!["utc".to_string()]).await;
     let mut conn_44_utc =
-        BoltConnection::connect(&ConnectionConfig::from_uri(server_44_utc.uri(None)))
+        BoltConnection::connect(&ConnectionConfig::try_from_uri(server_44_utc.uri(None)).unwrap())
             .await
             .expect("connect 4.4 utc");
     assert!(conn_44_utc.uses_utc_datetimes());

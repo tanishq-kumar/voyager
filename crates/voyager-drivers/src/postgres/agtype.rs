@@ -149,6 +149,7 @@ fn age_value_to_bolt_value(val: &AgeValue) -> BoltValue {
 /// Parsed Apache AGE dynamic agtype value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum AgeValue {
     /// Null value.
     Null,

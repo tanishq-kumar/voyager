@@ -87,10 +87,7 @@ fn parameters(value: &Value) -> HashMap<String, LiteralValue> {
 }
 
 fn options() -> SpecCompileOptions {
-    SpecCompileOptions {
-        use_cache: false,
-        ..SpecCompileOptions::default()
-    }
+    SpecCompileOptions::new().with_use_cache(false)
 }
 
 fn assert_recorded(name: &str, vector_key: &str, dialect: &str, spec: &Value, expected: &Value) {

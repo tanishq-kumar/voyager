@@ -83,10 +83,24 @@ pub const DEFAULT_SAMPLE_SIZE: usize = 1000;
 
 /// Options for [`introspect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IntrospectOptions {
     /// Maximum number of nodes sampled per label (and relationships per type)
     /// to derive property value types and relationship endpoints.
     pub sample_size: usize,
+}
+
+impl IntrospectOptions {
+    /// Creates default introspection options (`sample_size = DEFAULT_SAMPLE_SIZE`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum number of entities sampled per label or relationship type.
+    pub fn with_sample_size(mut self, sample_size: usize) -> Self {
+        self.sample_size = sample_size;
+        self
+    }
 }
 
 impl Default for IntrospectOptions {
@@ -99,6 +113,7 @@ impl Default for IntrospectOptions {
 
 /// Where a [`SchemaDocument`] was read from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct SourceInfo {
     /// `neo4j`, `memgraph`, `falkordb` or `postgresql`.
     pub engine: String,
@@ -112,16 +127,44 @@ pub struct SourceInfo {
     pub sample_size: usize,
 }
 
+impl SourceInfo {
+    /// Creates source metadata for `engine` with the configured `sample_size`.
+    pub fn new(engine: impl Into<String>, sample_size: usize) -> Self {
+        Self {
+            engine: engine.into(),
+            server_version: None,
+            edition: None,
+            database: None,
+            sample_size,
+        }
+    }
+
+    /// Sets the reported server version.
+    pub fn with_server_version(mut self, server_version: Option<String>) -> Self {
+        self.server_version = server_version;
+        self
+    }
+
+    /// Sets the reported server edition.
+    pub fn with_edition(mut self, edition: Option<String>) -> Self {
+        self.edition = edition;
+        self
+    }
+
+    /// Sets the database, graph key, or property graph name.
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+}
+
 impl From<SourceInfo> for SchemaSource {
     fn from(info: SourceInfo) -> Self {
-        Self {
-            kind: SourceKind::Observed,
-            engine: Some(info.engine),
-            server_version: info.server_version,
-            edition: info.edition,
-            database: info.database,
-            sample_size: Some(info.sample_size),
-        }
+        Self::observed(info.engine)
+            .with_server_version(info.server_version)
+            .with_edition(info.edition)
+            .with_database(info.database)
+            .with_sample_size(Some(info.sample_size))
     }
 }
 
@@ -362,16 +405,9 @@ impl SchemaBuilder {
                     &indexes,
                 );
                 let primary_key = key_property(EntityKind::Node, label, &constraints);
-                NodeEntry {
-                    name: label.clone(),
-                    model: None,
-                    labels: vec![label.clone()],
-                    description: None,
-                    primary_key,
-                    properties,
-                    relationship_attributes: None,
-                    confidence: None,
-                }
+                NodeEntry::new(label.clone(), vec![label.clone()])
+                    .with_primary_key(primary_key)
+                    .with_properties(properties)
             })
             .collect();
 
@@ -396,30 +432,18 @@ impl SchemaBuilder {
                         )
                     })
                     .unwrap_or_default();
-                RelationshipEntry {
-                    name: rel_type.clone(),
-                    model: None,
-                    type_name: rel_type.clone(),
-                    source_labels,
-                    target_labels,
-                    directed: true,
-                    description: None,
-                    properties,
-                    confidence: None,
-                }
+                RelationshipEntry::new(rel_type.clone(), rel_type.clone())
+                    .with_endpoints(source_labels, target_labels)
+                    .with_properties(properties)
             })
             .collect();
 
-        SchemaDocument {
-            schema_version: SCHEMA_SPEC_VERSION,
-            source: source.into(),
-            confidence: doc_confidence,
-            nodes,
-            relationships,
-            constraints,
-            indexes,
-            physical: self.physical,
-        }
+        SchemaDocument::new_observed(source.into(), doc_confidence)
+            .with_nodes(nodes)
+            .with_relationships(relationships)
+            .with_constraints(constraints)
+            .with_indexes(indexes)
+            .with_physical(self.physical)
     }
 
     fn build_properties(
@@ -483,6 +507,7 @@ impl SchemaBuilder {
                             property.element_type = parsed.list_element_type();
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -694,34 +719,25 @@ mod tests {
         builder.add_label(voyager_ogm::migrations::MIGRATION_PROGRESS_LABEL);
         builder.add_label("ZzMig120KeepLabel");
         builder.add_relationship_type("__VoyagerMigrationRel");
-        builder.add_constraint(ConstraintEntry {
-            entity: EntityKind::Node,
-            label_or_type: voyager_ogm::migrations::MIGRATION_LOCK_LABEL.to_string(),
-            properties: vec!["lock_id".to_string()],
-            kind: ConstraintKind::Unique,
-            property_type: None,
-            name: None,
-            engine_type: "UNIQUENESS".to_string(),
-            confidence: None,
-        });
-        builder.add_index(IndexEntry {
-            entity: EntityKind::Node,
-            labels_or_types: vec![voyager_ogm::migrations::MIGRATION_PG_TABLE.to_string()],
-            properties: vec!["id".to_string()],
-            index_type: "BTREE".to_string(),
-            name: None,
-            owning_constraint: None,
-            engine_type: "BTREE".to_string(),
-            options: None,
-            confidence: None,
-        });
-        let doc = builder.finish(SourceInfo {
-            engine: "neo4j".to_string(),
-            server_version: None,
-            edition: None,
-            database: None,
-            sample_size: 1000,
-        });
+        builder.add_constraint(
+            ConstraintEntry::new(
+                EntityKind::Node,
+                voyager_ogm::migrations::MIGRATION_LOCK_LABEL,
+                vec!["lock_id".to_string()],
+                ConstraintKind::Unique,
+            )
+            .with_engine_type("UNIQUENESS"),
+        );
+        builder.add_index(
+            IndexEntry::new(
+                EntityKind::Node,
+                vec![voyager_ogm::migrations::MIGRATION_PG_TABLE.to_string()],
+                vec!["id".to_string()],
+                "BTREE",
+            )
+            .with_engine_type("BTREE"),
+        );
+        let doc = builder.finish(SourceInfo::new("neo4j", 1000));
         let labels: Vec<&str> = doc.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(labels, vec!["ZzMig120KeepLabel"]);
         assert!(doc.relationships.is_empty());

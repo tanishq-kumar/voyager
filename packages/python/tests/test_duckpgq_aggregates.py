@@ -180,9 +180,9 @@ def test_duckpgq_end_to_end_graph_table_if_available():
     assert empty_records[0]["total_age"] == 0
     assert empty_records[0]["all_names"] == []
 
-    # 3. Session auto-detection: Session(bridge=con) auto-selects duckpgq
+    # 3. Session auto-detection: Session(bridge=con) auto-selects duck_pgq
     auto_session = Session(bridge=con)
-    assert auto_session.dialect == "duckpgq"
+    assert auto_session.dialect == "duck_pgq"
     auto_records = auto_session.execute(q.compile("duckpgq", graph_name="person_pg")).all()
     assert auto_records[0]["total_age"] == 70
     assert auto_records[0]["all_names"] == ["Alice", "Bob"]

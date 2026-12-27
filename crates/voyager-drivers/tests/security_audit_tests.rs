@@ -392,11 +392,11 @@ async fn test_plaintext_tls_downgrade_prevention() {
     assert_eq!(parsed.protocol, DatabaseProtocol::Bolt);
     assert_eq!(parsed.tls, TlsMode::Required);
 
-    let config = ConnectionConfig::from_uri(uri);
+    let config = ConnectionConfig::try_from_uri(uri).expect("try_from_uri");
     assert_eq!(
         config.tls,
         TlsMode::Required,
-        "ConnectionConfig::from_uri must preserve TLS mode!"
+        "ConnectionConfig::try_from_uri must preserve TLS mode!"
     );
 
     // With the `tls` feature the client starts TLS (tls_tests.rs checks that the first
@@ -469,7 +469,7 @@ async fn test_pool_discards_dead_connection_on_failed_reset() {
 
 #[test]
 fn test_connection_query_timeout_defaults_and_mutation() {
-    let config = ConnectionConfig::from_uri("bolt://localhost:7687");
+    let config = ConnectionConfig::try_from_uri("bolt://localhost:7687").unwrap();
     assert_eq!(
         config.query_timeout,
         Some(std::time::Duration::from_secs(30))
@@ -978,14 +978,11 @@ async fn test_sec7_bolt_version_validation_and_bearer_realm_auth() {
         }
     });
 
-    let cfg = ConnectionConfig {
-        uri: format!("bolt://neo4j:secret@{addr}"),
-        auth: Auth::Basic {
-            username: "neo4j".to_string(),
-            password: "secret".to_string(),
-            realm: Some("native".to_string()),
-        },
-        ..ConnectionConfig::default()
+    let mut cfg = ConnectionConfig::try_from_uri(format!("bolt://neo4j:secret@{addr}")).unwrap();
+    cfg.auth = Auth::Basic {
+        username: "neo4j".to_string(),
+        password: "secret".to_string(),
+        realm: Some("native".to_string()),
     };
     let err = match BoltConnection::connect(&cfg).await {
         Ok(_) => panic!("HTTP version response must be rejected"),

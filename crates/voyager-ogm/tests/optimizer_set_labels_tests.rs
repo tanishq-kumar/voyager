@@ -185,17 +185,8 @@ fn test_hand_built_set_labels_rejected_dialects_report_unsupported_feature() {
 
 #[test]
 fn test_key_only_multilabel_bulk_merge_keeps_variable_at_aggressive() {
-    let config = BulkMergeConfig {
-        label: "Person",
-        key_property: "id",
-        properties: &[],
-        create_only_properties: &[],
-        extra_labels: &["Employee"],
-        batch_param: "batch",
-        row_alias: "row",
-        dialect: "cypher",
-        graph_name: None,
-    };
+    let config =
+        BulkMergeConfig::new("Person", "id", &[], "cypher").with_extra_labels(&["Employee"]);
     let unoptimized = compile_bulk_merge_split(&config).unwrap();
     assert_eq!(
         unoptimized.statement,

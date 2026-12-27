@@ -19,6 +19,7 @@ use crate::topology::GraphTopology;
 /// Data types supported for graph model properties across dialects.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum FieldType {
     /// Textual UTF-8 string.
     String,
@@ -177,6 +178,7 @@ impl fmt::Display for FieldType {
 /// Supported secondary index types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum IndexType {
     /// Standard B-Tree / Range index for equality and range filtering.
     BTree,
@@ -220,6 +222,7 @@ impl fmt::Display for IndexType {
 /// Target DDL dialect family for index and constraint generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum DdlDialect {
     /// Standard openCypher / Neo4j dialect.
     Cypher,
@@ -375,6 +378,7 @@ pub fn canonical_fulltext_index_name(
 /// Configuration for a full-text search index across one or more properties.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct FullTextIndexConfig {
     /// Index name identifier.
     pub name: String,
@@ -501,6 +505,7 @@ pub fn adapt_tantivy_query(query: &str, properties: &[String]) -> String {
 /// Resolved procedure invocation and parameter arguments for cross-dialect full-text search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct ResolvedFullTextSearch {
     /// Target database procedure (e.g. `text_search.search`, `db.index.fulltext.queryNodes`).
     pub procedure: String,
@@ -595,6 +600,7 @@ pub fn resolve_fulltext_search(
 /// Supported vector similarity functions for Approximate Nearest Neighbor (ANN) search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum VectorSimilarity {
     /// Cosine similarity (1 - cosine distance).
     #[default]
@@ -674,6 +680,7 @@ impl fmt::Display for VectorSimilarity {
 /// Configuration options for an Approximate Nearest Neighbor (ANN) vector index.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct VectorIndexConfig {
     /// Dimensionality of the vector embeddings (e.g. 1536, 768, 384).
     pub dimensions: usize,
@@ -708,6 +715,7 @@ fn is_false(value: &bool) -> bool {
 /// Metadata descriptor for a single entity property field.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct FieldDescriptor {
     /// Property name in the database.
     pub name: String,
@@ -847,6 +855,46 @@ impl FieldDescriptor {
         self
     }
 
+    /// Sets nullability and explicit/inferred persistence flags directly.
+    pub fn with_nullable_flags(
+        mut self,
+        nullable: bool,
+        nullable_explicit: Option<bool>,
+        nullable_inferred: bool,
+    ) -> Self {
+        self.nullable = nullable;
+        self.nullable_explicit = nullable_explicit;
+        self.nullable_inferred = nullable_inferred;
+        self
+    }
+
+    /// Sets the `primary_key` flag directly without altering `unique` or `nullable`.
+    pub fn with_primary_key_flag(mut self, primary_key: bool) -> Self {
+        self.primary_key = primary_key;
+        self
+    }
+
+    /// Sets the `unique` flag directly.
+    pub fn with_unique_flag(mut self, unique: bool) -> Self {
+        self.unique = unique;
+        self
+    }
+
+    /// Sets the `indexed` flag and optional `index_type` directly.
+    pub fn with_indexed_and_type(mut self, indexed: bool, index_type: Option<IndexType>) -> Self {
+        self.indexed = indexed;
+        self.index_type = index_type;
+        self
+    }
+
+    /// Attaches a pre-built [`VectorIndexConfig`].
+    pub fn with_vector_config(mut self, config: VectorIndexConfig) -> Self {
+        self.indexed = true;
+        self.index_type = Some(IndexType::Vector);
+        self.vector_config = Some(config);
+        self
+    }
+
     /// Returns true if this field is indexed with a vector index.
     pub fn is_vector_index(&self) -> bool {
         self.indexed && self.index_type == Some(IndexType::Vector)
@@ -895,6 +943,7 @@ mod serde_direction_lowercase {
 /// an optional relationship model name that carries edge properties.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct RelationshipDeclaration {
     /// Attribute name on the declaring node model (e.g. `"friends"`).
     pub name: String,
@@ -944,6 +993,7 @@ impl RelationshipDeclaration {
 /// is the storage label. Resolution never depends on registration or import order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct ModelBinding {
     /// Unique model identity when the source carries one (for example `package.module.User`).
     pub model_id: Option<String>,
@@ -965,6 +1015,7 @@ impl ModelBinding {
 /// Metadata schema defining a Graph Node entity.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct NodeSchema {
     /// High-level model class name (e.g. "User", "Person").
     pub name: String,
@@ -1090,6 +1141,7 @@ impl NodeSchema {
 /// Metadata schema defining a Graph Relationship / Edge entity.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct RelationshipSchema {
     /// High-level model class name (e.g. "Follows", "WorksAt").
     pub name: String,
@@ -2739,6 +2791,7 @@ impl SchemaRegistry {
 /// Diagnostic severity for schema topology conformance checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum DiagnosticSeverity {
     /// Severe error causing query rejection.
     Error,
@@ -2768,6 +2821,7 @@ impl fmt::Display for DiagnosticSeverity {
 /// A single diagnostic finding produced during schema topology validation.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct ConformanceDiagnostic {
     /// Diagnostic severity.
     pub severity: DiagnosticSeverity,
@@ -2784,6 +2838,7 @@ pub struct ConformanceDiagnostic {
 /// Aggregated report produced by validating a query topology against a schema registry.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct ConformanceReport {
     /// Whether the topology conforms to the schema (no Error-level diagnostics).
     pub is_valid: bool,
@@ -2906,6 +2961,7 @@ fn normalize_restored_nullability(field: &mut FieldDescriptor) {
 /// Point-in-time snapshot of all registered node and relationship schemas.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct SchemaSnapshot {
     /// Registered node schemas keyed by bare model name when names are unique,
     /// otherwise keyed by unique model identity.

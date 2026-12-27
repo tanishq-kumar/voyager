@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Live Neo4j Direct Wire Execution via BoltConnection
     // -----------------------------------------------------------------------
     println!("--- [1] Neo4j Bolt Connection (Port 7687) ---");
-    let neo4j_cfg = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let neo4j_cfg = ConnectionConfig::try_from_uri(NEO4J_URI)?.with_auth(NEO4J_USER, NEO4J_PASS);
 
     match BoltConnection::connect(&neo4j_cfg).await {
         Ok(mut conn) => {

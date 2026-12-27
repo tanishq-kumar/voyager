@@ -231,6 +231,7 @@ fn apply_protocol_dialect(
         DatabaseProtocol::Postgres => "sql_pgq",
         DatabaseProtocol::Redis => "falkordb",
         DatabaseProtocol::DuckDb => "duck_pgq",
+        _ => return,
     };
     cfg.effective.dialect = inferred.to_string();
 }
@@ -250,7 +251,7 @@ fn validate_dialect(command: &str, raw: &str) -> Result<(), Failure> {
         return Ok(());
     }
     // Offline migration planning and linting also accept the engine-target
-    // spellings they have always documented (`postgres19`, `neo4j_community`, ...).
+    // spellings they have always documented (`postgres_pgq`, `neo4j_community`, ..., plus deprecated `postgres19`).
     if matches!(command, "migrate plan" | "migrate lint")
         && voyager_ogm::schema_diff::EngineTarget::parse(value, None).is_ok()
     {
@@ -532,14 +533,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn isolated_options(uri: Option<&str>) -> ConfigLoadOptions {
-        ConfigLoadOptions {
-            start_dir: Some(std::env::temp_dir().join("voyager-connection-unit-no-project")),
-            env_file: None,
-            env_overrides: BTreeMap::new(),
-            ignore_process_env: true,
-            uri: uri.map(str::to_string),
-            ..ConfigLoadOptions::default()
-        }
+        ConfigLoadOptions::new()
+            .with_start_dir(Some(
+                std::env::temp_dir().join("voyager-connection-unit-no-project"),
+            ))
+            .with_env_overrides(BTreeMap::new())
+            .with_ignore_process_env(true)
+            .with_uri(uri.map(str::to_string))
     }
 
     fn args_with(uri: Option<&str>) -> ConnectionArgs {
@@ -592,18 +592,16 @@ mod tests {
         user_config: Option<&std::path::Path>,
         uri: Option<&str>,
     ) -> ConfigLoadOptions {
-        ConfigLoadOptions {
-            start_dir: Some(dir.to_path_buf()),
-            user_config_path: Some(
+        ConfigLoadOptions::new()
+            .with_start_dir(Some(dir.to_path_buf()))
+            .with_user_config_path(Some(
                 user_config
                     .map(std::path::Path::to_path_buf)
                     .unwrap_or_else(|| dir.join("missing-user.toml")),
-            ),
-            trust_file_path: Some(dir.join("trusted.toml")),
-            ignore_process_env: true,
-            uri: uri.map(str::to_string),
-            ..ConfigLoadOptions::default()
-        }
+            ))
+            .with_trust_file_path(Some(dir.join("trusted.toml")))
+            .with_ignore_process_env(true)
+            .with_uri(uri.map(str::to_string))
     }
 
     fn resolve_with_options(

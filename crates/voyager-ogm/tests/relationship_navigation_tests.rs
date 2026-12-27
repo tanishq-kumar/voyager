@@ -34,13 +34,12 @@ fn target(variable: &str) -> RelationshipEndpoint {
 #[test]
 fn navigation_matches_source_by_key_and_traverses_outgoing() {
     let mut builder = QueryBuilder::new();
-    builder.navigate_relationship(&RelationshipNavigationSpec {
-        source: endpoint("src", "alice"),
-        target: target("dst"),
-        rel_type: "KNOWS".to_string(),
-        direction: Direction::Outgoing,
-        rel_variable: None,
-    });
+    builder.navigate_relationship(&RelationshipNavigationSpec::new(
+        endpoint("src", "alice"),
+        target("dst"),
+        "KNOWS",
+        Direction::Outgoing,
+    ));
     builder.r#return();
     let dst = builder.ident("dst");
     builder.select_expr(dst, None::<String>);
@@ -56,13 +55,15 @@ fn navigation_matches_source_by_key_and_traverses_outgoing() {
 #[test]
 fn navigation_traverses_incoming_and_applies_a_filter() {
     let mut builder = QueryBuilder::new();
-    builder.navigate_relationship(&RelationshipNavigationSpec {
-        source: endpoint("src", "alice"),
-        target: target("dst"),
-        rel_type: "FOLLOWS".to_string(),
-        direction: Direction::Incoming,
-        rel_variable: Some("rel".to_string()),
-    });
+    builder.navigate_relationship(
+        &RelationshipNavigationSpec::new(
+            endpoint("src", "alice"),
+            target("dst"),
+            "FOLLOWS",
+            Direction::Incoming,
+        )
+        .with_rel_variable(Some("rel".to_string())),
+    );
     builder.where_gte("dst", "age", 18i64);
     builder.r#return();
     let dst = builder.ident("dst");
@@ -78,13 +79,12 @@ fn navigation_traverses_incoming_and_applies_a_filter() {
 
 #[test]
 fn complete_navigation_query_applies_optional_filters_and_returns_target() {
-    let spec = RelationshipNavigationSpec {
-        source: endpoint("src", "alice"),
-        target: target("dst"),
-        rel_type: "KNOWS".to_string(),
-        direction: Direction::Outgoing,
-        rel_variable: None,
-    };
+    let spec = RelationshipNavigationSpec::new(
+        endpoint("src", "alice"),
+        target("dst"),
+        "KNOWS",
+        Direction::Outgoing,
+    );
 
     let mut unfiltered = QueryBuilder::new();
     unfiltered.build_navigation_query(&spec, &[]);
@@ -111,13 +111,15 @@ fn complete_navigation_query_applies_optional_filters_and_returns_target() {
 fn connect_matches_both_nodes_and_creates_the_edge_with_properties() {
     let mut builder = QueryBuilder::new();
     builder
-        .connect_relationship(&RelationshipConnectSpec {
-            source: endpoint("src", "alice"),
-            target: endpoint("dst", "bob"),
-            rel_type: "KNOWS".to_string(),
-            direction: Direction::Outgoing,
-            properties: vec![("since".to_string(), LiteralValue::Int64(2026))],
-        })
+        .connect_relationship(
+            &RelationshipConnectSpec::new(
+                endpoint("src", "alice"),
+                endpoint("dst", "bob"),
+                "KNOWS",
+                Direction::Outgoing,
+            )
+            .with_properties(vec![("since".to_string(), LiteralValue::Int64(2026))]),
+        )
         .unwrap();
 
     let (statement, params) = compile(&mut builder);
@@ -132,13 +134,12 @@ fn connect_matches_both_nodes_and_creates_the_edge_with_properties() {
 fn connect_incoming_creates_the_edge_from_target_to_source() {
     let mut builder = QueryBuilder::new();
     builder
-        .connect_relationship(&RelationshipConnectSpec {
-            source: endpoint("src", "alice"),
-            target: endpoint("dst", "bob"),
-            rel_type: "FOLLOWS".to_string(),
-            direction: Direction::Incoming,
-            properties: Vec::new(),
-        })
+        .connect_relationship(&RelationshipConnectSpec::new(
+            endpoint("src", "alice"),
+            endpoint("dst", "bob"),
+            "FOLLOWS",
+            Direction::Incoming,
+        ))
         .unwrap();
 
     let (statement, _) = compile(&mut builder);
@@ -152,13 +153,13 @@ fn connect_incoming_creates_the_edge_from_target_to_source() {
 fn disconnect_deletes_the_matched_edge() {
     let mut builder = QueryBuilder::new();
     builder
-        .disconnect_relationship(&RelationshipDisconnectSpec {
-            source: endpoint("src", "alice"),
-            target: endpoint("dst", "bob"),
-            rel_type: "KNOWS".to_string(),
-            direction: Direction::Outgoing,
-            rel_variable: "rel".to_string(),
-        })
+        .disconnect_relationship(&RelationshipDisconnectSpec::new(
+            endpoint("src", "alice"),
+            endpoint("dst", "bob"),
+            "KNOWS",
+            Direction::Outgoing,
+            "rel",
+        ))
         .unwrap();
 
     let (statement, params) = compile(&mut builder);
@@ -173,16 +174,17 @@ fn disconnect_deletes_the_matched_edge() {
 fn batched_connect_and_disconnect_unwind_target_keys() {
     let mut connect = QueryBuilder::new();
     connect
-        .relationship_batch(&RelationshipBatchSpec {
-            source: endpoint("src", "alice"),
-            target: target("dst"),
-            rel_type: "KNOWS".to_string(),
-            direction: Direction::Outgoing,
-            rel_variable: None,
-            properties: vec![("since".to_string(), LiteralValue::Int64(2026))],
-            batch_param: "targets".to_string(),
-            row_alias: "target_key".to_string(),
-        })
+        .relationship_batch(
+            &RelationshipBatchSpec::new_connect(
+                endpoint("src", "alice"),
+                target("dst"),
+                "KNOWS",
+                Direction::Outgoing,
+            )
+            .with_properties(vec![("since".to_string(), LiteralValue::Int64(2026))])
+            .with_batch_param("targets")
+            .with_row_alias("target_key"),
+        )
         .unwrap();
     let (statement, _) = compile(&mut connect);
     assert_eq!(
@@ -192,16 +194,17 @@ fn batched_connect_and_disconnect_unwind_target_keys() {
 
     let mut disconnect = QueryBuilder::new();
     disconnect
-        .relationship_batch(&RelationshipBatchSpec {
-            source: endpoint("src", "alice"),
-            target: target("dst"),
-            rel_type: "FOLLOWS".to_string(),
-            direction: Direction::Incoming,
-            rel_variable: Some("rel".to_string()),
-            properties: Vec::new(),
-            batch_param: "targets".to_string(),
-            row_alias: "target_key".to_string(),
-        })
+        .relationship_batch(
+            &RelationshipBatchSpec::new_disconnect(
+                endpoint("src", "alice"),
+                target("dst"),
+                "FOLLOWS",
+                Direction::Incoming,
+                "rel",
+            )
+            .with_batch_param("targets")
+            .with_row_alias("target_key"),
+        )
         .unwrap();
     let (statement, _) = compile(&mut disconnect);
     assert_eq!(
@@ -321,27 +324,30 @@ fn snapshots_without_relationship_declarations_still_restore() {
 }
 
 fn base_selectin_spec(direction: Direction) -> SelectInLoadSpec {
-    SelectInLoadSpec {
-        source_variable: "src".to_string(),
-        source_labels: vec!["Person".to_string()],
-        source_key: "id".to_string(),
-        source_key_alias: "__voyager_src_key".to_string(),
-        keys_param: "keys".to_string(),
-        rel_type: "KNOWS".to_string(),
+    SelectInLoadSpec::new(
+        "src",
+        vec!["Person".to_string()],
+        "id",
+        "KNOWS",
         direction,
-        rel_variable: "rel".to_string(),
-        target_variable: "dst".to_string(),
-        target_labels: vec!["Person".to_string()],
-        target_columns: vec![
-            ("id".to_string(), "id".to_string()),
-            ("name".to_string(), "name".to_string()),
-            ("age".to_string(), "age".to_string()),
-        ],
-        edge_columns: vec![("since".to_string(), "__voyager_rel_since".to_string())],
-        target_element_id_alias: Some("__voyager_dst_eid".to_string()),
-        target_labels_alias: Some("__voyager_dst_labels".to_string()),
-        edge_element_id_alias: Some("__voyager_rel_eid".to_string()),
-    }
+        "dst",
+        vec!["Person".to_string()],
+    )
+    .with_source_key_alias("__voyager_src_key")
+    .with_keys_param("keys")
+    .with_rel_variable("rel")
+    .with_target_columns(vec![
+        ("id".to_string(), "id".to_string()),
+        ("name".to_string(), "name".to_string()),
+        ("age".to_string(), "age".to_string()),
+    ])
+    .with_edge_columns(vec![(
+        "since".to_string(),
+        "__voyager_rel_since".to_string(),
+    )])
+    .with_target_element_id_alias(Some("__voyager_dst_eid".to_string()))
+    .with_target_labels_alias(Some("__voyager_dst_labels".to_string()))
+    .with_edge_element_id_alias(Some("__voyager_rel_eid".to_string()))
 }
 
 fn compile_selectin(spec: &SelectInLoadSpec, dialect: Dialect) -> voyager_ogm::CompiledQuery {
@@ -474,6 +480,7 @@ fn selectin_relationship_compiles_all_dialects_and_directions_with_c8_metadata()
                         ]
                     );
                 }
+                _ => unreachable!("unexpected dialect variant in test: {dialect:?}"),
             }
         }
     }
@@ -772,10 +779,8 @@ fn selectin_relationship_does_not_intercept_query_spec_functions() {
         "duck_pgq",
         "iso_gql",
     ];
-    let spec_opts = voyager_ogm::spec::SpecCompileOptions {
-        graph_name: Some("g".to_string()),
-        ..voyager_ogm::spec::SpecCompileOptions::default()
-    };
+    let spec_opts =
+        voyager_ogm::spec::SpecCompileOptions::new().with_graph_name(Some("g".to_string()));
 
     for fn_name in ["__voyager_selectin_element_id", "__voyager_selectin_labels"] {
         let json_spec = serde_json::json!({
@@ -1063,10 +1068,7 @@ fn selectin_relationship_spec_export_refuses_metadata_and_roundtrips_without_met
             &opts.clone().without_optimization(),
         )
         .unwrap();
-        let mut spec_opts = SpecCompileOptions {
-            optimize: false,
-            ..SpecCompileOptions::default()
-        };
+        let mut spec_opts = SpecCompileOptions::new().with_optimize(false);
         if matches!(
             dialect,
             Dialect::Age { .. } | Dialect::SqlPgq | Dialect::DuckPgq

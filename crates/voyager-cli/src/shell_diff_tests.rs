@@ -807,6 +807,7 @@ mod legacy_5cd7a72 {
                     _ => FrozenShellDialect::Cypher,
                 }
             }
+            _ => FrozenShellDialect::Cypher,
         }
     }
 }
@@ -890,12 +891,12 @@ fn make_shell_conn_with_dialect(
         ),
     )
     .expect("write temp config");
-    let cfg = load_project_config(&ConfigLoadOptions {
-        start_dir: Some(dir.clone()),
-        profile: Some("p".to_string()),
-        ignore_process_env: true,
-        ..ConfigLoadOptions::default()
-    })
+    let cfg = load_project_config(
+        &ConfigLoadOptions::new()
+            .with_start_dir(Some(dir.clone()))
+            .with_profile(Some("p".to_string()))
+            .with_ignore_process_env(true),
+    )
     .expect("load temp config");
     let _ = fs::remove_dir_all(&dir);
     ResolvedConnection {

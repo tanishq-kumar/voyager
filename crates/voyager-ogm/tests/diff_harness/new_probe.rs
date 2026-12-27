@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use voyager_lex::{DialectConfig, split_statements};
@@ -29,8 +28,8 @@ use voyager_ogm::emitters::ddl::{
     emit_rel_table_ddl, emit_table_ddl,
 };
 use voyager_ogm::migrations::{
-    CompileMigrationOptions, LoadedRevision, MIGRATION_SCHEMA_VERSION, MigrationChain,
-    MigrationDirection, MigrationRevision, MigrationStep, StepSafety, compile_plan, sha256_hex,
+    CompileMigrationOptions, MIGRATION_SCHEMA_VERSION, MigrationChain, MigrationDirection,
+    MigrationStep, StepSafety, compile_plan, load_migrations_dir, sha256_hex,
     split_raw_statements_for_dialect_checked,
 };
 use voyager_ogm::schema::{
@@ -254,7 +253,9 @@ fn info_record(
 
 fn parse_engine_target(raw: &str) -> Option<EngineTarget> {
     match raw {
-        "postgres_pgq" | "postgres19" => Some(EngineTarget::Postgres19),
+        "postgres_pgq" => EngineTarget::parse("postgres_pgq", None)
+            .or_else(|_| EngineTarget::parse("postgres19", None))
+            .ok(),
         "duck_pgq" | "duckpgq" => Some(EngineTarget::DuckPgq),
         "age" => Some(EngineTarget::Age),
         "cypher_neo4j" | "neo4j" | "neo4j_community" => Some(EngineTarget::Neo4jCommunity),
@@ -523,6 +524,40 @@ fn probe_ast_query(rec: &CorpusRecord) {
     });
 }
 
+fn load_probe_chain(
+    revisions: &[(&str, Option<&str>, &[MigrationStep])],
+    raw_files: &BTreeMap<String, String>,
+) -> MigrationChain {
+    let dir = env::temp_dir().join(format!("voyager-diff-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create probe dir");
+    for (rel, contents) in raw_files {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create raw parent dir");
+        }
+        fs::write(p, contents).expect("write raw probe file");
+    }
+    for (id, parent, upgrade) in revisions {
+        let rev_json = serde_json::json!({
+            "schema_version": MIGRATION_SCHEMA_VERSION,
+            "id": id,
+            "parent": parent,
+            "description": null,
+            "upgrade": upgrade,
+            "downgrade": [],
+        });
+        fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec(&rev_json).expect("serialize probe revision"),
+        )
+        .expect("write probe revision");
+    }
+    let chain = load_migrations_dir(&dir).expect("load probe chain");
+    let _ = fs::remove_dir_all(&dir);
+    chain
+}
+
 fn probe_migration_raw(rec: &CorpusRecord) {
     let Some(target_raw) = rec.target.as_deref() else {
         return;
@@ -565,28 +600,13 @@ fn probe_migration_raw(rec: &CorpusRecord) {
         }
     };
 
-    let chain = MigrationChain {
-        revisions: vec![LoadedRevision {
-            revision: MigrationRevision {
-                schema_version: MIGRATION_SCHEMA_VERSION,
-                id: "0001_corpus".to_string(),
-                parent: None,
-                description: None,
-                upgrade: vec![step],
-                downgrade: Vec::new(),
-            },
-            checksum: "sha256:corpus".to_string(),
-            source_path: PathBuf::from("0001_corpus.json"),
-            raw_files,
-        }],
-    };
+    let steps = vec![step];
+    let chain = load_probe_chain(&[("0001_corpus", None, &steps)], &raw_files);
 
-    let opts = CompileMigrationOptions {
-        graph_name: rec.graph_name.clone(),
-        protected: true,
-        allow_destructive: false,
-        ..Default::default()
-    };
+    let mut opts = CompileMigrationOptions::default();
+    opts.graph_name = rec.graph_name.clone();
+    opts.protected = true;
+    opts.allow_destructive = false;
     // CompileMigrationOptions has no scs field in base 5cd7a72; compile_plan
     // classifies with the base default (SQL scs=on). The scs=off lexical
     // reading is recorded separately on rust_migrate_scs below.
@@ -699,8 +719,8 @@ fn classify_statement_governance_for_target(stmt: &str, target: &str) -> Stateme
 }
 
 fn probe_migration_declarative(rec: &CorpusRecord) {
-    let mut revisions = Vec::new();
-    if let Some(steps_val) = rec.steps.as_ref() {
+    let chain = if let Some(steps_val) = rec.steps.as_ref() {
+        let mut specs: Vec<(String, Option<String>, Vec<MigrationStep>)> = Vec::new();
         let mut prev_id: Option<String> = None;
         for (idx, step_val) in steps_val.iter().enumerate() {
             let step: MigrationStep = match serde_json::from_value(step_val.clone()) {
@@ -708,50 +728,29 @@ fn probe_migration_declarative(rec: &CorpusRecord) {
                 Err(err) => panic!("invalid MigrationStep in {}[{idx}]: {err}", rec.id),
             };
             let rev_id = format!("{:04}_decl", idx + 1);
-            revisions.push(LoadedRevision {
-                revision: MigrationRevision {
-                    schema_version: MIGRATION_SCHEMA_VERSION,
-                    id: rev_id.clone(),
-                    parent: prev_id,
-                    description: None,
-                    upgrade: vec![step],
-                    downgrade: Vec::new(),
-                },
-                checksum: format!("sha256:decl_{idx}"),
-                source_path: PathBuf::from(format!("{rev_id}.json")),
-                raw_files: BTreeMap::new(),
-            });
+            specs.push((rev_id.clone(), prev_id, vec![step]));
             prev_id = Some(rev_id);
         }
+        let refs: Vec<(&str, Option<&str>, &[MigrationStep])> = specs
+            .iter()
+            .map(|(id, parent, st)| (id.as_str(), parent.as_deref(), st.as_slice()))
+            .collect();
+        load_probe_chain(&refs, &BTreeMap::new())
     } else if let Some(step_val) = rec.step.as_ref() {
         let step: MigrationStep = match serde_json::from_value(step_val.clone()) {
             Ok(step) => step,
             Err(err) => panic!("invalid MigrationStep in {}: {err}", rec.id),
         };
-        revisions.push(LoadedRevision {
-            revision: MigrationRevision {
-                schema_version: MIGRATION_SCHEMA_VERSION,
-                id: "0001_decl".to_string(),
-                parent: None,
-                description: None,
-                upgrade: vec![step],
-                downgrade: Vec::new(),
-            },
-            checksum: "sha256:decl".to_string(),
-            source_path: PathBuf::from("0001_decl.json"),
-            raw_files: BTreeMap::new(),
-        });
+        let steps = vec![step];
+        load_probe_chain(&[("0001_decl", None, &steps)], &BTreeMap::new())
     } else {
         return;
-    }
-
-    let chain = MigrationChain { revisions };
-    let opts = CompileMigrationOptions {
-        graph_name: rec.graph_name.clone(),
-        protected: true,
-        allow_destructive: false,
-        ..Default::default()
     };
+
+    let mut opts = CompileMigrationOptions::default();
+    opts.graph_name = rec.graph_name.clone();
+    opts.protected = true;
+    opts.allow_destructive = false;
     for target_raw in &rec.targets {
         let Some(engine) = parse_engine_target(target_raw) else {
             continue;
@@ -1160,27 +1159,12 @@ fn probe_ddl_identifier(rec: &CorpusRecord) {
                 }
             });
             let step: MigrationStep = serde_json::from_value(step_val).expect("valid step");
-            let chain = MigrationChain {
-                revisions: vec![LoadedRevision {
-                    revision: MigrationRevision {
-                        schema_version: MIGRATION_SCHEMA_VERSION,
-                        id: "0001_ident".to_string(),
-                        parent: None,
-                        description: None,
-                        upgrade: vec![step],
-                        downgrade: Vec::new(),
-                    },
-                    checksum: "sha256:ident".to_string(),
-                    source_path: PathBuf::from("0001_ident.json"),
-                    raw_files: BTreeMap::new(),
-                }],
-            };
-            let opts = CompileMigrationOptions {
-                graph_name: rec.graph_name.clone(),
-                protected: true,
-                allow_destructive: false,
-                ..Default::default()
-            };
+            let steps = vec![step];
+            let chain = load_probe_chain(&[("0001_ident", None, &steps)], &BTreeMap::new());
+            let mut opts = CompileMigrationOptions::default();
+            opts.graph_name = rec.graph_name.clone();
+            opts.protected = true;
+            opts.allow_destructive = false;
             for target_raw in &rec.targets {
                 let Some(engine) = parse_engine_target(target_raw) else {
                     continue;

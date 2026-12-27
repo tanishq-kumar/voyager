@@ -207,20 +207,21 @@ pub fn neo4j_constraints(rows: &[Row]) -> Vec<ConstraintEntry> {
                 return None;
             };
             let label_or_type = string_list(row, "labelsOrTypes").into_iter().next()?;
-            Some(ConstraintEntry {
-                entity: entity_kind(string(row, "entityType").as_deref()),
-                label_or_type,
-                properties: string_list(row, "properties"),
-                kind,
-                property_type: string(row, "propertyType").as_deref().map(|raw| {
+            Some(
+                ConstraintEntry::new(
+                    entity_kind(string(row, "entityType").as_deref()),
+                    label_or_type,
+                    string_list(row, "properties"),
+                    kind,
+                )
+                .with_property_type(string(row, "propertyType").as_deref().map(|raw| {
                     parse_value_field_type(raw)
                         .map(|ft| ft.canonical_name())
                         .unwrap_or_else(|| raw.to_ascii_uppercase())
-                }),
-                name: string(row, "name"),
-                engine_type,
-                confidence: None,
-            })
+                }))
+                .with_name(string(row, "name"))
+                .with_engine_type(engine_type),
+            )
         })
         .collect()
 }
@@ -236,17 +237,18 @@ pub fn neo4j_indexes(rows: &[Row]) -> Vec<IndexEntry> {
                 }
                 _ => None,
             };
-            Some(IndexEntry {
-                entity: entity_kind(string(row, "entityType").as_deref()),
-                labels_or_types: string_list(row, "labelsOrTypes"),
-                properties: string_list(row, "properties"),
-                index_type: normalize_index_type(&engine_type),
-                name: string(row, "name"),
-                owning_constraint: string(row, "owningConstraint"),
-                engine_type,
-                options,
-                confidence: None,
-            })
+            Some(
+                IndexEntry::new(
+                    entity_kind(string(row, "entityType").as_deref()),
+                    string_list(row, "labelsOrTypes"),
+                    string_list(row, "properties"),
+                    normalize_index_type(&engine_type),
+                )
+                .with_name(string(row, "name"))
+                .with_owning_constraint(string(row, "owningConstraint"))
+                .with_engine_type(engine_type)
+                .with_options(options),
+            )
         })
         .collect()
 }
@@ -271,16 +273,16 @@ pub fn memgraph_constraints(rows: &[Row]) -> Vec<ConstraintEntry> {
             } else {
                 None
             };
-            Some(ConstraintEntry {
-                entity: EntityKind::Node,
-                label_or_type: string(row, "label")?,
-                properties: string_list(row, "properties"),
-                kind,
-                property_type,
-                name: None,
-                engine_type,
-                confidence: None,
-            })
+            Some(
+                ConstraintEntry::new(
+                    EntityKind::Node,
+                    string(row, "label")?,
+                    string_list(row, "properties"),
+                    kind,
+                )
+                .with_property_type(property_type)
+                .with_engine_type(engine_type),
+            )
         })
         .collect()
 }
@@ -341,17 +343,10 @@ pub fn memgraph_indexes_with_types(
             } else {
                 label.into_iter().collect()
             };
-            Some(IndexEntry {
-                entity,
-                labels_or_types,
-                properties,
-                index_type: index_type.to_string(),
-                name: None,
-                owning_constraint: None,
-                engine_type,
-                options: None,
-                confidence: None,
-            })
+            Some(
+                IndexEntry::new(entity, labels_or_types, properties, index_type)
+                    .with_engine_type(engine_type),
+            )
         })
         .collect()
 }
@@ -377,17 +372,9 @@ fn falkordb_single_index(
     } else {
         None
     };
-    IndexEntry {
-        entity,
-        labels_or_types: vec![label.to_string()],
-        properties: vec![property],
-        index_type,
-        name: None,
-        owning_constraint,
-        engine_type,
-        options: None,
-        confidence: None,
-    }
+    IndexEntry::new(entity, vec![label.to_string()], vec![property], index_type)
+        .with_owning_constraint(owning_constraint)
+        .with_engine_type(engine_type)
 }
 
 /// Parses FalkorDB `types` column, accepting either a JSON object or FalkorDB's
@@ -479,17 +466,12 @@ pub fn falkordb_indexes(rows: &[Row], constraints: &[ConstraintEntry]) -> Vec<In
                 }
             }
             if !fulltext_properties.is_empty() {
-                entries.push(IndexEntry {
+                entries.push(IndexEntry::new(
                     entity,
-                    labels_or_types: vec![label],
-                    properties: fulltext_properties,
-                    index_type: "FULLTEXT".to_string(),
-                    name: None,
-                    owning_constraint: None,
-                    engine_type: "FULLTEXT".to_string(),
-                    options: None,
-                    confidence: None,
-                });
+                    vec![label],
+                    fulltext_properties,
+                    "FULLTEXT",
+                ));
             }
             continue;
         }
@@ -514,17 +496,7 @@ pub fn falkordb_indexes(rows: &[Row], constraints: &[ConstraintEntry]) -> Vec<In
     }
 
     for ((entity, label), properties) in unwound_fulltext {
-        entries.push(IndexEntry {
-            entity,
-            labels_or_types: vec![label],
-            properties,
-            index_type: "FULLTEXT".to_string(),
-            name: None,
-            owning_constraint: None,
-            engine_type: "FULLTEXT".to_string(),
-            options: None,
-            confidence: None,
-        });
+        entries.push(IndexEntry::new(entity, vec![label], properties, "FULLTEXT"));
     }
 
     entries
@@ -540,16 +512,15 @@ pub fn falkordb_constraints(rows: &[Row]) -> Vec<ConstraintEntry> {
                 "MANDATORY" | "EXISTS" => ConstraintKind::Exists,
                 _ => return None,
             };
-            Some(ConstraintEntry {
-                entity: entity_kind(string(row, "entitytype").as_deref()),
-                label_or_type: string(row, "label")?,
-                properties: string_list(row, "properties"),
-                kind,
-                property_type: None,
-                name: None,
-                engine_type,
-                confidence: None,
-            })
+            Some(
+                ConstraintEntry::new(
+                    entity_kind(string(row, "entitytype").as_deref()),
+                    string(row, "label")?,
+                    string_list(row, "properties"),
+                    kind,
+                )
+                .with_engine_type(engine_type),
+            )
         })
         .collect()
 }
@@ -574,11 +545,10 @@ pub fn vector_info(index: &IndexEntry) -> VectorInfo {
                 .map(|similarity| similarity.as_str().to_string())
                 .unwrap_or_else(|| raw.to_ascii_lowercase())
         });
-    VectorInfo {
-        dimensions,
-        similarity,
-        index_name: index.name.clone(),
-    }
+    VectorInfo::new()
+        .with_dimensions(dimensions)
+        .with_similarity(similarity)
+        .with_index_name(index.name.clone())
 }
 
 #[cfg(test)]

@@ -113,7 +113,7 @@ fn expect_tls_error<T>(result: Result<T, NetError>, context: &str) -> String {
 }
 
 async fn bolt(uri: &str) -> Result<BoltConnection, NetError> {
-    let config = ConnectionConfig::from_uri(uri);
+    let config = ConnectionConfig::try_from_uri(uri)?;
     BoltConnection::connect(&config).await
 }
 

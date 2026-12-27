@@ -15,6 +15,7 @@ use crate::uri::ParsedUri;
 /// serialised configuration is expected to round-trip; treat `Serialize` output
 /// of this type (and of [`ConnectionConfig`]) as secret material and never log it.
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Auth {
     /// No authentication credentials.
     #[default]
@@ -61,6 +62,7 @@ impl fmt::Debug for Auth {
 ///
 /// PostgreSQL refines this with [`SslMode`](crate::tls::SslMode) (`?sslmode=`), which follows libpq.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum TlsMode {
     /// Plaintext TCP connection without TLS encryption.
     #[default]
@@ -75,6 +77,7 @@ pub enum TlsMode {
 
 /// Asynchronous connection pool configuration parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PoolConfig {
     /// Minimum number of idle connections maintained in the pool. Default is 1.
     pub min_idle: usize,
@@ -164,6 +167,12 @@ impl PoolConfig {
         self.test_on_idle_after = threshold;
         self
     }
+
+    /// Sets the interval between background health-check and idle-eviction sweeps.
+    pub fn with_health_check_interval(mut self, interval: Duration) -> Self {
+        self.health_check_interval = interval;
+        self
+    }
 }
 
 /// Comprehensive connection options for an engine instance.
@@ -174,6 +183,7 @@ impl PoolConfig {
 /// `ConnectionConfig` contains the password in clear text, so treat it as secret
 /// material and never log it.
 #[derive(Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ConnectionConfig {
     /// Target connection URI (e.g. `bolt://localhost:7687` or `postgresql://localhost:5455/postgres`).
     pub uri: String,
@@ -230,34 +240,54 @@ impl Default for ConnectionConfig {
 }
 
 impl ConnectionConfig {
-    /// Creates a connection config from a URI string, extracting credentials, database, and timeout parameters.
-    pub fn from_uri(uri: impl Into<String>) -> Self {
+    /// Parses `uri` and creates a connection config, returning an error if the URI is malformed.
+    pub fn try_from_uri(uri: impl Into<String>) -> crate::error::Result<Self> {
         let uri_str = uri.into();
+        let parsed = ParsedUri::parse(&uri_str)?;
         let mut config = Self {
-            uri: uri_str.clone(),
+            uri: uri_str,
+            auth: parsed.auth,
+            database: parsed.database,
+            tls: parsed.tls,
+            tls_options: TlsOptions::from_params(&parsed.params),
             ..Default::default()
         };
-        if let Ok(parsed) = ParsedUri::parse(&uri_str) {
-            config.auth = parsed.auth;
-            config.database = parsed.database;
-            config.tls = parsed.tls;
-            config.tls_options = TlsOptions::from_params(&parsed.params);
-            if let Some(t) = parsed
-                .params
-                .get("connect_timeout")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                config.connect_timeout = Duration::from_secs(t);
-            }
-            if let Some(t) = parsed
-                .params
-                .get("query_timeout")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                config.query_timeout = Some(Duration::from_secs(t));
-            }
+        if let Some(t) = parsed
+            .params
+            .get("connect_timeout")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            config.connect_timeout = Duration::from_secs(t);
         }
-        config
+        if let Some(t) = parsed
+            .params
+            .get("query_timeout")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            config.query_timeout = Some(Duration::from_secs(t));
+        }
+        Ok(config)
+    }
+
+    /// Creates a connection config from a URI string, falling back to defaults on invalid URIs.
+    ///
+    /// Prefer [`Self::try_from_uri`] so malformed URIs fail loudly instead of silently using defaults.
+    #[deprecated(
+        since = "0.6.0",
+        note = "use ConnectionConfig::try_from_uri instead so malformed URIs return an error"
+    )]
+    pub fn from_uri(uri: impl Into<String>) -> Self {
+        let uri_str = uri.into();
+        Self::try_from_uri(uri_str.clone()).unwrap_or_else(|_| Self {
+            uri: uri_str,
+            ..Default::default()
+        })
+    }
+
+    /// Sets the physical TCP socket connection timeout.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
     }
 
     /// Sets basic username and password authentication.
@@ -365,7 +395,9 @@ mod tests {
     #[cfg(feature = "bolt")]
     #[test]
     fn connection_config_debug_redacts_uri_and_auth() {
-        let config = ConnectionConfig::from_uri(format!("bolt://neo4j:{SECRET}@db:7687/movies"));
+        let config =
+            ConnectionConfig::try_from_uri(format!("bolt://neo4j:{SECRET}@db:7687/movies"))
+                .expect("valid URI");
         let rendered = format!("{config:?}");
         assert!(!rendered.contains(SECRET), "{rendered}");
         assert!(
@@ -377,6 +409,15 @@ mod tests {
             rendered.contains("database: Some(\"movies\")"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn connection_config_try_from_uri_rejects_malformed_uris() {
+        assert!(ConnectionConfig::try_from_uri("not a valid uri").is_err());
+        let cfg = ConnectionConfig::try_from_uri("bolt://localhost:7687/movies?query_timeout=5")
+            .expect("valid bolt URI");
+        assert_eq!(cfg.database.as_deref(), Some("movies"));
+        assert_eq!(cfg.query_timeout, Some(Duration::from_secs(5)));
     }
 
     #[test]

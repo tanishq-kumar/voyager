@@ -408,6 +408,7 @@ impl BoltDuration {
 
 /// Represents any dynamically typed value supported by Bolt PackStream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum BoltValue {
     /// Null / empty value (`0xC0`).
     Null,

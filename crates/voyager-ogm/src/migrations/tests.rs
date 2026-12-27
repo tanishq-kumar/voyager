@@ -821,7 +821,7 @@ fn raw_and_raw_file_splitting_derives_cypher_vs_sql_from_every_engine_target() {
         EngineTarget::FalkorDb,
     ];
     let sql_targets = [
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         EngineTarget::Age,
         EngineTarget::DuckPgq,
     ];
@@ -1116,7 +1116,7 @@ fn pgq_100_revision_chain_uses_one_rebuild_then_in_place_alters() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &CompileMigrationOptions {
             graph_name: Some("zz_pgq531_chain".to_string()),
             ..CompileMigrationOptions::default()
@@ -1187,7 +1187,7 @@ fn pgq_property_change_uses_in_place_drop_and_add_without_recreate() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &CompileMigrationOptions {
             graph_name: Some("zz_pgq531_prop".to_string()),
             ..CompileMigrationOptions::default()
@@ -1260,7 +1260,7 @@ fn pgq_resumed_plan_hash_matches_remaining_revisions_and_has_graph_repair() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &opts,
     )
     .unwrap();
@@ -1273,7 +1273,7 @@ fn pgq_resumed_plan_hash_matches_remaining_revisions_and_has_graph_repair() {
         MigrationDirection::Upgrade,
         Some("0000_n"),
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &opts,
     )
     .unwrap();
@@ -1283,7 +1283,7 @@ fn pgq_resumed_plan_hash_matches_remaining_revisions_and_has_graph_repair() {
         resumed.plan_hash,
         compute_plan_hash(
             MigrationDirection::Upgrade,
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             Some("0000_n"),
             Some("0002_n"),
             Some("zz_pgq531_resume"),
@@ -1415,7 +1415,7 @@ fn resolve_plan_database_and_mismatch_error_name_both_databases() {
 
     // Default database identities match the online defaults.
     assert_eq!(
-        resolve_plan_database(EngineTarget::Postgres19, None, None).as_deref(),
+        resolve_plan_database(EngineTarget::PostgresPgq, None, None).as_deref(),
         Some("postgres")
     );
     assert_eq!(
@@ -1449,7 +1449,7 @@ fn resolve_plan_database_and_mismatch_error_name_both_databases() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &CompileMigrationOptions::default(),
     )
     .unwrap();
@@ -1458,7 +1458,7 @@ fn resolve_plan_database_and_mismatch_error_name_both_databases() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &CompileMigrationOptions {
             database: Some("postgres".to_string()),
             ..CompileMigrationOptions::default()
@@ -1480,7 +1480,7 @@ fn resolve_plan_database_and_mismatch_error_name_both_databases() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &target_opts,
     )
     .unwrap();
@@ -1605,9 +1605,12 @@ fn target_identity_and_raw_dialect_aliases_derive_from_engine_target() {
     // F9: raw-step dialect validation accepts all EngineTarget::parse aliases and rejects gql/mismatches.
     let tmp = tempdir().expect("tempdir");
     let cases = [
-        ("postgresql19", EngineTarget::Postgres19, "SELECT 1;"),
-        ("pg19", EngineTarget::Postgres19, "SELECT 1;"),
+        ("postgres_pgq", EngineTarget::PostgresPgq, "SELECT 1;"),
+        ("postgres19", EngineTarget::PostgresPgq, "SELECT 1;"),
+        ("postgresql19", EngineTarget::PostgresPgq, "SELECT 1;"),
+        ("pg19", EngineTarget::PostgresPgq, "SELECT 1;"),
         ("duck_pgq", EngineTarget::DuckPgq, "SELECT 1;"),
+        ("duckpgq", EngineTarget::DuckPgq, "SELECT 1;"),
         ("postgres_age", EngineTarget::Age, "SELECT 1;"),
         ("neo4j-community", EngineTarget::Neo4jCommunity, "RETURN 1;"),
         (
@@ -1914,7 +1917,7 @@ fn assert_graph_invariant(
         direction,
         from_revision,
         to_revision,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &opts,
     )
     .expect("compile invariant plan");
@@ -2366,7 +2369,7 @@ fn duckpgq_property_graph_ddl_steps_warn_not_transactional() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &CompileMigrationOptions::default(),
     )
     .expect("postgres plan");
@@ -2411,7 +2414,7 @@ fn pgq_same_revision_drop_and_recreate_re_adds_graph_element() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &opts,
     )
     .unwrap();
@@ -2474,7 +2477,7 @@ fn pgq_graph_sync_in_a_raw_revision_uses_non_raw_steps() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &CompileMigrationOptions {
             graph_name: Some("zz_pgq531_raw".to_string()),
             ..CompileMigrationOptions::default()
@@ -3101,7 +3104,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
             EngineTarget::Neo4jCommunity,
         ),
         ("cypher", "RETURN 'DROP'", EngineTarget::Neo4jCommunity),
-        ("sql", "SELECT \"DROP\"", EngineTarget::Postgres19),
+        ("sql", "SELECT \"DROP\"", EngineTarget::PostgresPgq),
         (
             "cypher",
             "MATCH (n:`DROP`) RETURN n",
@@ -3112,7 +3115,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
             "MATCH (n:`DROPé`) RETURN n",
             EngineTarget::Neo4jCommunity,
         ),
-        ("sql", "SELECT $$ 'DROP' $$", EngineTarget::Postgres19),
+        ("sql", "SELECT $$ 'DROP' $$", EngineTarget::PostgresPgq),
     ] {
         assert_eq!(
             compile_raw(dialect, vec![stmt.to_string()], target),
@@ -3125,7 +3128,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
         compile_raw(
             "sql",
             vec!["SELECT 'a\\' ; DROP TABLE zz_lex2_t".to_string()],
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         StepSafety::Destructive
     );
@@ -3133,7 +3136,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
         compile_raw(
             "sql",
             vec!["DO $$ DROP TABLE zz_lex2_t $$".to_string()],
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         StepSafety::Destructive
     );
@@ -3143,17 +3146,17 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
         (
             "sql",
             "DO 'BEGIN DROP TABLE zz_lex2_do; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             "DO E'BEGIN DROP TABLE zz_lex2_do; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             "DO E'BEGIN\\nDROP TABLE zz_lex2_do; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "cypher",
@@ -3233,7 +3236,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
             MigrationDirection::Upgrade,
             None,
             None,
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             &opts,
         )
         .expect("compile rawfile");
@@ -3255,7 +3258,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
         compile_raw(
             "sql",
             vec!["DO $$ 'x DETACH DELETE n $$".to_string()],
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         StepSafety::Destructive
     );
@@ -3287,7 +3290,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
         compile_raw(
             "sql",
             vec!["SELECT 'unterminated".to_string()],
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         StepSafety::Destructive
     );
@@ -3325,7 +3328,7 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
         MigrationDirection::Upgrade,
         None,
         None,
-        EngineTarget::Postgres19,
+        EngineTarget::PostgresPgq,
         &CompileMigrationOptions::default(),
     )
     .expect_err("unterminated raw file must fail closed on compile");
@@ -3369,77 +3372,77 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         (
             "sql",
             r"DO E'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO E'BEGIN \U00000044ROP TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO E'BEGIN \u0044\u0052\u004f\u0050 TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO E'BEGIN \u0054RUNCATE TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO E'BEGIN \u0044ELETE FROM zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO E'BEGIN ALTER TABLE zz_mig1_t \u0044ROP COLUMN c; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"EXECUTE E'\u0044ROP TABLE zz_mig1_t'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO E'BEGIN EXECUTE ''\u0044ROP TABLE zz_mig1_t''; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN \0044ROP TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN \0044\0052\004f\0050 TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN \+000044ROP TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE '!'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN #0054RUNCATE TABLE zz_mig1_t; END' UESCAPE '#'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !+000044ROP TABLE zz_mig1_t; END' UESCAPE '!'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'!'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "age",
@@ -3513,34 +3516,34 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\x21'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\041'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\!'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $q$!$q$",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $$!$$",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         // An ordinary literal is read with backslash escapes decoded, as a
         // PostgreSQL or AGE server with `standard_conforming_strings = off` does.
         (
             "sql",
             r"DO 'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "age",
@@ -3688,16 +3691,16 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         (
             "sql",
             r"DO E'BEGIN RAISE NOTICE ''café''; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN \\0044ROP TABLE zz_mig1_t; END'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
-        ("sql", r"SELECT U&'d\0061ta'", EngineTarget::Postgres19),
-        ("sql", r"SELECT U&'\ZZZZ'", EngineTarget::Postgres19),
-        ("sql", r"SELECT U&'\004'", EngineTarget::Postgres19),
+        ("sql", r"SELECT U&'d\0061ta'", EngineTarget::PostgresPgq),
+        ("sql", r"SELECT U&'\ZZZZ'", EngineTarget::PostgresPgq),
+        ("sql", r"SELECT U&'\004'", EngineTarget::PostgresPgq),
         (
             "age",
             "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) SET a.x = null $$) AS (v agtype)",
@@ -3717,7 +3720,7 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         (
             "sql",
             r"DO U&'BEGIN RAISE NOTICE !0063af!00e9; END' UESCAPE E'\x21'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "age",
@@ -3729,12 +3732,12 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'##'",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $q$$q$",
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
         ),
         // Benign Cypher text keeps its previous verdict after the decoded scan.
         (
@@ -4634,13 +4637,13 @@ fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() 
             (format!("do-{name}"), format!("DO $${ch}DROP TABLE t$$")),
         ];
         for (case_name, stmt) in sql_forms {
-            let (safety, _) = plan_for(None, &stmt, EngineTarget::Postgres19, false);
+            let (safety, _) = plan_for(None, &stmt, EngineTarget::PostgresPgq, false);
             assert_eq!(
                 safety,
                 StepSafety::Destructive,
                 "SQL {case_name} ({stmt:?}) must classify Destructive"
             );
-            let (_, guardrail) = plan_for(None, &stmt, EngineTarget::Postgres19, true);
+            let (_, guardrail) = plan_for(None, &stmt, EngineTarget::PostgresPgq, true);
             assert_eq!(
                 guardrail.expect_err("protected must block").code(),
                 ErrorCode::MigrationGuardrailBlocked,
@@ -4652,12 +4655,12 @@ fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() 
     // Extra SQL/AGE dollar-body and parameter-glued destructive forms.
     for (target, dialect, stmt) in [
         (
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             Some("sql"),
             "DO $t$\u{200B}DELETE FROM t$t$",
         ),
         (
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             Some("sql"),
             "DO $$\u{FEFF}TRUNCATE t$$",
         ),
@@ -4667,7 +4670,7 @@ fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() 
             "SELECT * FROM ag_catalog.cypher('g', $$ MATCH (n) DETACH\u{200B}DELETE n $$) AS (v agtype)",
         ),
         (
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             Some("sql"),
             "SELECT $\u{200B}DROP",
         ),
@@ -4728,33 +4731,33 @@ fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() 
     for (dialect, target, stmt) in [
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "DROP\u{034F} TABLE t",
         ),
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "DELETE\u{034F} FROM t",
         ),
-        (Some("sql"), EngineTarget::Postgres19, "TRUNCATE\u{180B} t"),
+        (Some("sql"), EngineTarget::PostgresPgq, "TRUNCATE\u{180B} t"),
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "DO $$\u{034F}DROP TABLE t$$",
         ),
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "WITH x AS (SELECT 1) DELETE\u{034F} FROM t",
         ),
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "DROP\u{FE0F} TABLE t",
         ),
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "DROP\u{E0100} TABLE t",
         ),
         (
@@ -4776,7 +4779,7 @@ fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() 
     for safe_unicode in [
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "SELECT prénom FROM t",
         ),
         (
@@ -4786,12 +4789,161 @@ fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() 
         ),
         (
             Some("sql"),
-            EngineTarget::Postgres19,
+            EngineTarget::PostgresPgq,
             "SELECT café_delete FROM t",
         ),
     ] {
         let (safety, guardrail) = plan_for(safe_unicode.0, safe_unicode.2, safe_unicode.1, true);
         assert_eq!(safety, StepSafety::Caution, "{:?}", safe_unicode.2);
         assert!(guardrail.is_ok(), "{:?}", safe_unicode.2);
+    }
+}
+
+#[test]
+fn statements_by_dialect_prefers_canonical_postgres_pgq_and_duck_pgq_over_legacy_aliases() {
+    let tmp = tempdir().expect("tempdir");
+
+    // 1. Canonical keys beat deprecated alias keys when both exist.
+    let pg_both = MigrationRevision::new("0001_pg_prio").with_upgrade(vec![MigrationStep::Raw {
+        dialect: None,
+        statement: None,
+        statements: Vec::new(),
+        statements_by_dialect: BTreeMap::from([
+            ("postgres_pgq".to_string(), vec!["SELECT 101;".to_string()]),
+            ("postgres19".to_string(), vec!["SELECT 19;".to_string()]),
+        ]),
+        safety: None,
+    }]);
+    let pg_both_dir = tmp.path().join("pg_both");
+    fs::create_dir_all(&pg_both_dir).unwrap();
+    write_json(&pg_both_dir, "0001_pg_prio.json", &pg_both);
+    let pg_plan = compile_plan(
+        &load_migrations_dir(&pg_both_dir).unwrap(),
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::PostgresPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        pg_plan.revisions[0].steps[0].statements,
+        vec!["SELECT 101;"]
+    );
+
+    // 2. Legacy `postgres19` key still compiles when `postgres_pgq` is absent.
+    let pg_legacy = MigrationRevision::new("0001_pg_old").with_upgrade(vec![MigrationStep::Raw {
+        dialect: None,
+        statement: None,
+        statements: Vec::new(),
+        statements_by_dialect: BTreeMap::from([(
+            "postgres19".to_string(),
+            vec!["SELECT 19;".to_string()],
+        )]),
+        safety: None,
+    }]);
+    let pg_legacy_dir = tmp.path().join("pg_legacy");
+    fs::create_dir_all(&pg_legacy_dir).unwrap();
+    write_json(&pg_legacy_dir, "0001_pg_old.json", &pg_legacy);
+    let pg_legacy_plan = compile_plan(
+        &load_migrations_dir(&pg_legacy_dir).unwrap(),
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::PostgresPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        pg_legacy_plan.revisions[0].steps[0].statements,
+        vec!["SELECT 19;"]
+    );
+
+    // 3. Canonical `duck_pgq` beats `duckpgq`, and legacy `duckpgq` still compiles.
+    let duck_both =
+        MigrationRevision::new("0001_duck_prio").with_upgrade(vec![MigrationStep::Raw {
+            dialect: None,
+            statement: None,
+            statements: Vec::new(),
+            statements_by_dialect: BTreeMap::from([
+                ("duck_pgq".to_string(), vec!["SELECT 202;".to_string()]),
+                ("duckpgq".to_string(), vec!["SELECT 200;".to_string()]),
+            ]),
+            safety: None,
+        }]);
+    let duck_both_dir = tmp.path().join("duck_both");
+    fs::create_dir_all(&duck_both_dir).unwrap();
+    write_json(&duck_both_dir, "0001_duck_prio.json", &duck_both);
+    let duck_plan = compile_plan(
+        &load_migrations_dir(&duck_both_dir).unwrap(),
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::DuckPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        duck_plan.revisions[0].steps[0].statements,
+        vec!["SELECT 202;"]
+    );
+
+    let duck_legacy =
+        MigrationRevision::new("0001_duck_old").with_upgrade(vec![MigrationStep::Raw {
+            dialect: None,
+            statement: None,
+            statements: Vec::new(),
+            statements_by_dialect: BTreeMap::from([(
+                "duckpgq".to_string(),
+                vec!["SELECT 200;".to_string()],
+            )]),
+            safety: None,
+        }]);
+    let duck_legacy_dir = tmp.path().join("duck_legacy");
+    fs::create_dir_all(&duck_legacy_dir).unwrap();
+    write_json(&duck_legacy_dir, "0001_duck_old.json", &duck_legacy);
+    let duck_legacy_plan = compile_plan(
+        &load_migrations_dir(&duck_legacy_dir).unwrap(),
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::DuckPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        duck_legacy_plan.revisions[0].steps[0].statements,
+        vec!["SELECT 200;"]
+    );
+
+    // 4. Canonical strings and serde roundtrip + deprecated aliases.
+    assert_eq!(EngineTarget::PostgresPgq.as_str(), "postgres_pgq");
+    assert_eq!(EngineTarget::DuckPgq.as_str(), "duck_pgq");
+    assert_eq!(
+        serde_json::to_string(&EngineTarget::PostgresPgq).unwrap(),
+        "\"postgres_pgq\""
+    );
+    assert_eq!(
+        serde_json::to_string(&EngineTarget::DuckPgq).unwrap(),
+        "\"duck_pgq\""
+    );
+    for alias in [
+        "\"postgres_pgq\"",
+        "\"postgres19\"",
+        "\"postgresql19\"",
+        "\"pg19\"",
+    ] {
+        assert_eq!(
+            serde_json::from_str::<EngineTarget>(alias).unwrap(),
+            EngineTarget::PostgresPgq,
+            "{alias}"
+        );
+    }
+    for alias in ["\"duck_pgq\"", "\"duckpgq\"", "\"duckdb\""] {
+        assert_eq!(
+            serde_json::from_str::<EngineTarget>(alias).unwrap(),
+            EngineTarget::DuckPgq,
+            "{alias}"
+        );
     }
 }

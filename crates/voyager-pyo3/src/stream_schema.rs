@@ -798,12 +798,11 @@ mod tests {
         // Chunk 3 has homogeneous Node (Utf8 with voyager.encoding=json, voyager.kind=node) -> passes through.
         let b3 = values_to_record_batch(
             &cols,
-            &[vec![ResultValue::Node(Box::new(ResultNode {
-                id: 7,
-                labels: vec![Arc::from("Person")],
-                properties: ResultMap::new(),
-                element_id: None,
-            }))]],
+            &[vec![ResultValue::Node(Box::new(ResultNode::new(
+                7,
+                vec![Arc::from("Person")],
+                ResultMap::new(),
+            )))]],
         )
         .unwrap();
         let out3 = reconcile_batch_to_schema(&b3, &locked).unwrap();

@@ -269,7 +269,7 @@ voyager compile [OPTIONS] [INPUT]
 | `--show-params` | Text format only: print parameters as one JSON object on stderr |
 | `--explain-optimizations` | Print applied AST optimization passes to stderr in text mode, or include them in JSON |
 | `--graph-name <NAME>` | Graph name used by the SQL/PGQ and Apache AGE emitters (whitespace-trimmed; an empty value counts as unset) |
-| `--engine <ENGINE>` | Engine profile for engine-specific compile guards: `postgres19`, `duckpgq`, `age`, `neo4j_community`, `neo4j_enterprise`, `memgraph`, `falkordb` |
+| `--engine <ENGINE>` | Engine profile for engine-specific compile guards: `postgres_pgq`, `duck_pgq`, `age`, `neo4j_community`, `neo4j_enterprise`, `memgraph`, `falkordb` |
 | `--engine-version <VERSION>` | Server version for version-gated guards (`MAJOR.MINOR.PATCH`, optional leading `v`); requires `--engine` |
 | `--optimize` | Run the AST optimiser at `standard`, overriding `[defaults] optimization_level` |
 | `--no-optimize` | Disable AST optimisation (equivalent to `--optimization-level none`) |

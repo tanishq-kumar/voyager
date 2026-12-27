@@ -1189,10 +1189,7 @@ async fn test_live_postgres19_native_transaction_rollback_after_query_timeout() 
     use voyager_drivers::pool::ConnectionPool;
     use voyager_drivers::{NativeTransaction, NativeTransactionState, NetError};
 
-    let cfg = PoolConfig {
-        max_size: 1,
-        ..Default::default()
-    };
+    let cfg = PoolConfig::new().with_max_size(1);
     let pool: ConnectionPool<Box<dyn AsyncConnection>> = ConnectionPool::from_fn(cfg, || async {
         let parsed = ParsedUri::parse(&pg19_uri())?;
         let mut c = PostgresConnection::connect(&parsed).await?;

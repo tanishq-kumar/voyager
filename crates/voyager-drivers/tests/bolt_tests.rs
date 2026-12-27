@@ -254,7 +254,7 @@ async fn test_bolt_stub_server_handshake_and_query() {
     let uri = stub.uri();
 
     // 2. Connect client
-    let config = ConnectionConfig::from_uri(&uri);
+    let config = ConnectionConfig::try_from_uri(&uri).expect("config");
     let mut conn = BoltConnection::connect(&config)
         .await
         .expect("Failed to connect to stub");
@@ -295,7 +295,7 @@ async fn test_bolt_stub_server_error_and_reset_recovery() {
     let stub = BoltStubServer::start()
         .await
         .expect("Failed to start stub server");
-    let config = ConnectionConfig::from_uri(stub.uri());
+    let config = ConnectionConfig::try_from_uri(stub.uri()).expect("config");
     let mut conn = BoltConnection::connect(&config)
         .await
         .expect("Failed to connect");
@@ -337,7 +337,7 @@ async fn test_bolt_connection_pool_end_to_end() {
     let stub = BoltStubServer::start()
         .await
         .expect("Failed to start stub server");
-    let config = ConnectionConfig::from_uri(stub.uri());
+    let config = ConnectionConfig::try_from_uri(stub.uri()).expect("config");
 
     let factory = Arc::new(BoltConnectionFactory {
         config: config.clone(),
@@ -395,7 +395,7 @@ async fn test_heterogeneous_and_mixed_number_arrow_conversions() {
     let stub = BoltStubServer::start()
         .await
         .expect("Failed to start stub server");
-    let config = ConnectionConfig::from_uri(stub.uri());
+    let config = ConnectionConfig::try_from_uri(stub.uri()).expect("config");
     let mut conn = BoltConnection::connect(&config)
         .await
         .expect("Connect failed");
@@ -2316,11 +2316,7 @@ async fn test_bolt_stub_stream_server_info_uses_the_executing_connection() {
     let stub = BoltStubServer::start().await.unwrap();
     let client = NativeClient::new(
         &stub.uri(),
-        Some(PoolConfig {
-            min_idle: 0,
-            max_size: 1,
-            ..PoolConfig::default()
-        }),
+        Some(PoolConfig::new().with_min_idle(0).with_max_size(1)),
     )
     .unwrap();
     let mut stream = client
@@ -2344,15 +2340,8 @@ async fn test_bolt_stub_unknown_product_read_only_rejects_mutations_client_side(
         .unwrap();
     let client = NativeClient::new_with_options(
         &stub.uri(),
-        Some(PoolConfig {
-            min_idle: 0,
-            max_size: 1,
-            ..PoolConfig::default()
-        }),
-        ConnectOptions {
-            read_only: true,
-            ..ConnectOptions::default()
-        },
+        Some(PoolConfig::new().with_min_idle(0).with_max_size(1)),
+        ConnectOptions::new().with_read_only(true),
     )
     .unwrap();
     let error = client
@@ -2461,15 +2450,8 @@ async fn test_bolt_stub_neo4j_read_only_keeps_server_side_mode() {
         .unwrap();
     let client = NativeClient::new_with_options(
         &stub.uri(),
-        Some(PoolConfig {
-            min_idle: 0,
-            max_size: 1,
-            ..PoolConfig::default()
-        }),
-        ConnectOptions {
-            read_only: true,
-            ..ConnectOptions::default()
-        },
+        Some(PoolConfig::new().with_min_idle(0).with_max_size(1)),
+        ConnectOptions::new().with_read_only(true),
     )
     .unwrap();
     let read = client

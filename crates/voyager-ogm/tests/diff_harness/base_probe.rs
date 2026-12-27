@@ -173,7 +173,7 @@ fn info_record(
 
 fn parse_engine_target(raw: &str) -> Option<EngineTarget> {
     match raw {
-        "postgres_pgq" | "postgres19" => Some(EngineTarget::Postgres19),
+        "postgres_pgq" | "postgres19" => Some(EngineTarget::PostgresPgq),
         "duck_pgq" | "duckpgq" => Some(EngineTarget::DuckPgq),
         "age" => Some(EngineTarget::Age),
         "cypher_neo4j" | "neo4j" | "neo4j_community" => Some(EngineTarget::Neo4jCommunity),

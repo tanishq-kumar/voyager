@@ -217,3 +217,11 @@ def test_postgres_bridge_age_map_unwraps_json_wrapper() -> None:
     formatted, params = bridge._format_pgq_statement(statement, {"v": Json({"k": [Json(1)]})})
     assert formatted == statement
     assert json.loads(params[0]) == {"v": {"k": [1]}}
+
+
+@pytest.mark.parametrize("dialect", ["postgres_pgq", "postgres19", "postgresql19"])
+def test_inspect_native_wire_accepts_postgres_pgq_aliases(dialect: str) -> None:
+    payload = json.loads(inspect_native_wire(dialect, "SELECT $v AS v", {"v": 42}))
+    assert payload["protocol"] == "postgres"
+    assert payload["statement"] == "SELECT $1 AS v"
+    assert payload["values"] == ["42"]

@@ -217,6 +217,7 @@ pub fn compile_bulk_merge_with_graph(
 
 /// Configuration options for bulk MERGE query compilation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BulkMergeConfig<'a> {
     /// Storage label to merge on (the first declared label).
     pub label: &'a str,
@@ -236,6 +237,58 @@ pub struct BulkMergeConfig<'a> {
     pub dialect: &'a str,
     /// Optional graph name for Apache AGE or SQL:2023 PGQ.
     pub graph_name: Option<&'a str>,
+}
+
+impl<'a> BulkMergeConfig<'a> {
+    /// Creates a bulk MERGE configuration using standard `batch` and `row` names.
+    pub fn new(
+        label: &'a str,
+        key_property: &'a str,
+        properties: &'a [&'a str],
+        dialect: &'a str,
+    ) -> Self {
+        Self {
+            label,
+            key_property,
+            properties,
+            create_only_properties: &[],
+            extra_labels: &[],
+            batch_param: "batch",
+            row_alias: "row",
+            dialect,
+            graph_name: None,
+        }
+    }
+
+    /// Sets properties assigned only when creating a new node.
+    pub fn with_create_only_properties(mut self, props: &'a [&'a str]) -> Self {
+        self.create_only_properties = props;
+        self
+    }
+
+    /// Sets additional labels added only when creating a new node.
+    pub fn with_extra_labels(mut self, extra_labels: &'a [&'a str]) -> Self {
+        self.extra_labels = extra_labels;
+        self
+    }
+
+    /// Sets the `UNWIND` batch parameter name.
+    pub fn with_batch_param(mut self, batch_param: &'a str) -> Self {
+        self.batch_param = batch_param;
+        self
+    }
+
+    /// Sets the `UNWIND` row alias name.
+    pub fn with_row_alias(mut self, row_alias: &'a str) -> Self {
+        self.row_alias = row_alias;
+        self
+    }
+
+    /// Sets the optional graph name for Apache AGE or SQL:2023 PGQ.
+    pub fn with_graph_name(mut self, graph_name: Option<&'a str>) -> Self {
+        self.graph_name = graph_name;
+        self
+    }
 }
 
 /// Compiles a bulk upsert where some properties are assigned only on creation.
@@ -394,6 +447,7 @@ pub fn compile_bulk_merge_split(config: &BulkMergeConfig<'_>) -> Result<Compiled
 
 /// Configuration options for bulk relationship query compilation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BulkRelConfig<'a> {
     /// Relationship type label (e.g. "KNOWS").
     pub rel_type: &'a str,
@@ -415,6 +469,55 @@ pub struct BulkRelConfig<'a> {
     pub dialect: &'a str,
     /// Optional graph name for Apache AGE or SQL:2023 PGQ.
     pub graph_name: Option<&'a str>,
+}
+
+impl<'a> BulkRelConfig<'a> {
+    /// Creates a bulk relationship creation configuration using standard `batch` and `row` names.
+    pub fn new(
+        rel_type: &'a str,
+        from_label: &'a str,
+        from_key: &'a str,
+        to_label: &'a str,
+        to_key: &'a str,
+        dialect: &'a str,
+    ) -> Self {
+        Self {
+            rel_type,
+            properties: &[],
+            from_label,
+            from_key,
+            to_label,
+            to_key,
+            batch_param: "batch",
+            row_alias: "row",
+            dialect,
+            graph_name: None,
+        }
+    }
+
+    /// Sets property names to extract from batch records onto created relationships.
+    pub fn with_properties(mut self, properties: &'a [&'a str]) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Sets the `UNWIND` batch parameter name.
+    pub fn with_batch_param(mut self, batch_param: &'a str) -> Self {
+        self.batch_param = batch_param;
+        self
+    }
+
+    /// Sets the `UNWIND` row alias name.
+    pub fn with_row_alias(mut self, row_alias: &'a str) -> Self {
+        self.row_alias = row_alias;
+        self
+    }
+
+    /// Sets the optional graph name for Apache AGE or SQL:2023 PGQ.
+    pub fn with_graph_name(mut self, graph_name: Option<&'a str>) -> Self {
+        self.graph_name = graph_name;
+        self
+    }
 }
 
 /// Compiles a high-throughput relationship bulk ingestion query with config.

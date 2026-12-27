@@ -69,6 +69,7 @@ impl MergeRelationshipProperties {
 
 /// One node endpoint of a relationship builder statement.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RelationshipEndpoint {
     /// Query variable alias.
     pub variable: String,
@@ -99,6 +100,7 @@ impl RelationshipEndpoint {
 
 /// Navigation pattern specification: match a source by key, traverse one edge.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RelationshipNavigationSpec {
     /// Source endpoint matched by key.
     pub source: RelationshipEndpoint,
@@ -112,8 +114,33 @@ pub struct RelationshipNavigationSpec {
     pub rel_variable: Option<String>,
 }
 
+impl RelationshipNavigationSpec {
+    /// Creates a navigation pattern specification between `source` and `target`.
+    pub fn new(
+        source: RelationshipEndpoint,
+        target: RelationshipEndpoint,
+        rel_type: impl Into<String>,
+        direction: Direction,
+    ) -> Self {
+        Self {
+            source,
+            target,
+            rel_type: rel_type.into(),
+            direction,
+            rel_variable: None,
+        }
+    }
+
+    /// Sets an optional relationship variable alias.
+    pub fn with_rel_variable(mut self, rel_variable: Option<String>) -> Self {
+        self.rel_variable = rel_variable;
+        self
+    }
+}
+
 /// Connect specification: match both endpoints by key and create the edge.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RelationshipConnectSpec {
     /// Source endpoint.
     pub source: RelationshipEndpoint,
@@ -127,8 +154,33 @@ pub struct RelationshipConnectSpec {
     pub properties: Vec<(String, LiteralValue)>,
 }
 
+impl RelationshipConnectSpec {
+    /// Creates a connect specification between `source` and `target`.
+    pub fn new(
+        source: RelationshipEndpoint,
+        target: RelationshipEndpoint,
+        rel_type: impl Into<String>,
+        direction: Direction,
+    ) -> Self {
+        Self {
+            source,
+            target,
+            rel_type: rel_type.into(),
+            direction,
+            properties: Vec::new(),
+        }
+    }
+
+    /// Sets edge properties written inline on `CREATE`.
+    pub fn with_properties(mut self, properties: Vec<(String, LiteralValue)>) -> Self {
+        self.properties = properties;
+        self
+    }
+}
+
 /// Disconnect specification: match both endpoints and the edge, then delete it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RelationshipDisconnectSpec {
     /// Source endpoint.
     pub source: RelationshipEndpoint,
@@ -142,8 +194,28 @@ pub struct RelationshipDisconnectSpec {
     pub rel_variable: String,
 }
 
+impl RelationshipDisconnectSpec {
+    /// Creates a disconnect specification matching `rel_variable` between `source` and `target`.
+    pub fn new(
+        source: RelationshipEndpoint,
+        target: RelationshipEndpoint,
+        rel_type: impl Into<String>,
+        direction: Direction,
+        rel_variable: impl Into<String>,
+    ) -> Self {
+        Self {
+            source,
+            target,
+            rel_type: rel_type.into(),
+            direction,
+            rel_variable: rel_variable.into(),
+        }
+    }
+}
+
 /// Batched connect or disconnect specification driven by an `UNWIND` list.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RelationshipBatchSpec {
     /// Source endpoint matched once.
     pub source: RelationshipEndpoint,
@@ -163,12 +235,72 @@ pub struct RelationshipBatchSpec {
     pub row_alias: String,
 }
 
+impl RelationshipBatchSpec {
+    /// Creates a batched connect specification (`rel_variable = None`).
+    pub fn new_connect(
+        source: RelationshipEndpoint,
+        target: RelationshipEndpoint,
+        rel_type: impl Into<String>,
+        direction: Direction,
+    ) -> Self {
+        Self {
+            source,
+            target,
+            rel_type: rel_type.into(),
+            direction,
+            rel_variable: None,
+            properties: Vec::new(),
+            batch_param: "targets".to_string(),
+            row_alias: "target_key".to_string(),
+        }
+    }
+
+    /// Creates a batched disconnect specification deleting `rel_variable`.
+    pub fn new_disconnect(
+        source: RelationshipEndpoint,
+        target: RelationshipEndpoint,
+        rel_type: impl Into<String>,
+        direction: Direction,
+        rel_variable: impl Into<String>,
+    ) -> Self {
+        Self {
+            source,
+            target,
+            rel_type: rel_type.into(),
+            direction,
+            rel_variable: Some(rel_variable.into()),
+            properties: Vec::new(),
+            batch_param: "targets".to_string(),
+            row_alias: "target_key".to_string(),
+        }
+    }
+
+    /// Sets edge properties for connect batches.
+    pub fn with_properties(mut self, properties: Vec<(String, LiteralValue)>) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Sets the `UNWIND` batch parameter name.
+    pub fn with_batch_param(mut self, batch_param: impl Into<String>) -> Self {
+        self.batch_param = batch_param.into();
+        self
+    }
+
+    /// Sets the `UNWIND` row alias name.
+    pub fn with_row_alias(mut self, row_alias: impl Into<String>) -> Self {
+        self.row_alias = row_alias.into();
+        self
+    }
+}
+
 /// Batched relationship eager-loading specification (`WHERE src.<key> IN $<keys_param>`).
 ///
 /// Builds a portable single-hop traversal pattern with a batched membership filter on
 /// `source_key`, projecting the source join key, target scalar columns, optional edge
 /// property columns, and optional dialect-adaptive element metadata columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SelectInLoadSpec {
     /// Source node pattern variable (e.g. `"src"`).
     pub source_variable: String,
@@ -200,6 +332,85 @@ pub struct SelectInLoadSpec {
     pub target_labels_alias: Option<String>,
     /// Optional output alias for relationship element identity (`elementId(rel)` / `id(rel)`).
     pub edge_element_id_alias: Option<String>,
+}
+
+impl SelectInLoadSpec {
+    /// Creates a batched relationship eager-loading specification with required traversal fields.
+    pub fn new(
+        source_variable: impl Into<String>,
+        source_labels: Vec<String>,
+        source_key: impl Into<String>,
+        rel_type: impl Into<String>,
+        direction: Direction,
+        target_variable: impl Into<String>,
+        target_labels: Vec<String>,
+    ) -> Self {
+        Self {
+            source_variable: source_variable.into(),
+            source_labels,
+            source_key: source_key.into(),
+            source_key_alias: "__voyager_src_key".to_string(),
+            keys_param: "keys".to_string(),
+            rel_type: rel_type.into(),
+            direction,
+            rel_variable: "rel".to_string(),
+            target_variable: target_variable.into(),
+            target_labels,
+            target_columns: Vec::new(),
+            edge_columns: Vec::new(),
+            target_element_id_alias: None,
+            target_labels_alias: None,
+            edge_element_id_alias: None,
+        }
+    }
+
+    /// Sets the output projection alias for `src.<source_key>`.
+    pub fn with_source_key_alias(mut self, alias: impl Into<String>) -> Self {
+        self.source_key_alias = alias.into();
+        self
+    }
+
+    /// Sets the parameter name holding the batch of source keys (without `$`).
+    pub fn with_keys_param(mut self, keys_param: impl Into<String>) -> Self {
+        self.keys_param = keys_param.into();
+        self
+    }
+
+    /// Sets the relationship pattern variable.
+    pub fn with_rel_variable(mut self, rel_variable: impl Into<String>) -> Self {
+        self.rel_variable = rel_variable.into();
+        self
+    }
+
+    /// Sets `(db_property_name, output_alias)` pairs for target scalar fields.
+    pub fn with_target_columns(mut self, target_columns: Vec<(String, String)>) -> Self {
+        self.target_columns = target_columns;
+        self
+    }
+
+    /// Sets optional `(db_property_name, output_alias)` pairs for relationship model fields.
+    pub fn with_edge_columns(mut self, edge_columns: Vec<(String, String)>) -> Self {
+        self.edge_columns = edge_columns;
+        self
+    }
+
+    /// Sets the optional output alias for target element identity.
+    pub fn with_target_element_id_alias(mut self, alias: Option<String>) -> Self {
+        self.target_element_id_alias = alias;
+        self
+    }
+
+    /// Sets the optional output alias for target labels.
+    pub fn with_target_labels_alias(mut self, alias: Option<String>) -> Self {
+        self.target_labels_alias = alias;
+        self
+    }
+
+    /// Sets the optional output alias for relationship element identity.
+    pub fn with_edge_element_id_alias(mut self, alias: Option<String>) -> Self {
+        self.edge_element_id_alias = alias;
+        self
+    }
 }
 
 fn validate_selectin_spec(spec: &SelectInLoadSpec) -> Result<()> {

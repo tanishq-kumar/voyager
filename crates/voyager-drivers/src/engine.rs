@@ -19,6 +19,7 @@ use crate::value::result::ResultValue;
 
 /// Non-fatal diagnostic warning recorded while applying [`ExecuteOptions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DriverWarning {
     /// Registered diagnostic code (for example `"DRIVER_OPTION_IGNORED"`).
     pub code: String,
@@ -50,6 +51,7 @@ impl DriverWarning {
 ///
 /// Any `None` field inherits the connection or session default.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ExecuteOptions {
     /// Target logical database or graph name.
     pub database: Option<String>,
@@ -156,6 +158,7 @@ pub enum ResultMode {
 
 /// Server product, version, and wire protocol metadata reported by a connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ServerInfo {
     /// Server product or engine name (for example `"Neo4j"`, `"Memgraph"`, `"PostgreSQL"`, `"Apache AGE"`, `"FalkorDB"`).
     pub product: Option<String>,
@@ -172,8 +175,46 @@ pub struct ServerInfo {
     pub agent: Option<String>,
 }
 
+impl ServerInfo {
+    /// Creates an empty [`ServerInfo`] with all fields unset.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the server product or engine name.
+    pub fn with_product(mut self, product: impl Into<String>) -> Self {
+        self.product = Some(product.into());
+        self
+    }
+
+    /// Sets the server version string.
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    /// Sets the FalkorDB graph module version string.
+    pub fn with_module_version(mut self, module_version: impl Into<String>) -> Self {
+        self.module_version = Some(module_version.into());
+        self
+    }
+
+    /// Sets the negotiated wire protocol version string.
+    pub fn with_protocol_version(mut self, protocol_version: impl Into<String>) -> Self {
+        self.protocol_version = Some(protocol_version.into());
+        self
+    }
+
+    /// Sets the raw server agent or banner string.
+    pub fn with_agent(mut self, agent: impl Into<String>) -> Self {
+        self.agent = Some(agent.into());
+        self
+    }
+}
+
 /// Source query position attached to a server notification or notice.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct NotificationPosition {
     /// 0-based character offset in the query string, if reported.
     pub offset: Option<u64>,
@@ -183,8 +224,20 @@ pub struct NotificationPosition {
     pub column: Option<u64>,
 }
 
+impl NotificationPosition {
+    /// Creates a [`NotificationPosition`] from optional 0-based offset and 1-based line/column.
+    pub fn new(offset: Option<u64>, line: Option<u64>, column: Option<u64>) -> Self {
+        Self {
+            offset,
+            line,
+            column,
+        }
+    }
+}
+
 /// Non-fatal notification, GQL status warning/info, or PostgreSQL `NOTICE` returned with a query.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct QueryNotification {
     /// Engine-native notification, GQL status, or SQLSTATE code.
     pub code: String,
@@ -204,6 +257,7 @@ pub struct QueryNotification {
 
 /// Execution summary metrics and mutation counters returned after query execution.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct QuerySummary {
     /// Number of graph nodes created by the query.
     pub nodes_created: u64,

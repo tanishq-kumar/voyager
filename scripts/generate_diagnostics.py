@@ -176,6 +176,7 @@ def render_rust_registry_table(
         "// Do not edit by hand; run `just diagnostics-gen` to regenerate.\n\n"
         "/// One diagnostic entry registered in `spec/diagnostics/registry.toml`.\n"
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
+        "#[non_exhaustive]\n"
         "pub struct DiagnosticEntry {\n"
         "    /// Stable screaming-snake-case diagnostic code.\n"
         "    pub code: &'static str,\n"

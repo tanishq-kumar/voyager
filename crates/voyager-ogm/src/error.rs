@@ -815,6 +815,7 @@ fn format_unsupported_dialect(dialect: &str, feature: &str) -> String {
 
 /// Primary error enum for AST construction, validation, and dialect emission.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// Invalid AST node handle index in the arena.
     #[error("Invalid AST node handle index: {0}")]

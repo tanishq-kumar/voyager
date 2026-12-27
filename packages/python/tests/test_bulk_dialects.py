@@ -76,7 +76,7 @@ def test_session_bulk_create_on_postgres_sql_pgq_raises() -> None:
 def test_session_flush_on_duckdb_ingests_relationally(duckdb_connection) -> None:
     """DuckDB sessions keep flushing: the bridge ingests the openCypher plan as table rows."""
     session = Session(bridge=duckdb_connection, enable_identity_map=True)
-    assert session.dialect == "duckpgq"
+    assert session.dialect == "duck_pgq"
     tracked = session.register(Person(id=1, name="Ada"), is_clean=True)
     tracked.name = "Ada Lovelace"
 

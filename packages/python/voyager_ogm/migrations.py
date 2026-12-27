@@ -106,7 +106,8 @@ def plan_migrations_offline(
     Args:
         migrations_dir: Directory containing revision files and optional ``voyager.sum``.
         engine: Target database engine name (e.g. ``"neo4j"``, ``"memgraph"``, ``"falkordb"``,
-            ``"postgresql"``, ``"age"``).
+            ``"postgres_pgq"``, ``"duck_pgq"``, ``"age"``; legacy aliases such as
+            ``"postgresql"``, ``"postgres19"``, and ``"duckpgq"`` are also accepted).
         edition: Optional engine edition (e.g. ``"community"`` or ``"enterprise"``).
         direction: ``"upgrade"`` or ``"downgrade"``.
         from_revision: Assumed currently-applied head revision id.

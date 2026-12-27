@@ -26,6 +26,7 @@ pub use crate::spec::SPEC_REVISION;
 /// purpose of parameter numbering), which a `serde_json::Map` backed by a
 /// sorted map would not preserve.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum SpecValue {
     /// JSON `null`.
     Null,
@@ -134,6 +135,7 @@ impl serde::Serialize for SpecValue {
 
 /// Why a native AST could not be serialised to Query Spec v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SpecExportError {
     /// The fluent query contains a construct that Query Spec v1 cannot express
     /// without changing its meaning.

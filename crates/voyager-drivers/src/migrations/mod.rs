@@ -45,6 +45,7 @@ pub const MIN_LOCK_TTL_SECONDS: u64 = 2;
 
 /// Applied revision record stored in `:__VoyagerMigration` or `__voyager_migrations`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AppliedMigration {
     /// Revision identifier.
     pub id: String,
@@ -61,6 +62,7 @@ pub struct AppliedMigration {
 
 /// In-progress or failed revision checkpoint for `--resume`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MigrationProgress {
     /// Revision id currently in progress or failed.
     pub revision_id: String,
@@ -92,6 +94,7 @@ pub struct MigrationProgress {
 
 /// Current migration status returned by `status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MigrationStatus {
     /// Detected database engine profile.
     #[serde(rename = "engine_target")]
@@ -118,6 +121,7 @@ pub struct MigrationStatus {
 
 /// Options for executing `upgrade` (`apply`), `downgrade`, or `plan`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MigrationRunOptions {
     /// Directory containing migration files and optional `voyager.sum`.
     pub migrations_dir: PathBuf,
@@ -173,8 +177,106 @@ impl Default for MigrationRunOptions {
     }
 }
 
+impl MigrationRunOptions {
+    /// Creates default migration execution options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the directory containing migration files.
+    pub fn with_migrations_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.migrations_dir = dir.into();
+        self
+    }
+
+    /// Sets an explicit checksum manifest path.
+    pub fn with_sum_file(mut self, sum_file: Option<PathBuf>) -> Self {
+        self.sum_file = sum_file;
+        self
+    }
+
+    /// Sets the target revision id.
+    pub fn with_to(mut self, to: Option<String>) -> Self {
+        self.to = to;
+        self
+    }
+
+    /// Sets dry-run mode.
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    /// Sets the required `plan_hash` match.
+    pub fn with_plan_hash(mut self, plan_hash: Option<String>) -> Self {
+        self.plan_hash = plan_hash;
+        self
+    }
+
+    /// Enables or disables `--resume`.
+    pub fn with_resume(mut self, resume: bool) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// Enables or disables read-only mode.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Enables or disables protected mode.
+    pub fn with_protected(mut self, protected: bool) -> Self {
+        self.protected = protected;
+        self
+    }
+
+    /// Configures whether destructive steps are allowed in protected mode.
+    pub fn with_allow_destructive(mut self, allow_destructive: bool) -> Self {
+        self.allow_destructive = allow_destructive;
+        self
+    }
+
+    /// Configures whether engine-unsupported constructs are skipped with warnings.
+    pub fn with_allow_unsupported(mut self, allow_unsupported: bool) -> Self {
+        self.allow_unsupported = allow_unsupported;
+        self
+    }
+
+    /// Sets the optional graph name override.
+    pub fn with_graph_name(mut self, graph_name: Option<String>) -> Self {
+        self.graph_name = graph_name;
+        self
+    }
+
+    /// Sets the optional target database override.
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+
+    /// Sets the optional target dialect override.
+    pub fn with_dialect(mut self, dialect: Option<String>) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// Sets the lease lock TTL in seconds.
+    pub fn with_lock_ttl_seconds(mut self, lock_ttl_seconds: u64) -> Self {
+        self.lock_ttl_seconds = lock_ttl_seconds;
+        self
+    }
+
+    /// Sets an explicit lock owner identifier.
+    pub fn with_owner_id(mut self, owner_id: Option<String>) -> Self {
+        self.owner_id = owner_id;
+        self
+    }
+}
+
 /// Execution timing for a single applied or rolled-back revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AppliedRevisionTiming {
     /// Revision identifier.
     pub id: String,
@@ -184,6 +286,7 @@ pub struct AppliedRevisionTiming {
 
 /// Result returned by `upgrade` / `downgrade` (and `--dry-run`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MigrationApplyResult {
     /// `upgrade` or `downgrade`.
     pub direction: MigrationDirection,
@@ -210,6 +313,7 @@ pub struct MigrationApplyResult {
 
 /// Options for live schema drift detection.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DriftOptions {
     /// Maximum sampled entities per label/relationship type for graph engines.
     pub sample_size: usize,
@@ -1457,13 +1561,13 @@ enum BackendDialect {
     Neo4j,
     Memgraph,
     FalkorDb,
-    Postgres19,
+    PostgresPgq,
     Age,
 }
 
 impl BackendDialect {
     fn is_sql(self) -> bool {
-        matches!(self, Self::Postgres19 | Self::Age)
+        matches!(self, Self::PostgresPgq | Self::Age)
     }
 
     fn pg_table(self, base: &str) -> String {
@@ -1516,9 +1620,53 @@ fn resolve_graph_name(
     None
 }
 
+impl DriftOptions {
+    /// Creates default drift detection options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum entities sampled per label/relationship type.
+    pub fn with_sample_size(mut self, sample_size: usize) -> Self {
+        self.sample_size = sample_size;
+        self
+    }
+
+    /// Sets the optional label/type prefix filter.
+    pub fn with_label_prefix(mut self, label_prefix: Option<String>) -> Self {
+        self.label_prefix = label_prefix;
+        self
+    }
+
+    /// Sets the optional graph name override.
+    pub fn with_graph_name(mut self, graph_name: Option<String>) -> Self {
+        self.graph_name = graph_name;
+        self
+    }
+
+    /// Sets the optional target database override.
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+
+    /// Sets the optional target dialect override.
+    pub fn with_dialect(mut self, dialect: Option<String>) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// Sets an explicit checksum manifest path.
+    pub fn with_sum_file(mut self, sum_file: Option<PathBuf>) -> Self {
+        self.sum_file = sum_file;
+        self
+    }
+}
+
 /// Resolved target identity used across offline `plan`, online `plan`, `apply`, `downgrade`,
 /// `plan_hash`, and driver `ExecuteOptions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ResolvedMigrationTarget {
     /// URI with `--database` and `--graph-name` overrides applied (`None` when offline without a URI).
     pub effective_uri: Option<ParsedUri>,
@@ -1582,7 +1730,8 @@ pub fn resolve_migration_target_identity(
         EngineTarget::Neo4jCommunity | EngineTarget::Neo4jEnterprise | EngineTarget::Memgraph => {
             effective_uri.database.clone()
         }
-        EngineTarget::Postgres19 | EngineTarget::Age | EngineTarget::DuckPgq => None,
+        EngineTarget::PostgresPgq | EngineTarget::Age | EngineTarget::DuckPgq => None,
+        _ => None,
     };
 
     Ok(ResolvedMigrationTarget {
@@ -1696,7 +1845,7 @@ async fn open_connection_full(
             if is_age {
                 (EngineTarget::Age, BackendDialect::Age)
             } else {
-                (EngineTarget::Postgres19, BackendDialect::Postgres19)
+                (EngineTarget::PostgresPgq, BackendDialect::PostgresPgq)
             }
         }
         DatabaseProtocol::DuckDb => unreachable!("handled in ensure_supported_uri"),
@@ -1877,7 +2026,7 @@ fn is_idempotent_ddl_error(
                 msg.contains("constraint already exists") || msg.contains("already indexed")
             }
         }
-        BackendDialect::Postgres19 | BackendDialect::Age => {
+        BackendDialect::PostgresPgq | BackendDialect::Age => {
             // Never swallow undefined_table (42P01) on ALTER TABLE / CREATE INDEX.
             if msg.contains("42p01") {
                 return false;
@@ -2394,7 +2543,7 @@ async fn ensure_graph_lock_constraint(
                 return Err(err);
             }
         }
-        BackendDialect::Postgres19 | BackendDialect::Age => {}
+        BackendDialect::PostgresPgq | BackendDialect::Age => {}
     }
     Ok(())
 }
@@ -3207,15 +3356,14 @@ pub async fn plan(
         options.to.as_deref(),
     );
 
-    let compile_opts = CompileMigrationOptions {
-        graph_name: ctx.effective_graph,
-        database: ctx.effective_database,
-        allow_unsupported: options.allow_unsupported,
-        read_only: options.read_only,
-        protected: options.protected,
-        allow_destructive: options.allow_destructive,
-        expected_plan_hash: options.plan_hash.clone(),
-    };
+    let compile_opts = CompileMigrationOptions::new()
+        .with_graph_name(ctx.effective_graph)
+        .with_database(ctx.effective_database)
+        .with_allow_unsupported(options.allow_unsupported)
+        .with_read_only(options.read_only)
+        .with_protected(options.protected)
+        .with_allow_destructive(options.allow_destructive)
+        .with_expected_plan_hash(options.plan_hash.clone());
     let compiled = compile_plan(
         &chain,
         direction,
@@ -3353,15 +3501,14 @@ async fn check_pre_lock_guardrails_and_noop(
         pre_from.as_deref(),
         pre_resume_to.as_deref(),
     );
-    let pre_compile_opts = CompileMigrationOptions {
-        graph_name: ctx.effective_graph.map(str::to_string),
-        database: ctx.effective_database.map(str::to_string),
-        allow_unsupported: options.allow_unsupported,
-        read_only: options.read_only,
-        protected: options.protected,
-        allow_destructive: options.allow_destructive,
-        expected_plan_hash: options.plan_hash.clone(),
-    };
+    let pre_compile_opts = CompileMigrationOptions::new()
+        .with_graph_name(ctx.effective_graph.map(str::to_string))
+        .with_database(ctx.effective_database.map(str::to_string))
+        .with_allow_unsupported(options.allow_unsupported)
+        .with_read_only(options.read_only)
+        .with_protected(options.protected)
+        .with_allow_destructive(options.allow_destructive)
+        .with_expected_plan_hash(options.plan_hash.clone());
     let pre_needs_guardrail_check = match pre_effective_progress {
         None => true,
         Some(prog) => !options.resume || prog.status != "bookkeeping_pending",
@@ -3486,16 +3633,15 @@ async fn run_migration(
                         "base"
                     }),
             );
-            let compile_opts = CompileMigrationOptions {
-                graph_name: ctx.effective_graph.clone(),
-                database: ctx.effective_database.clone(),
-                allow_unsupported: options.allow_unsupported,
+            let compile_opts = CompileMigrationOptions::new()
+                .with_graph_name(ctx.effective_graph.clone())
+                .with_database(ctx.effective_database.clone())
+                .with_allow_unsupported(options.allow_unsupported)
                 // A dry run executes nothing, so a read-only runner can still preview the plan.
-                read_only: false,
-                protected: options.protected,
-                allow_destructive: options.allow_destructive,
-                expected_plan_hash: options.plan_hash.clone(),
-            };
+                .with_read_only(false)
+                .with_protected(options.protected)
+                .with_allow_destructive(options.allow_destructive)
+                .with_expected_plan_hash(options.plan_hash.clone());
             let compiled_plan = compile_plan(
                 &chain,
                 direction,
@@ -3743,15 +3889,14 @@ async fn execute_under_lock(
             from_rev_now.as_deref(),
             options.to.as_deref().or(prog.to_revision.as_deref()),
         );
-        let prog_compile_opts = CompileMigrationOptions {
-            graph_name: ctx.effective_graph.map(str::to_string),
-            database: ctx.effective_database.map(str::to_string),
-            allow_unsupported: options.allow_unsupported,
-            read_only: options.read_only,
-            protected: options.protected,
-            allow_destructive: options.allow_destructive,
-            expected_plan_hash: options.plan_hash.clone(),
-        };
+        let prog_compile_opts = CompileMigrationOptions::new()
+            .with_graph_name(ctx.effective_graph.map(str::to_string))
+            .with_database(ctx.effective_database.map(str::to_string))
+            .with_allow_unsupported(options.allow_unsupported)
+            .with_read_only(options.read_only)
+            .with_protected(options.protected)
+            .with_allow_destructive(options.allow_destructive)
+            .with_expected_plan_hash(options.plan_hash.clone());
         let prog_plan = compile_plan(
             chain,
             direction,
@@ -3879,15 +4024,14 @@ async fn execute_under_lock(
             }),
     );
 
-    let compile_opts = CompileMigrationOptions {
-        graph_name: ctx.effective_graph.map(str::to_string),
-        database: ctx.effective_database.map(str::to_string),
-        allow_unsupported: options.allow_unsupported,
-        read_only: options.read_only,
-        protected: options.protected,
-        allow_destructive: options.allow_destructive,
-        expected_plan_hash: options.plan_hash.clone(),
-    };
+    let compile_opts = CompileMigrationOptions::new()
+        .with_graph_name(ctx.effective_graph.map(str::to_string))
+        .with_database(ctx.effective_database.map(str::to_string))
+        .with_allow_unsupported(options.allow_unsupported)
+        .with_read_only(options.read_only)
+        .with_protected(options.protected)
+        .with_allow_destructive(options.allow_destructive)
+        .with_expected_plan_hash(options.plan_hash.clone());
     let compiled_plan = compile_plan(
         chain,
         direction,
@@ -3974,7 +4118,7 @@ async fn ensure_graph_repair(
     plan: &MigrationPlan,
     fence: &mut LockFence<'_>,
 ) -> Result<usize> {
-    if ctx.backend != BackendDialect::Postgres19 || plan.graph_repair_ddl.is_empty() {
+    if ctx.backend != BackendDialect::PostgresPgq || plan.graph_repair_ddl.is_empty() {
         return Ok(0);
     }
     let Some(graph) = ctx.effective_graph else {
@@ -4654,7 +4798,7 @@ mod tests {
     #[test]
     fn backend_dialect_pg_table_prefixes_public_only_on_age() {
         assert_eq!(
-            BackendDialect::Postgres19.pg_table(MIGRATION_PG_TABLE),
+            BackendDialect::PostgresPgq.pg_table(MIGRATION_PG_TABLE),
             "\"__voyager_migrations\""
         );
         assert_eq!(
@@ -4697,7 +4841,7 @@ mod tests {
         let pg_exists = NetError::ExecutionError("SQLSTATE 42710: object already exists".into());
         assert!(is_idempotent_ddl_error(
             &pg_exists,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             false,
             false,
             "ALTER TABLE users ADD CONSTRAINT uk UNIQUE (id)",
@@ -4715,7 +4859,7 @@ mod tests {
         // Finding #11: raw steps, non-idempotent DDL, PG 42P01, and broad "not found" must NOT match.
         assert!(!is_idempotent_ddl_error(
             &pg_exists,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             false,
             true,
             "ALTER TABLE users ADD CONSTRAINT uk UNIQUE (id)",
@@ -4725,7 +4869,7 @@ mod tests {
             NetError::ExecutionError("SQLSTATE 42P01: relation \"users\" does not exist".into());
         assert!(!is_idempotent_ddl_error(
             &pg_undef_table,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             true,
             false,
             "DROP INDEX users_email_idx",
@@ -4751,7 +4895,7 @@ mod tests {
         let drop_stmt = "ALTER PROPERTY GRAPH g DROP VERTEX TABLES (\"users\");";
         assert!(!is_idempotent_ddl_error(
             &drop_err,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             true,
             false,
             drop_stmt,
@@ -4759,7 +4903,7 @@ mod tests {
         ));
         assert!(is_idempotent_ddl_error(
             &drop_err,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             true,
             false,
             drop_stmt,
@@ -4773,7 +4917,7 @@ mod tests {
             "ALTER PROPERTY GRAPH g ADD VERTEX TABLES (\"users\" KEY (\"id\") LABEL \"User\");";
         assert!(!is_idempotent_ddl_error(
             &add_err,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             false,
             false,
             add_stmt,
@@ -4781,7 +4925,7 @@ mod tests {
         ));
         assert!(is_idempotent_ddl_error(
             &add_err,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             false,
             false,
             add_stmt,
@@ -4791,7 +4935,7 @@ mod tests {
         // A user raw graph statement stays non-idempotent even during a replay.
         assert!(!is_idempotent_ddl_error(
             &add_err,
-            BackendDialect::Postgres19,
+            BackendDialect::PostgresPgq,
             false,
             true,
             add_stmt,
@@ -5003,7 +5147,7 @@ mod tests {
         let pg_g =
             ParsedUri::parse("postgresql://127.0.0.1:5456/voyager_db?graph=zz_pg_g").unwrap();
         let pg_id =
-            resolve_migration_target_identity(Some(&pg_g), EngineTarget::Postgres19, None, None)
+            resolve_migration_target_identity(Some(&pg_g), EngineTarget::PostgresPgq, None, None)
                 .unwrap();
         assert_eq!(pg_id.database.as_deref(), Some("voyager_db"));
         assert_eq!(pg_id.graph_name.as_deref(), Some("zz_pg_g"));
@@ -5256,21 +5400,17 @@ mod tests {
         parent: Option<&str>,
         prop_name: &str,
     ) {
-        let rev = voyager_ogm::migrations::MigrationRevision {
-            schema_version: voyager_ogm::migrations::MIGRATION_SCHEMA_VERSION,
-            id: rev_name.to_string(),
-            parent: parent.map(str::to_string),
-            description: Some("test".to_string()),
-            upgrade: vec![voyager_ogm::migrations::MigrationStep::AddIndex {
+        let rev = voyager_ogm::migrations::MigrationRevision::new(rev_name)
+            .with_parent(parent.map(str::to_string))
+            .with_description(Some("test".to_string()))
+            .with_upgrade(vec![voyager_ogm::migrations::MigrationStep::AddIndex {
                 entity: voyager_ogm::EntityKind::Node,
                 labels_or_types: vec!["ZzUser".to_string()],
                 properties: vec![prop_name.to_string()],
                 index_type: "BTREE".to_string(),
                 name: None,
                 options: None,
-            }],
-            downgrade: Vec::new(),
-        };
+            }]);
         std::fs::write(
             dir.join(format!("{rev_name}.json")),
             serde_json::to_string_pretty(&rev).unwrap(),
@@ -5532,9 +5672,10 @@ mod tests {
             vec!["0000_legacy", "0001_a", "0002_b"]
         );
 
-        let pg_sorted = read_applied_migrations(&mut boxed, BackendDialect::Postgres19, &exec_opts)
-            .await
-            .expect("read pg applied");
+        let pg_sorted =
+            read_applied_migrations(&mut boxed, BackendDialect::PostgresPgq, &exec_opts)
+                .await
+                .expect("read pg applied");
         assert_eq!(
             pg_sorted.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["0000_legacy", "0001_a", "0002_b"]
@@ -5559,19 +5700,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let rev1 = voyager_ogm::migrations::MigrationRevision {
-            schema_version: voyager_ogm::migrations::MIGRATION_SCHEMA_VERSION,
-            id: "0001_init".to_string(),
-            parent: None,
-            description: Some("r1".to_string()),
-            upgrade: vec![voyager_ogm::migrations::MigrationStep::Raw {
+        let rev1 = voyager_ogm::migrations::MigrationRevision::new("0001_init")
+            .with_description(Some("r1".to_string()))
+            .with_upgrade(vec![voyager_ogm::migrations::MigrationStep::Raw {
                 dialect: Some("sql".to_string()),
                 statement: Some("SELECT 1".to_string()),
                 statements: Vec::new(),
                 statements_by_dialect: std::collections::BTreeMap::new(),
                 safety: None,
-            }],
-            downgrade: vec![
+            }])
+            .with_downgrade(vec![
                 voyager_ogm::migrations::MigrationStep::Raw {
                     dialect: Some("sql".to_string()),
                     statement: Some("SELECT 10".to_string()),
@@ -5586,8 +5724,7 @@ mod tests {
                     statements_by_dialect: std::collections::BTreeMap::new(),
                     safety: None,
                 },
-            ],
-        };
+            ]);
         std::fs::write(
             dir.join("0001_init.json"),
             serde_json::to_string_pretty(&rev1).unwrap(),
@@ -5621,8 +5758,8 @@ mod tests {
         let err = {
             let mut target = LockedRunTarget {
                 conn: &mut boxed,
-                target: EngineTarget::Postgres19,
-                backend: BackendDialect::Postgres19,
+                target: EngineTarget::PostgresPgq,
+                backend: BackendDialect::PostgresPgq,
                 exec_opts: &exec_opts,
                 effective_graph: None,
                 effective_database: None,
@@ -5645,7 +5782,7 @@ mod tests {
         // Applied row IS present AND progress row is STILL present as `bookkeeping_pending`!
         assert_eq!(applied_ref.lock().unwrap().len(), 1);
         assert_eq!(
-            read_progress(&mut boxed, BackendDialect::Postgres19, &exec_opts)
+            read_progress(&mut boxed, BackendDialect::PostgresPgq, &exec_opts)
                 .await
                 .unwrap()
                 .unwrap()
@@ -5657,8 +5794,8 @@ mod tests {
         let recovered = {
             let mut target = LockedRunTarget {
                 conn: &mut boxed,
-                target: EngineTarget::Postgres19,
-                backend: BackendDialect::Postgres19,
+                target: EngineTarget::PostgresPgq,
+                backend: BackendDialect::PostgresPgq,
                 exec_opts: &exec_opts,
                 effective_graph: None,
                 effective_database: None,
@@ -5676,7 +5813,7 @@ mod tests {
         };
         assert_eq!(recovered.current_revision.as_deref(), Some("0001_init"));
         assert!(
-            read_progress(&mut boxed, BackendDialect::Postgres19, &exec_opts)
+            read_progress(&mut boxed, BackendDialect::PostgresPgq, &exec_opts)
                 .await
                 .unwrap()
                 .is_none()
@@ -5696,8 +5833,8 @@ mod tests {
         let down_err = {
             let mut target = LockedRunTarget {
                 conn: &mut boxed,
-                target: EngineTarget::Postgres19,
-                backend: BackendDialect::Postgres19,
+                target: EngineTarget::PostgresPgq,
+                backend: BackendDialect::PostgresPgq,
                 exec_opts: &exec_opts,
                 effective_graph: None,
                 effective_database: None,
@@ -5714,7 +5851,7 @@ mod tests {
             .expect_err("step 1 fails")
         };
         assert!(down_err.to_string().contains("step 1 fail"));
-        let down_prog = read_progress(&mut boxed, BackendDialect::Postgres19, &exec_opts)
+        let down_prog = read_progress(&mut boxed, BackendDialect::PostgresPgq, &exec_opts)
             .await
             .unwrap()
             .unwrap();
@@ -5731,8 +5868,8 @@ mod tests {
         let resumed_down = {
             let mut target = LockedRunTarget {
                 conn: &mut boxed,
-                target: EngineTarget::Postgres19,
-                backend: BackendDialect::Postgres19,
+                target: EngineTarget::PostgresPgq,
+                backend: BackendDialect::PostgresPgq,
                 exec_opts: &exec_opts,
                 effective_graph: None,
                 effective_database: None,
@@ -5768,8 +5905,8 @@ mod tests {
         let legacy_err = {
             let mut target = LockedRunTarget {
                 conn: &mut boxed,
-                target: EngineTarget::Postgres19,
-                backend: BackendDialect::Postgres19,
+                target: EngineTarget::PostgresPgq,
+                backend: BackendDialect::PostgresPgq,
                 exec_opts: &exec_opts,
                 effective_graph: None,
                 effective_database: None,
@@ -5995,20 +6132,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("voyager-mig-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let rev = voyager_ogm::migrations::MigrationRevision {
-            schema_version: voyager_ogm::migrations::MIGRATION_SCHEMA_VERSION,
-            id: "0001_secret".to_string(),
-            parent: None,
-            description: None,
-            upgrade: vec![voyager_ogm::migrations::MigrationStep::Raw {
-                dialect: Some("cypher".to_string()),
-                statement: Some("RETURN 'RAW_SECRET_TOKEN_XYZ' AS x".to_string()),
-                statements: Vec::new(),
-                statements_by_dialect: std::collections::BTreeMap::new(),
-                safety: None,
-            }],
-            downgrade: Vec::new(),
-        };
+        let rev =
+            voyager_ogm::migrations::MigrationRevision::new("0001_secret").with_upgrade(vec![
+                voyager_ogm::migrations::MigrationStep::Raw {
+                    dialect: Some("cypher".to_string()),
+                    statement: Some("RETURN 'RAW_SECRET_TOKEN_XYZ' AS x".to_string()),
+                    statements: Vec::new(),
+                    statements_by_dialect: std::collections::BTreeMap::new(),
+                    safety: None,
+                },
+            ]);
         std::fs::write(
             dir.join("0001_secret.json"),
             serde_json::to_string_pretty(&rev).unwrap(),
@@ -6515,20 +6648,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("voyager-mig-n3-mock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let rev = voyager_ogm::migrations::MigrationRevision {
-            schema_version: voyager_ogm::migrations::MIGRATION_SCHEMA_VERSION,
-            id: "0001_fail_secret".to_string(),
-            parent: None,
-            description: None,
-            upgrade: vec![voyager_ogm::migrations::MigrationStep::Raw {
-                dialect: Some("sql".to_string()),
-                statement: Some("CREATE USER bad PASSWORD 'PLANTED_MOCK_SECRET_777'".to_string()),
-                statements: Vec::new(),
-                statements_by_dialect: std::collections::BTreeMap::new(),
-                safety: None,
-            }],
-            downgrade: Vec::new(),
-        };
+        let rev =
+            voyager_ogm::migrations::MigrationRevision::new("0001_fail_secret").with_upgrade(vec![
+                voyager_ogm::migrations::MigrationStep::Raw {
+                    dialect: Some("sql".to_string()),
+                    statement: Some(
+                        "CREATE USER bad PASSWORD 'PLANTED_MOCK_SECRET_777'".to_string(),
+                    ),
+                    statements: Vec::new(),
+                    statements_by_dialect: std::collections::BTreeMap::new(),
+                    safety: None,
+                },
+            ]);
         std::fs::write(
             dir.join("0001_fail_secret.json"),
             serde_json::to_string_pretty(&rev).unwrap(),
@@ -6563,8 +6694,8 @@ mod tests {
             tracing::callsite::rebuild_interest_cache();
             let mut target = LockedRunTarget {
                 conn: &mut boxed,
-                target: EngineTarget::Postgres19,
-                backend: BackendDialect::Postgres19,
+                target: EngineTarget::PostgresPgq,
+                backend: BackendDialect::PostgresPgq,
                 exec_opts: &exec_opts,
                 effective_graph: None,
                 effective_database: None,
@@ -6591,7 +6722,7 @@ mod tests {
         assert!(!captured.contains("PLANTED_MOCK_SECRET_777"), "{captured}");
         assert!(captured.contains("SQLSTATE 42601"), "{captured}");
 
-        let prog = read_progress(&mut boxed, BackendDialect::Postgres19, &exec_opts)
+        let prog = read_progress(&mut boxed, BackendDialect::PostgresPgq, &exec_opts)
             .await
             .unwrap()
             .expect("progress row saved");
@@ -6609,23 +6740,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("voyager-mig-f4-mock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let rev = voyager_ogm::migrations::MigrationRevision {
-            schema_version: voyager_ogm::migrations::MIGRATION_SCHEMA_VERSION,
-            id: "0001_uq_fail".to_string(),
-            parent: None,
-            description: None,
-            upgrade: vec![voyager_ogm::migrations::MigrationStep::Raw {
-                dialect: Some("sql".to_string()),
-                statement: Some(
-                    "ALTER TABLE \"users\" ADD CONSTRAINT \"uq_email\" UNIQUE (\"email\")"
-                        .to_string(),
-                ),
-                statements: Vec::new(),
-                statements_by_dialect: std::collections::BTreeMap::new(),
-                safety: None,
-            }],
-            downgrade: Vec::new(),
-        };
+        let rev =
+            voyager_ogm::migrations::MigrationRevision::new("0001_uq_fail").with_upgrade(vec![
+                voyager_ogm::migrations::MigrationStep::Raw {
+                    dialect: Some("sql".to_string()),
+                    statement: Some(
+                        "ALTER TABLE \"users\" ADD CONSTRAINT \"uq_email\" UNIQUE (\"email\")"
+                            .to_string(),
+                    ),
+                    statements: Vec::new(),
+                    statements_by_dialect: std::collections::BTreeMap::new(),
+                    safety: None,
+                },
+            ]);
         std::fs::write(
             dir.join("0001_uq_fail.json"),
             serde_json::to_string_pretty(&rev).unwrap(),
@@ -6654,8 +6781,8 @@ mod tests {
 
         let mut target = LockedRunTarget {
             conn: &mut boxed,
-            target: EngineTarget::Postgres19,
-            backend: BackendDialect::Postgres19,
+            target: EngineTarget::PostgresPgq,
+            backend: BackendDialect::PostgresPgq,
             exec_opts: &exec_opts,
             effective_graph: None,
             effective_database: None,
@@ -6676,7 +6803,7 @@ mod tests {
         assert!(err_str.contains("Detail: Key (email)=(***)"), "{err_str}");
         assert!(err_str.contains("\"uq_email\""), "{err_str}");
 
-        let prog = read_progress(&mut boxed, BackendDialect::Postgres19, &exec_opts)
+        let prog = read_progress(&mut boxed, BackendDialect::PostgresPgq, &exec_opts)
             .await
             .unwrap()
             .expect("progress row saved");
@@ -6696,26 +6823,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("voyager-mig-f8-mock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let rev = voyager_ogm::migrations::MigrationRevision {
-            schema_version: voyager_ogm::migrations::MIGRATION_SCHEMA_VERSION,
-            id: "0001_init".to_string(),
-            parent: None,
-            description: None,
-            upgrade: vec![voyager_ogm::migrations::MigrationStep::Raw {
+        let rev = voyager_ogm::migrations::MigrationRevision::new("0001_init")
+            .with_upgrade(vec![voyager_ogm::migrations::MigrationStep::Raw {
                 dialect: Some("sql".to_string()),
                 statement: Some("SELECT 1".to_string()),
                 statements: Vec::new(),
                 statements_by_dialect: std::collections::BTreeMap::new(),
                 safety: None,
-            }],
-            downgrade: vec![voyager_ogm::migrations::MigrationStep::Raw {
+            }])
+            .with_downgrade(vec![voyager_ogm::migrations::MigrationStep::Raw {
                 dialect: Some("sql".to_string()),
                 statement: Some("DROP TABLE \"zz_tmp\"".to_string()),
                 statements: Vec::new(),
                 statements_by_dialect: std::collections::BTreeMap::new(),
                 safety: Some(voyager_ogm::migrations::StepSafety::Destructive),
-            }],
-        };
+            }]);
         std::fs::write(
             dir.join("0001_init.json"),
             serde_json::to_string_pretty(&rev).unwrap(),
@@ -6761,8 +6883,8 @@ mod tests {
         let err = check_pre_lock_guardrails_and_noop(
             PreLockCheckTarget {
                 conn: &mut boxed,
-                target: EngineTarget::Postgres19,
-                backend: BackendDialect::Postgres19,
+                target: EngineTarget::PostgresPgq,
+                backend: BackendDialect::PostgresPgq,
                 exec_opts: &exec_opts,
                 effective_graph: None,
                 effective_database: None,
@@ -6895,7 +7017,7 @@ mod tests {
         assert_eq!(
             clear_migration_progress_on_conn(
                 &mut pg_conn,
-                BackendDialect::Postgres19,
+                BackendDialect::PostgresPgq,
                 &exec_opts,
                 Some("0001_a"),
             )
@@ -6906,7 +7028,7 @@ mod tests {
         assert_eq!(
             clear_migration_progress_on_conn(
                 &mut pg_conn,
-                BackendDialect::Postgres19,
+                BackendDialect::PostgresPgq,
                 &exec_opts,
                 Some("0001_a"),
             )
@@ -6917,7 +7039,7 @@ mod tests {
         assert_eq!(
             clear_migration_progress_on_conn(
                 &mut pg_conn,
-                BackendDialect::Postgres19,
+                BackendDialect::PostgresPgq,
                 &exec_opts,
                 None,
             )

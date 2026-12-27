@@ -119,10 +119,7 @@ fn query_spec_compiles_on_cypher_25() {
                      "where": ["label", "i", ["A"]]}],
         "projections": [["field", "i", "name", null]]
     });
-    let spec_options = spec::SpecCompileOptions {
-        use_cache: false,
-        ..spec::SpecCompileOptions::default()
-    };
+    let spec_options = spec::SpecCompileOptions::new().with_use_cache(false);
     let compiled = spec::compile(&spec_doc, "cypher_25", &spec_options).unwrap();
     assert_eq!(
         compiled.compiled.statement,
@@ -442,10 +439,7 @@ fn cypher_25_subqueries_keep_the_dialect() {
             "has_friend"]
         ]
     });
-    let spec_options = spec::SpecCompileOptions {
-        use_cache: false,
-        ..spec::SpecCompileOptions::default()
-    };
+    let spec_options = spec::SpecCompileOptions::new().with_use_cache(false);
     let compiled = spec::compile(&spec_doc, "cypher_25", &spec_options).unwrap();
     assert_eq!(
         compiled.compiled.statement,

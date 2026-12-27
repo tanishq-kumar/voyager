@@ -352,6 +352,7 @@ fn literal_to_json(value: &LiteralValue) -> Value {
         LiteralValue::Point3D { srid, x, y, z } => {
             serde_json::json!({"srid": srid, "x": x, "y": y, "z": z})
         }
+        _ => Value::Null,
     }
 }
 

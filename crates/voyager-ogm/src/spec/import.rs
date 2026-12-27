@@ -138,6 +138,7 @@ impl std::error::Error for SpecError {}
 
 /// Options for [`compile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SpecCompileOptions {
     /// Graph name used by the SQL/PGQ and Apache AGE emitters.
     pub graph_name: Option<String>,
@@ -166,8 +167,52 @@ impl Default for SpecCompileOptions {
     }
 }
 
+impl SpecCompileOptions {
+    /// Creates default compilation options for [`compile`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the target graph name for SQL/PGQ and Apache AGE emitters.
+    pub fn with_graph_name(mut self, graph_name: Option<String>) -> Self {
+        self.graph_name = graph_name;
+        self
+    }
+
+    /// Enables or disables AST optimization before emission.
+    pub fn with_optimize(mut self, optimize: bool) -> Self {
+        self.optimize = optimize;
+        self
+    }
+
+    /// Sets the optimizer level name (`none`, `minimal`, `standard`, or `aggressive`).
+    pub fn with_optimization_level(mut self, level: impl Into<String>) -> Self {
+        self.optimization_level = level.into();
+        self
+    }
+
+    /// Enables or disables reuse of the global compiled-query cache.
+    pub fn with_use_cache(mut self, use_cache: bool) -> Self {
+        self.use_cache = use_cache;
+        self
+    }
+
+    /// Sets the target engine profile for engine-specific compile guards.
+    pub fn with_engine(mut self, engine: Option<EngineTarget>) -> Self {
+        self.engine = engine;
+        self
+    }
+
+    /// Sets the server version used by version-gated engine guards.
+    pub fn with_engine_version(mut self, engine_version: Option<String>) -> Self {
+        self.engine_version = engine_version;
+        self
+    }
+}
+
 /// The result of compiling a Query Spec document.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SpecCompileResult {
     /// The emitted statement, parameters, execution mode and columns.
     pub compiled: CompiledQuery,

@@ -24,6 +24,7 @@ pub const DEFAULT_PGQ_GRAPH: &str = "graph_table";
 /// Target query compilation dialect.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Dialect {
     /// Standard openCypher (Neo4j, Memgraph).
     #[default]

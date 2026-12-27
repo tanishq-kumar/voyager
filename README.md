@@ -177,8 +177,8 @@ Release; those archives also include the short alias `voy`. See the
 The CLI compiles and validates Query Spec v1 JSON documents. `compile`, `validate`
 and `fmt` take Query Spec JSON; `exec`, `explain` and `shell` run raw query text
 (`exec` and `explain` also accept a Query Spec or `compile --format json` output).
-`compile`, `exec` and `explain` accept `--engine <ENGINE>` (`postgres19`,
-`duckpgq`, `age`, `neo4j_community`, `neo4j_enterprise`, `memgraph`, `falkordb`)
+`compile`, `exec` and `explain` accept `--engine <ENGINE>` (`postgres_pgq`,
+`duck_pgq`, `age`, `neo4j_community`, `neo4j_enterprise`, `memgraph`, `falkordb`)
 for engine-specific compile guards; `exec` and `explain` detect Memgraph or
 FalkorDB from the Bolt/Redis handshake when `--engine` is omitted, and still
 detect the version from the connection when `--engine falkordb` is given

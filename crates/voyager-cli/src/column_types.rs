@@ -60,6 +60,7 @@ impl ColumnType {
             ResultValue::Structure(_) => Self::Other("struct".to_string()),
             ResultValue::TypedText(text) => Self::from_meta_type(Some(text.meta_type))
                 .unwrap_or_else(|| Self::Other(text.meta_type.to_string())),
+            _ => Self::Unknown,
         })
     }
 
@@ -93,6 +94,7 @@ impl ColumnType {
             EmptyColumnKind::TimestampTzUtc => Self::DateTime,
             EmptyColumnKind::DurationUs => Self::Duration,
             EmptyColumnKind::Json => Self::Json,
+            _ => Self::Unknown,
         }
     }
 
@@ -145,6 +147,7 @@ impl ColumnType {
                 },
                 None => Self::List(None),
             }),
+            _ => None,
         }
     }
 

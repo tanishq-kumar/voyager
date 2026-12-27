@@ -203,7 +203,7 @@ def diff_schemas(
     Args:
         declared: Declared Schema Spec v1 document (e.g. from ``export_schema``).
         observed: Observed Schema Spec v1 document (e.g. from ``introspect_schema``).
-        engine: Target engine (``postgres19``, ``duckpgq``, ``age``, ``neo4j``,
+        engine: Target engine (``postgres_pgq``, ``duck_pgq``, ``age``, ``neo4j``,
             ``neo4j_community``, ``neo4j_enterprise``, ``memgraph``, ``falkordb``).
         edition: Optional server edition (e.g. ``community`` or ``enterprise`` for Neo4j).
 

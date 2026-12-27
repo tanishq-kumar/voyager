@@ -366,6 +366,7 @@ fn literal_to_json(value: &LiteralValue) -> Value {
         | LiteralValue::Duration(value) => Value::String(value.clone()),
         LiteralValue::Point2D { srid, x, y } => point_json(*srid, *x, *y, None),
         LiteralValue::Point3D { srid, x, y, z } => point_json(*srid, *x, *y, Some(*z)),
+        _ => Value::Null,
     }
 }
 

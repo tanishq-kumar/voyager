@@ -108,6 +108,7 @@ fn default_migration_version() -> u32 {
 
 /// Portable property specification inside a `create_node`, `create_relationship`, or `add_property` step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PropertyStepSpec {
     /// Canonical property type (`STRING`, `INTEGER`, `FLOAT`, `BOOLEAN`, `LIST<FLOAT>`, ...).
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +160,71 @@ impl Default for PropertyStepSpec {
 }
 
 impl PropertyStepSpec {
+    /// Creates an empty nullable property specification.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the canonical property type name.
+    pub fn with_type_name(mut self, type_name: impl Into<String>) -> Self {
+        self.type_name = Some(type_name.into());
+        self
+    }
+
+    /// Sets the optional element type for typed `LIST` properties.
+    pub fn with_element_type(mut self, element_type: impl Into<String>) -> Self {
+        self.element_type = Some(element_type.into());
+        self
+    }
+
+    /// Sets whether null values are allowed.
+    pub fn with_nullable(mut self, nullable: bool) -> Self {
+        self.nullable = nullable;
+        self
+    }
+
+    /// Sets whether this property is a primary key.
+    pub fn with_primary_key(mut self, primary_key: bool) -> Self {
+        self.primary_key = primary_key;
+        self
+    }
+
+    /// Sets whether this property has a uniqueness constraint.
+    pub fn with_unique(mut self, unique: bool) -> Self {
+        self.unique = unique;
+        self
+    }
+
+    /// Sets whether this property has a standalone secondary index.
+    pub fn with_indexed(mut self, indexed: bool) -> Self {
+        self.indexed = indexed;
+        self
+    }
+
+    /// Sets the secondary index kind (`BTREE`, `TEXT`, `POINT`, `VECTOR`).
+    pub fn with_index_type(mut self, index_type: impl Into<String>) -> Self {
+        self.index_type = Some(index_type.into());
+        self
+    }
+
+    /// Sets the vector index configuration.
+    pub fn with_vector(mut self, vector: VectorInfo) -> Self {
+        self.vector = Some(vector);
+        self
+    }
+
+    /// Sets whether to emit a property type constraint.
+    pub fn with_type_constraint(mut self, type_constraint: bool) -> Self {
+        self.type_constraint = type_constraint;
+        self
+    }
+
+    /// Sets an optional human-readable description.
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
     /// Resolves the canonical [`FieldType`].
     pub fn resolved_field_type(&self) -> FieldType {
         let Some(base) = self.type_name.as_deref() else {
@@ -213,6 +279,7 @@ impl PropertyStepSpec {
 
 /// Full-text index spec in portable migration JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FullTextStepSpec {
     /// Optional explicit index name.
     #[serde(default)]
@@ -222,6 +289,23 @@ pub struct FullTextStepSpec {
     /// Optional analyzer name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzer: Option<String>,
+}
+
+impl FullTextStepSpec {
+    /// Creates a full-text index specification for `properties`.
+    pub fn new(name: impl Into<String>, properties: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            properties,
+            analyzer: None,
+        }
+    }
+
+    /// Sets the optional analyzer name.
+    pub fn with_analyzer(mut self, analyzer: impl Into<String>) -> Self {
+        self.analyzer = Some(analyzer.into());
+        self
+    }
 }
 
 impl From<&FullTextStepSpec> for FullTextIndexConfig {
@@ -236,6 +320,7 @@ impl From<&FullTextStepSpec> for FullTextIndexConfig {
 
 /// Portable node declaration used by `create_node` / `drop_node`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct NodeStepSpec {
     /// Model or primary label name.
     pub name: String,
@@ -257,6 +342,49 @@ pub struct NodeStepSpec {
 }
 
 impl NodeStepSpec {
+    /// Creates a node declaration with `name` and default `[name]` labels.
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            labels: vec![name.clone()],
+            name,
+            primary_key: None,
+            properties: BTreeMap::new(),
+            fulltext_indexes: Vec::new(),
+            description: None,
+        }
+    }
+
+    /// Sets explicit node labels.
+    pub fn with_labels(mut self, labels: Vec<String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// Sets the single-property primary key name.
+    pub fn with_primary_key(mut self, primary_key: Option<String>) -> Self {
+        self.primary_key = primary_key;
+        self
+    }
+
+    /// Sets the property specifications keyed by property name.
+    pub fn with_properties(mut self, properties: BTreeMap<String, PropertyStepSpec>) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Sets full-text index specifications.
+    pub fn with_fulltext_indexes(mut self, fulltext_indexes: Vec<FullTextStepSpec>) -> Self {
+        self.fulltext_indexes = fulltext_indexes;
+        self
+    }
+
+    /// Sets an optional description.
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
     /// Primary label for DDL targeting.
     pub fn primary_label(&self) -> &str {
         self.labels
@@ -296,6 +424,7 @@ impl NodeStepSpec {
 
 /// Portable relationship declaration used by `create_relationship` / `drop_relationship`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RelationshipStepSpec {
     /// Model or relationship name.
     pub name: String,
@@ -323,6 +452,62 @@ pub struct RelationshipStepSpec {
 }
 
 impl RelationshipStepSpec {
+    /// Creates a directed relationship declaration with `name`.
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            type_name: name.clone(),
+            name,
+            source_labels: Vec::new(),
+            target_labels: Vec::new(),
+            directed: true,
+            properties: BTreeMap::new(),
+            fulltext_indexes: Vec::new(),
+            description: None,
+        }
+    }
+
+    /// Sets the graph relationship type name.
+    pub fn with_type_name(mut self, type_name: impl Into<String>) -> Self {
+        self.type_name = type_name.into();
+        self
+    }
+
+    /// Sets allowed source and target labels.
+    pub fn with_endpoints(
+        mut self,
+        source_labels: Vec<String>,
+        target_labels: Vec<String>,
+    ) -> Self {
+        self.source_labels = source_labels;
+        self.target_labels = target_labels;
+        self
+    }
+
+    /// Sets whether the relationship is directed.
+    pub fn with_directed(mut self, directed: bool) -> Self {
+        self.directed = directed;
+        self
+    }
+
+    /// Sets the property specifications keyed by property name.
+    pub fn with_properties(mut self, properties: BTreeMap<String, PropertyStepSpec>) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Sets full-text index specifications.
+    pub fn with_fulltext_indexes(mut self, fulltext_indexes: Vec<FullTextStepSpec>) -> Self {
+        self.fulltext_indexes = fulltext_indexes;
+        self
+    }
+
+    /// Sets an optional description.
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
     /// Resolved relationship type name.
     pub fn resolved_type_name(&self) -> &str {
         if self.type_name.is_empty() {
@@ -353,6 +538,7 @@ impl RelationshipStepSpec {
 /// One declarative or opt-in raw migration step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum MigrationStep {
     /// Create a node label/table along with its constraints and indexes.
     CreateNode(NodeStepSpec),
@@ -458,7 +644,7 @@ pub enum MigrationStep {
         /// Multiple statement strings.
         #[serde(default)]
         statements: Vec<String>,
-        /// Per-dialect statement lists (`cypher`, `memgraph`, `falkordb`, `postgres19`, `age`).
+        /// Per-dialect statement lists (`cypher`, `memgraph`, `falkordb`, `postgres_pgq`, `duck_pgq`, `age`).
         #[serde(default)]
         statements_by_dialect: BTreeMap<String, Vec<String>>,
         /// Optional explicit safety annotation.
@@ -484,6 +670,7 @@ fn default_btree_index_type() -> String {
 
 /// On-disk migration revision definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MigrationRevision {
     /// Migration file format version (must be `1`).
     #[serde(default = "default_migration_version")]
@@ -504,8 +691,53 @@ pub struct MigrationRevision {
     pub downgrade: Vec<MigrationStep>,
 }
 
+impl MigrationRevision {
+    /// Creates an empty migration revision with `schema_version = MIGRATION_SCHEMA_VERSION`.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: id.into(),
+            parent: None,
+            description: None,
+            upgrade: Vec::new(),
+            downgrade: Vec::new(),
+        }
+    }
+
+    /// Overrides the migration schema version.
+    pub fn with_schema_version(mut self, schema_version: u32) -> Self {
+        self.schema_version = schema_version;
+        self
+    }
+
+    /// Sets the parent revision identifier.
+    pub fn with_parent(mut self, parent: Option<String>) -> Self {
+        self.parent = parent;
+        self
+    }
+
+    /// Sets the optional human-readable description.
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Sets the ordered forward migration steps.
+    pub fn with_upgrade(mut self, upgrade: Vec<MigrationStep>) -> Self {
+        self.upgrade = upgrade;
+        self
+    }
+
+    /// Sets the ordered rollback migration steps.
+    pub fn with_downgrade(mut self, downgrade: Vec<MigrationStep>) -> Self {
+        self.downgrade = downgrade;
+        self
+    }
+}
+
 /// A revision loaded from disk together with its resolved raw files and SHA-256 checksum.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct LoadedRevision {
     /// Parsed revision definition.
     pub revision: MigrationRevision,
@@ -515,6 +747,28 @@ pub struct LoadedRevision {
     pub source_path: PathBuf,
     /// Resolved contents for any `RawFile` steps keyed by relative path.
     pub raw_files: BTreeMap<String, String>,
+}
+
+impl LoadedRevision {
+    /// Creates a loaded revision record with an empty `raw_files` map.
+    pub fn new(
+        revision: MigrationRevision,
+        checksum: impl Into<String>,
+        source_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            revision,
+            checksum: checksum.into(),
+            source_path: source_path.into(),
+            raw_files: BTreeMap::new(),
+        }
+    }
+
+    /// Attaches resolved `RawFile` contents keyed by relative path.
+    pub fn with_raw_files(mut self, raw_files: BTreeMap<String, String>) -> Self {
+        self.raw_files = raw_files;
+        self
+    }
 }
 
 /// Ordered linear chain of revisions from root to head.
@@ -563,6 +817,7 @@ pub enum LintSeverity {
 
 /// Single finding emitted by `migrate lint` / `validate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LintIssue {
     /// Severity (`warning` or `error`).
     pub severity: LintSeverity,
@@ -577,6 +832,7 @@ pub struct LintIssue {
 
 /// Summary report returned by `lint_migrations`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LintReport {
     /// `true` when zero errors (and, under strict mode, zero warnings) were found.
     pub valid: bool,
@@ -593,6 +849,7 @@ pub struct LintReport {
 
 /// Structured drift report comparing declared models against an observed database schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DriftReport {
     /// Engine profile used for capability-aware diffing.
     #[serde(rename = "engine_target")]

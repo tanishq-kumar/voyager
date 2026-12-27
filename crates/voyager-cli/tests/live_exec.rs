@@ -1911,10 +1911,7 @@ fn live_postgres_read_only_refuses_copy_and_do_client_side() {
             for read_only in [true, false] {
                 let mut conn = voyager_drivers::connect_any_with_options(
                     &uri,
-                    voyager_drivers::ConnectOptions {
-                        read_only,
-                        ..voyager_drivers::ConnectOptions::default()
-                    },
+                    voyager_drivers::ConnectOptions::new().with_read_only(read_only),
                 )
                 .await
                 .expect("connect");
@@ -1944,10 +1941,7 @@ fn live_postgres_read_only_refuses_copy_and_do_client_side() {
             // N1: CR payloads inside an explicit read-only transaction must be refused and leave no table.
             let mut ro_conn = voyager_drivers::connect_any_with_options(
                 &uri,
-                voyager_drivers::ConnectOptions {
-                    read_only: true,
-                    ..voyager_drivers::ConnectOptions::default()
-                },
+                voyager_drivers::ConnectOptions::new().with_read_only(true),
             )
             .await
             .expect("connect read-only");
@@ -1983,10 +1977,7 @@ fn live_postgres_read_only_refuses_copy_and_do_client_side() {
             // Verify zz_fixsec_cr4 was NOT created.
             let mut verify_conn = voyager_drivers::connect_any_with_options(
                 &uri,
-                voyager_drivers::ConnectOptions {
-                    read_only: true,
-                    ..voyager_drivers::ConnectOptions::default()
-                },
+                voyager_drivers::ConnectOptions::new().with_read_only(true),
             )
             .await
             .expect("connect verify");

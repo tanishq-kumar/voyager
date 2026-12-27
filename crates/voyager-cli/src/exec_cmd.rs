@@ -329,6 +329,7 @@ pub(crate) fn protocol_label(protocol: DatabaseProtocol) -> &'static str {
         DatabaseProtocol::Postgres => "postgres",
         DatabaseProtocol::Redis => "redis",
         DatabaseProtocol::DuckDb => "duckdb",
+        _ => "unknown",
     }
 }
 
@@ -367,6 +368,7 @@ pub(crate) fn engine_product(
         DatabaseProtocol::Postgres => "postgresql",
         DatabaseProtocol::Redis => "falkordb",
         DatabaseProtocol::DuckDb => "duckdb",
+        _ => "unknown",
     }
 }
 
@@ -468,12 +470,10 @@ pub(crate) async fn run_exec(
     let client = NativeClient::new_with_options(
         &resolved.parsed.raw,
         None,
-        ConnectOptions {
-            age: connection_uses_age(&resolved),
-            database: connect_database(&resolved),
-            read_only: resolved.read_only,
-            ..ConnectOptions::default()
-        },
+        ConnectOptions::new()
+            .with_age(connection_uses_age(&resolved))
+            .with_database(connect_database(&resolved))
+            .with_read_only(resolved.read_only),
     )
     .map_err(|error| net_failure("exec", error))?;
 
@@ -921,14 +921,13 @@ fn resolve_input_with_spec(
         } else {
             (engine, engine_version)
         };
-        let options = SpecCompileOptions {
-            graph_name: cfg.effective.graph_name.clone(),
-            optimize: cfg.effective.optimize,
-            optimization_level: cfg.effective.optimization_level.clone(),
-            use_cache: false,
-            engine: compile_engine,
-            engine_version: compile_engine_version.map(str::to_string),
-        };
+        let options = SpecCompileOptions::new()
+            .with_graph_name(cfg.effective.graph_name.clone())
+            .with_optimize(cfg.effective.optimize)
+            .with_optimization_level(cfg.effective.optimization_level.clone())
+            .with_use_cache(false)
+            .with_engine(compile_engine)
+            .with_engine_version(compile_engine_version.map(str::to_string));
         let result = voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &options)
             .map_err(|error| {
             crate::print_warnings(error.warnings(), out);
@@ -1041,24 +1040,18 @@ fn spec_needs_engine_guard(
     if !dialect.is_cypher_family() {
         return false;
     }
-    let base = SpecCompileOptions {
-        graph_name: cfg.effective.graph_name.clone(),
-        optimize: cfg.effective.optimize,
-        optimization_level: cfg.effective.optimization_level.clone(),
-        use_cache: false,
-        engine: None,
-        engine_version: None,
-    };
+    let base = SpecCompileOptions::new()
+        .with_graph_name(cfg.effective.graph_name.clone())
+        .with_optimize(cfg.effective.optimize)
+        .with_optimization_level(cfg.effective.optimization_level.clone())
+        .with_use_cache(false);
     if voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &base).is_err() {
         return false;
     }
     [EngineTarget::Memgraph, EngineTarget::FalkorDb]
         .into_iter()
         .any(|engine| {
-            let guarded = SpecCompileOptions {
-                engine: Some(engine),
-                ..base.clone()
-            };
+            let guarded = base.clone().with_engine(Some(engine));
             matches!(
                 voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &guarded),
                 Err(error) if error.code() == voyager_ogm::ErrorCode::UnsupportedFeature
@@ -1215,14 +1208,13 @@ fn validate_spec_for_detected_engine(
         .dialect
         .parse::<voyager_ogm::Dialect>()
         .map_err(|error| usage_error(error.to_string()))?;
-    let options = SpecCompileOptions {
-        graph_name: cfg.effective.graph_name.clone(),
-        optimize: cfg.effective.optimize,
-        optimization_level: cfg.effective.optimization_level.clone(),
-        use_cache: false,
-        engine: Some(engine),
-        engine_version: engine_version.map(str::to_string),
-    };
+    let options = SpecCompileOptions::new()
+        .with_graph_name(cfg.effective.graph_name.clone())
+        .with_optimize(cfg.effective.optimize)
+        .with_optimization_level(cfg.effective.optimization_level.clone())
+        .with_use_cache(false)
+        .with_engine(Some(engine))
+        .with_engine_version(engine_version.map(str::to_string));
     voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &options)
         .map(|_| ())
         .map_err(|error| {
@@ -1307,17 +1299,16 @@ fn parse_compiled_input(text: &str) -> Result<CompiledQuery, Failure> {
         .into_iter()
         .map(|(name, value)| (name, json_to_literal(&value)))
         .collect();
-    Ok(CompiledQuery {
-        statement: payload.statement,
-        parameters,
-        execution_mode: ExecutionMode::Normal,
-        columns: Vec::new(),
-        warnings: payload.warnings,
-        contains_mutation: payload.contains_mutation,
-        contains_destructive_mutation: payload.contains_destructive_mutation,
-        mutation_clause: payload.mutation_clause,
-        destructive_clause: payload.destructive_clause,
-    })
+    let mut compiled = CompiledQuery::new(payload.statement, parameters)
+        .with_warnings(payload.warnings)
+        .with_mutation_info(
+            payload.contains_mutation,
+            payload.contains_destructive_mutation,
+            payload.mutation_clause,
+            payload.destructive_clause,
+        );
+    compiled.execution_mode = ExecutionMode::Normal;
+    Ok(compiled)
 }
 
 #[derive(Deserialize)]
@@ -1445,6 +1436,7 @@ pub(crate) fn governance_target_with_engine(
                 _ => GovernanceTarget::CypherBoltAmbiguous,
             }
         }
+        _ => GovernanceTarget::Unknown,
     }
 }
 
@@ -1468,6 +1460,7 @@ pub(crate) fn read_only_server_enforced(
             GovernanceTarget::CypherBoltAmbiguous => true,
             _ => true,
         },
+        _ => true,
     }
 }
 
@@ -2384,7 +2377,7 @@ pub(crate) fn parse_engine_target(command: &str, raw: &str) -> Result<EngineTarg
         Failure::new(
             voyager_ogm::ErrorCode::InvalidInput,
             format!(
-                "unknown engine '{raw}'; choose from: postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb"
+                "unknown engine '{raw}'; choose from: postgres_pgq, duck_pgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb"
             ),
         )
         .with_command(command)
@@ -2633,7 +2626,7 @@ async fn explain_plan_inner(
             }
             Ok(ExplainResult { plan, server_info })
         }
-        voyager_drivers::DatabaseProtocol::DuckDb => Err(Failure::new(
+        voyager_drivers::DatabaseProtocol::DuckDb | _ => Err(Failure::new(
             voyager_ogm::ErrorCode::UnsupportedFeature,
             "DuckDB is embedded and is not reachable over a network URI",
         )
@@ -2763,12 +2756,10 @@ async fn connect_plan_connection(
 ) -> Result<Box<dyn AsyncConnection>, Failure> {
     voyager_drivers::connect_any_with_options(
         &connection.parsed.raw,
-        ConnectOptions {
-            age: connection_uses_age(connection),
-            database: connect_database(connection),
-            read_only: connection.read_only,
-            ..ConnectOptions::default()
-        },
+        ConnectOptions::new()
+            .with_age(connection_uses_age(connection))
+            .with_database(connect_database(connection))
+            .with_read_only(connection.read_only),
     )
     .await
     .map_err(|error| net_failure("explain", error))
@@ -3269,11 +3260,11 @@ mod tests {
     fn text_error_caret_points_at_the_reported_position() {
         let details = voyager_drivers::DatabaseErrorDetails::new("syntax error")
             .with_statement("MATCH (n) RETRUN n")
-            .with_position(voyager_drivers::NotificationPosition {
-                offset: Some(10),
-                line: None,
-                column: None,
-            });
+            .with_position(voyager_drivers::NotificationPosition::new(
+                Some(10),
+                None,
+                None,
+            ));
         let rendered = render_statement_position("MATCH (n) RETRUN n", &details);
         assert_eq!(rendered, "  1 | MATCH (n) RETRUN n\n    |           ^");
     }
@@ -3318,14 +3309,13 @@ mod tests {
     fn connection_from_config(text: &str) -> ResolvedConnection {
         let dir = test_temp_dir();
         fs::write(dir.join("voyager.toml"), text).expect("config");
-        let cfg =
-            voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-                start_dir: Some(dir.clone()),
-                profile: Some("p".to_string()),
-                ignore_process_env: true,
-                ..voyager_ogm::config::ConfigLoadOptions::default()
-            })
-            .expect("load config");
+        let cfg = voyager_ogm::config::load_project_config(
+            &voyager_ogm::config::ConfigLoadOptions::new()
+                .with_start_dir(Some(dir.clone()))
+                .with_profile(Some("p".to_string()))
+                .with_ignore_process_env(true),
+        )
+        .expect("load config");
         let _ = fs::remove_dir_all(&dir);
         let read_only = cfg.effective.read_only;
         let uri = cfg.effective.uri.as_deref().unwrap_or("bolt://localhost");
@@ -3704,14 +3694,12 @@ mod tests {
             "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"cypher\"\n",
         );
         assert!(!explicit_falkordb_dialect(&cypher));
-        assert!(is_falkordb_server_info(&ServerInfo {
-            product: Some("FalkorDB".to_string()),
-            ..Default::default()
-        }));
-        assert!(!is_falkordb_server_info(&ServerInfo {
-            product: Some("Neo4j".to_string()),
-            ..Default::default()
-        }));
+        assert!(is_falkordb_server_info(
+            &ServerInfo::new().with_product("FalkorDB")
+        ));
+        assert!(!is_falkordb_server_info(
+            &ServerInfo::new().with_product("Neo4j")
+        ));
     }
 
     #[test]
@@ -3723,12 +3711,10 @@ mod tests {
         let redis = connection_from_config(
             "[profiles.p]\nuri = \"redis://localhost\"\ndialect = \"falkordb\"\n",
         );
-        let falkor_info = ServerInfo {
-            product: Some("FalkorDB".to_string()),
-            version: Some("8.10.2".to_string()),
-            module_version: Some("6.0.4".to_string()),
-            ..Default::default()
-        };
+        let falkor_info = ServerInfo::new()
+            .with_product("FalkorDB")
+            .with_version("8.10.2")
+            .with_module_version("6.0.4");
         assert_eq!(
             resolve_post_connect_spec_engine(
                 "exec",
@@ -3756,10 +3742,7 @@ mod tests {
         let bolt = connection_from_config(
             "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"falkordb\"\n",
         );
-        let unknown_version = ServerInfo {
-            product: Some("FalkorDB".to_string()),
-            ..Default::default()
-        };
+        let unknown_version = ServerInfo::new().with_product("FalkorDB");
         assert_eq!(
             resolve_post_connect_spec_engine(
                 "exec",
@@ -3772,11 +3755,9 @@ mod tests {
             .expect("explicit falkordb on bolt"),
             Some((EngineTarget::FalkorDb, None))
         );
-        let neo4j_info = ServerInfo {
-            product: Some("Neo4j".to_string()),
-            version: Some("5.26.0".to_string()),
-            ..Default::default()
-        };
+        let neo4j_info = ServerInfo::new()
+            .with_product("Neo4j")
+            .with_version("5.26.0");
         assert_eq!(
             resolve_post_connect_spec_engine(
                 "exec",
@@ -4712,26 +4693,17 @@ mod tests {
 
     #[test]
     fn exec_engine_label_uses_the_stream_server_product() {
-        let falkordb = ServerInfo {
-            product: Some("FalkorDB".to_string()),
-            ..Default::default()
-        };
+        let falkordb = ServerInfo::new().with_product("FalkorDB");
         assert_eq!(
             engine_product(DatabaseProtocol::Bolt, false, Some(&falkordb)),
             "falkordb"
         );
-        let neo4j = ServerInfo {
-            product: Some("Neo4j".to_string()),
-            ..Default::default()
-        };
+        let neo4j = ServerInfo::new().with_product("Neo4j");
         assert_eq!(
             engine_product(DatabaseProtocol::Bolt, false, Some(&neo4j)),
             "neo4j"
         );
-        let unknown = ServerInfo {
-            product: Some("SomeDB".to_string()),
-            ..Default::default()
-        };
+        let unknown = ServerInfo::new().with_product("SomeDB");
         assert_eq!(
             engine_product(DatabaseProtocol::Bolt, false, Some(&unknown)),
             "neo4j"

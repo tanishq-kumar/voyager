@@ -3,6 +3,7 @@
 
 /// One diagnostic entry registered in `spec/diagnostics/registry.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DiagnosticEntry {
     /// Stable screaming-snake-case diagnostic code.
     pub code: &'static str,

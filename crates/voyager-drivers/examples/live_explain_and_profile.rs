@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Live Neo4j Connection & Execution
     // -----------------------------------------------------------------------
     println!("--- 1. Live Neo4j (Port 7687) ---");
-    let neo4j_cfg = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let neo4j_cfg = ConnectionConfig::try_from_uri(NEO4J_URI)?.with_auth(NEO4J_USER, NEO4J_PASS);
 
     match BoltConnection::connect(&neo4j_cfg).await {
         Ok(mut conn) => {
@@ -161,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Live Memgraph Connection & Execution
     // -----------------------------------------------------------------------
     println!("\n--- 2. Live Memgraph (Port 7688) ---");
-    let memgraph_cfg = ConnectionConfig::from_uri(MEMGRAPH_URI);
+    let memgraph_cfg = ConnectionConfig::try_from_uri(MEMGRAPH_URI)?;
 
     match BoltConnection::connect(&memgraph_cfg).await {
         Ok(mut conn) => {

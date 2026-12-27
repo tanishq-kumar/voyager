@@ -45,6 +45,7 @@ pub const DEFAULT_CONFIG_SAMPLE_SIZE: usize = 1000;
 /// Raw TOML layer for `[project]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawProjectSection {
     /// Optional project name.
     pub name: Option<String>,
@@ -57,6 +58,7 @@ pub struct RawProjectSection {
 /// Raw TOML layer for `[migrations]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawMigrationsSection {
     /// Migrations directory path (relative to project root when relative).
     #[serde(alias = "dir")]
@@ -72,6 +74,7 @@ pub struct RawMigrationsSection {
 /// Raw TOML layer for `[defaults]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawDefaultsSection {
     /// Default query dialect (`cypher`, `cypher_25`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`).
     pub dialect: Option<String>,
@@ -90,6 +93,7 @@ pub struct RawDefaultsSection {
 /// Raw TOML layer for `[ui]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawUiSection {
     /// Enable colored terminal output (overridden to `false` by `NO_COLOR`).
     pub color: Option<bool>,
@@ -100,6 +104,7 @@ pub struct RawUiSection {
 /// Raw TOML layer for `[shell]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawShellSection {
     /// Refresh schema autocomplete after schema-changing statements.
     pub auto_refresh: Option<bool>,
@@ -110,6 +115,7 @@ pub struct RawShellSection {
 /// Raw TOML layer for `[codegen]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawCodegenSection {
     /// Output directory for generated artifacts.
     pub output_dir: Option<PathBuf>,
@@ -122,6 +128,7 @@ pub struct RawCodegenSection {
 /// Raw TOML layer for `[profiles.<name>]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawProfileSection {
     /// Connection URI.
     pub uri: Option<String>,
@@ -188,6 +195,7 @@ impl RawProfileSection {
 /// Raw TOML configuration file structure.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawVoyagerConfig {
     /// `[project]` section.
     pub project: Option<RawProjectSection>,
@@ -208,6 +216,7 @@ pub struct RawVoyagerConfig {
 
 /// Resolved `[project]` settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ProjectSection {
     /// Optional project name.
     pub name: Option<String>,
@@ -221,6 +230,7 @@ pub struct ProjectSection {
 
 /// Resolved `[migrations]` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MigrationsSection {
     /// Resolved migrations directory path.
     pub directory: PathBuf,
@@ -245,6 +255,7 @@ impl Default for MigrationsSection {
 
 /// Resolved `[defaults]` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DefaultsSection {
     /// Default query dialect.
     pub dialect: String,
@@ -275,6 +286,7 @@ impl Default for DefaultsSection {
 
 /// Resolved `[ui]` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UiSection {
     /// Whether terminal color output is enabled.
     pub color: bool,
@@ -293,6 +305,7 @@ impl Default for UiSection {
 
 /// Resolved `[shell]` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ShellSection {
     /// Refresh schema autocomplete after schema-changing statements.
     pub auto_refresh: bool,
@@ -311,6 +324,7 @@ impl Default for ShellSection {
 
 /// Resolved `[codegen]` settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CodegenSection {
     /// Resolved codegen output directory.
     pub output_dir: Option<PathBuf>,
@@ -322,6 +336,7 @@ pub struct CodegenSection {
 
 /// Resolved connection profile (`[profiles.<name>]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ProfileConfig {
     /// Connection URI.
     pub uri: Option<String>,
@@ -390,6 +405,7 @@ impl ProfileConfig {
 
 /// Discovered configuration file paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ConfigSources {
     /// User configuration file (`~/.config/voyager/config.toml`), if present.
     pub user_config: Option<PathBuf>,
@@ -403,6 +419,7 @@ pub struct ConfigSources {
 
 /// Effective resolved connection and execution settings across all precedence layers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EffectiveSettings {
     /// Selected active profile name, if any.
     pub profile: Option<String>,
@@ -446,6 +463,7 @@ pub struct EffectiveSettings {
 
 /// Fully resolved project configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ResolvedVoyagerConfig {
     /// Root directory of the discovered project config (or local config), if any.
     pub project_root: Option<PathBuf>,
@@ -551,6 +569,7 @@ impl ResolvedVoyagerConfig {
 
 /// Options controlling configuration discovery, env-file loading, and CLI overrides.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ConfigLoadOptions {
     /// Starting directory (or file inside it) for upward project discovery; defaults to `cwd`.
     pub start_dir: Option<PathBuf>,
@@ -600,8 +619,154 @@ pub struct ConfigLoadOptions {
     pub allow_unsupported: Option<bool>,
 }
 
+impl ConfigLoadOptions {
+    /// Creates default configuration discovery options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the starting directory for upward project discovery.
+    pub fn with_start_dir(mut self, start_dir: Option<PathBuf>) -> Self {
+        self.start_dir = start_dir;
+        self
+    }
+
+    /// Sets an explicit user config path.
+    pub fn with_user_config_path(mut self, path: Option<PathBuf>) -> Self {
+        self.user_config_path = path;
+        self
+    }
+
+    /// Sets an explicit trust store path.
+    pub fn with_trust_file_path(mut self, path: Option<PathBuf>) -> Self {
+        self.trust_file_path = path;
+        self
+    }
+
+    /// Sets an explicit `--env-file` path.
+    pub fn with_env_file(mut self, env_file: Option<PathBuf>) -> Self {
+        self.env_file = env_file;
+        self
+    }
+
+    /// Sets extra environment variable overrides checked before process env.
+    pub fn with_env_overrides(mut self, env_overrides: BTreeMap<String, String>) -> Self {
+        self.env_overrides = env_overrides;
+        self
+    }
+
+    /// Ignores ambient process environment variables when set.
+    pub fn with_ignore_process_env(mut self, ignore: bool) -> Self {
+        self.ignore_process_env = ignore;
+        self
+    }
+
+    /// Allows inspecting untrusted committed `password_env` names.
+    pub fn with_allow_untrusted_committed_env(mut self, allow: bool) -> Self {
+        self.allow_untrusted_committed_env = allow;
+        self
+    }
+
+    /// Allows inspecting out-of-root committed paths.
+    pub fn with_allow_outside_committed_paths(mut self, allow: bool) -> Self {
+        self.allow_outside_committed_paths = allow;
+        self
+    }
+
+    /// Sets an explicit `--dir` override for `[migrations] directory`.
+    pub fn with_migrations_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.migrations_dir = dir;
+        self
+    }
+
+    /// Sets an explicit override for `[migrations] sum_file`.
+    pub fn with_sum_file(mut self, sum_file: Option<PathBuf>) -> Self {
+        self.sum_file = sum_file;
+        self
+    }
+
+    /// Sets the CLI `--profile` override.
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Sets the CLI `--uri` override.
+    pub fn with_uri(mut self, uri: Option<String>) -> Self {
+        self.uri = uri;
+        self
+    }
+
+    /// Sets the CLI `--dialect` override.
+    pub fn with_dialect(mut self, dialect: Option<String>) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// Sets the CLI `--optimize` / `--no-optimize` override.
+    pub fn with_optimize(mut self, optimize: Option<bool>) -> Self {
+        self.optimize = optimize;
+        self
+    }
+
+    /// Sets the CLI `--optimization-level` override.
+    pub fn with_optimization_level(mut self, level: Option<String>) -> Self {
+        self.optimization_level = level;
+        self
+    }
+
+    /// Sets the CLI `--username` override.
+    pub fn with_username(mut self, username: Option<String>) -> Self {
+        self.username = username;
+        self
+    }
+
+    /// Sets the CLI `--password-env` override.
+    pub fn with_password_env(mut self, password_env: Option<String>) -> Self {
+        self.password_env = password_env;
+        self
+    }
+
+    /// Sets the CLI `--graph-name` override.
+    pub fn with_graph_name(mut self, graph_name: Option<String>) -> Self {
+        self.graph_name = graph_name;
+        self
+    }
+
+    /// Sets the CLI `--database` override.
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+
+    /// Sets the CLI `--read-only` / `--no-read-only` override.
+    pub fn with_read_only(mut self, read_only: Option<bool>) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Sets the CLI `--protected` / `--no-protected` override.
+    pub fn with_protected(mut self, protected: Option<bool>) -> Self {
+        self.protected = protected;
+        self
+    }
+
+    /// Sets the CLI `--allow-destructive` / `--no-allow-destructive` override.
+    pub fn with_allow_destructive(mut self, allow: Option<bool>) -> Self {
+        self.allow_destructive = allow;
+        self
+    }
+
+    /// Sets the CLI `--allow-unsupported` / `--no-allow-unsupported` override.
+    pub fn with_allow_unsupported(mut self, allow: Option<bool>) -> Self {
+        self.allow_unsupported = allow;
+        self
+    }
+}
+
 /// Entry stored in `~/.config/voyager/trusted.toml` for `[project] schema_command`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TrustedCommandEntry {
     /// Canonical project root directory path.
     pub project_root: String,
@@ -624,6 +789,7 @@ pub struct TrustedCommandEntry {
 
 /// One committed `password_env` approval bound to a profile and its URI scheme/host/port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TrustedEnvBinding {
     /// Profile name (`[profiles.<name>]`).
     pub profile: String,
@@ -3646,6 +3812,7 @@ fn execute_schema_command_with_timeout(
 
 /// Options for generating initial project configuration via `voyager init`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct InitProjectOptions {
     /// Target project directory.
     pub dir: PathBuf,
@@ -3659,6 +3826,46 @@ pub struct InitProjectOptions {
     pub dialect: String,
     /// Default migrations directory (defaults to `"migrations"`).
     pub migrations_dir: String,
+}
+
+impl InitProjectOptions {
+    /// Creates initialization options targeting `dir` with default settings.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Configures whether to write `[tool.voyager]` into `pyproject.toml`.
+    pub fn with_pyproject(mut self, pyproject: bool) -> Self {
+        self.pyproject = pyproject;
+        self
+    }
+
+    /// Configures whether to overwrite an existing config file.
+    pub fn with_force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    /// Sets an explicit project name.
+    pub fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Sets the default query dialect.
+    pub fn with_dialect(mut self, dialect: impl Into<String>) -> Self {
+        self.dialect = dialect.into();
+        self
+    }
+
+    /// Sets the default migrations directory name.
+    pub fn with_migrations_dir(mut self, migrations_dir: impl Into<String>) -> Self {
+        self.migrations_dir = migrations_dir.into();
+        self
+    }
 }
 
 impl Default for InitProjectOptions {

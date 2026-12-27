@@ -2677,12 +2677,7 @@ fn relationship_spec_endpoint(
     } else {
         LiteralValue::Null
     };
-    Ok(RelationshipEndpoint {
-        variable,
-        labels,
-        key,
-        key_value,
-    })
+    Ok(RelationshipEndpoint::new(variable, labels, key, key_value))
 }
 
 fn relationship_spec_properties(dict: &Bound<'_, PyDict>) -> PyResult<Vec<(String, LiteralValue)>> {
@@ -3053,6 +3048,9 @@ fn literal_to_py<'py>(lit: &LiteralValue, py: Python<'py>) -> PyResult<Bound<'py
             }
             Ok(dict.into_any())
         }
+        _ => Err(PyValueError::new_err(format!(
+            "Unsupported LiteralValue variant: {lit:?}"
+        ))),
     }
 }
 
@@ -3096,6 +3094,9 @@ fn spec_value_to_py<'py>(py: Python<'py>, value: &SpecValue) -> PyResult<Bound<'
             }
             Ok(dict.into_any())
         }
+        _ => Err(PyValueError::new_err(format!(
+            "Unsupported SpecValue variant: {value:?}"
+        ))),
     }
 }
 
@@ -3904,14 +3905,15 @@ impl PyQueryBuilder {
         let source = relationship_spec_endpoint(spec, "source", true)?;
         let target = relationship_spec_endpoint(spec, "target", false)?;
         let direction = parse_direction(&relationship_spec_string(spec, "direction")?)?;
-        self.inner
-            .navigate_relationship(&RelationshipNavigationSpec {
+        self.inner.navigate_relationship(
+            &RelationshipNavigationSpec::new(
                 source,
                 target,
-                rel_type: relationship_spec_string(spec, "rel_type")?,
+                relationship_spec_string(spec, "rel_type")?,
                 direction,
-                rel_variable: relationship_spec_optional_string(spec, "rel_variable")?,
-            });
+            )
+            .with_rel_variable(relationship_spec_optional_string(spec, "rel_variable")?),
+        );
         self.take_builder_error()
     }
 
@@ -3920,13 +3922,15 @@ impl PyQueryBuilder {
         let target = relationship_spec_endpoint(spec, "target", true)?;
         let direction = parse_direction(&relationship_spec_string(spec, "direction")?)?;
         self.inner
-            .connect_relationship(&RelationshipConnectSpec {
-                source,
-                target,
-                rel_type: relationship_spec_string(spec, "rel_type")?,
-                direction,
-                properties: relationship_spec_properties(spec)?,
-            })
+            .connect_relationship(
+                &RelationshipConnectSpec::new(
+                    source,
+                    target,
+                    relationship_spec_string(spec, "rel_type")?,
+                    direction,
+                )
+                .with_properties(relationship_spec_properties(spec)?),
+            )
             .map_err(errors::core_err_to_py)?;
         Ok(())
     }
@@ -3936,13 +3940,13 @@ impl PyQueryBuilder {
         let target = relationship_spec_endpoint(spec, "target", true)?;
         let direction = parse_direction(&relationship_spec_string(spec, "direction")?)?;
         self.inner
-            .disconnect_relationship(&RelationshipDisconnectSpec {
+            .disconnect_relationship(&RelationshipDisconnectSpec::new(
                 source,
                 target,
-                rel_type: relationship_spec_string(spec, "rel_type")?,
+                relationship_spec_string(spec, "rel_type")?,
                 direction,
-                rel_variable: relationship_spec_string(spec, "rel_variable")?,
-            })
+                relationship_spec_string(spec, "rel_variable")?,
+            ))
             .map_err(errors::core_err_to_py)?;
         Ok(())
     }
@@ -3951,19 +3955,24 @@ impl PyQueryBuilder {
         let source = relationship_spec_endpoint(spec, "source", true)?;
         let target = relationship_spec_endpoint(spec, "target", false)?;
         let direction = parse_direction(&relationship_spec_string(spec, "direction")?)?;
+        let rel_type = relationship_spec_string(spec, "rel_type")?;
+        let batch_spec = match relationship_spec_optional_string(spec, "rel_variable")? {
+            Some(rel_var) => {
+                RelationshipBatchSpec::new_disconnect(source, target, rel_type, direction, rel_var)
+            }
+            None => RelationshipBatchSpec::new_connect(source, target, rel_type, direction),
+        }
+        .with_properties(relationship_spec_properties(spec)?)
+        .with_batch_param(
+            relationship_spec_optional_string(spec, "batch_param")?
+                .unwrap_or_else(|| "targets".to_string()),
+        )
+        .with_row_alias(
+            relationship_spec_optional_string(spec, "row_alias")?
+                .unwrap_or_else(|| "target_key".to_string()),
+        );
         self.inner
-            .relationship_batch(&RelationshipBatchSpec {
-                source,
-                target,
-                rel_type: relationship_spec_string(spec, "rel_type")?,
-                direction,
-                rel_variable: relationship_spec_optional_string(spec, "rel_variable")?,
-                properties: relationship_spec_properties(spec)?,
-                batch_param: relationship_spec_optional_string(spec, "batch_param")?
-                    .unwrap_or_else(|| "targets".to_string()),
-                row_alias: relationship_spec_optional_string(spec, "row_alias")?
-                    .unwrap_or_else(|| "target_key".to_string()),
-            })
+            .relationship_batch(&batch_spec)
             .map_err(errors::core_err_to_py)?;
         Ok(())
     }
@@ -4003,26 +4012,29 @@ impl PyQueryBuilder {
             }
         }
         let direction = parse_direction(&selectin_spec_string(spec, "direction")?)?;
-        let parsed = SelectInLoadSpec {
-            source_variable: selectin_spec_string(spec, "source_variable")?,
-            source_labels: selectin_spec_strings(spec, "source_labels")?,
-            source_key: selectin_spec_string(spec, "source_key")?,
-            source_key_alias: selectin_spec_string(spec, "source_key_alias")?,
-            keys_param: selectin_spec_string(spec, "keys_param")?,
-            rel_type: selectin_spec_string(spec, "rel_type")?,
+        let parsed = SelectInLoadSpec::new(
+            selectin_spec_string(spec, "source_variable")?,
+            selectin_spec_strings(spec, "source_labels")?,
+            selectin_spec_string(spec, "source_key")?,
+            selectin_spec_string(spec, "rel_type")?,
             direction,
-            rel_variable: selectin_spec_string(spec, "rel_variable")?,
-            target_variable: selectin_spec_string(spec, "target_variable")?,
-            target_labels: selectin_spec_strings(spec, "target_labels")?,
-            target_columns: selectin_spec_columns(spec, "target_columns", true)?,
-            edge_columns: selectin_spec_columns(spec, "edge_columns", false)?,
-            target_element_id_alias: selectin_spec_optional_string(
-                spec,
-                "target_element_id_alias",
-            )?,
-            target_labels_alias: selectin_spec_optional_string(spec, "target_labels_alias")?,
-            edge_element_id_alias: selectin_spec_optional_string(spec, "edge_element_id_alias")?,
-        };
+            selectin_spec_string(spec, "target_variable")?,
+            selectin_spec_strings(spec, "target_labels")?,
+        )
+        .with_source_key_alias(selectin_spec_string(spec, "source_key_alias")?)
+        .with_keys_param(selectin_spec_string(spec, "keys_param")?)
+        .with_rel_variable(selectin_spec_string(spec, "rel_variable")?)
+        .with_target_columns(selectin_spec_columns(spec, "target_columns", true)?)
+        .with_edge_columns(selectin_spec_columns(spec, "edge_columns", false)?)
+        .with_target_element_id_alias(selectin_spec_optional_string(
+            spec,
+            "target_element_id_alias",
+        )?)
+        .with_target_labels_alias(selectin_spec_optional_string(spec, "target_labels_alias")?)
+        .with_edge_element_id_alias(selectin_spec_optional_string(
+            spec,
+            "edge_element_id_alias",
+        )?);
         self.inner
             .selectin_relationship(&parsed)
             .map_err(errors::core_err_to_py)?;
@@ -4909,14 +4921,13 @@ fn compile_query_from_spec(
         Some(name) => Some(EngineTarget::parse(name, None).map_err(errors::core_err_to_py)?),
         None => None,
     };
-    let options = voyager_ogm::spec::SpecCompileOptions {
-        graph_name,
-        optimize,
-        optimization_level: optimization_level.to_string(),
-        use_cache,
-        engine: parsed_engine,
-        engine_version,
-    };
+    let options = voyager_ogm::spec::SpecCompileOptions::new()
+        .with_graph_name(graph_name)
+        .with_optimize(optimize)
+        .with_optimization_level(optimization_level)
+        .with_use_cache(use_cache)
+        .with_engine(parsed_engine)
+        .with_engine_version(engine_version);
     let result = voyager_ogm::spec::compile(&spec, dialect, &options).map_err(spec_error_to_py)?;
     Python::attach(|py| {
         for warning in &result.warnings {
@@ -5165,19 +5176,12 @@ fn compile_bulk_merge_create_only<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let prop_refs: Vec<&str> = properties.iter().map(|s| s.as_str()).collect();
     let create_only_refs: Vec<&str> = create_only_properties.iter().map(|s| s.as_str()).collect();
-    let compiled =
-        voyager_ogm::bulk::compile_bulk_merge_split(&voyager_ogm::bulk::BulkMergeConfig {
-            label: &label,
-            key_property: &key_property,
-            properties: &prop_refs,
-            create_only_properties: &create_only_refs,
-            extra_labels: &[],
-            batch_param: "batch",
-            row_alias: "row",
-            dialect: &dialect,
-            graph_name: graph_name.as_deref(),
-        })
-        .map_err(errors::core_err_to_py)?;
+    let compiled = voyager_ogm::bulk::compile_bulk_merge_split(
+        &voyager_ogm::bulk::BulkMergeConfig::new(&label, &key_property, &prop_refs, &dialect)
+            .with_create_only_properties(&create_only_refs)
+            .with_graph_name(graph_name.as_deref()),
+    )
+    .map_err(errors::core_err_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("statement", compiled.statement)?;
@@ -5209,19 +5213,13 @@ fn compile_bulk_merge_labels<'py>(
     let prop_refs: Vec<&str> = prop_strings.iter().map(|s| s.as_str()).collect();
     let create_only_refs: Vec<&str> = create_only_properties.iter().map(|s| s.as_str()).collect();
     let extra_label_refs: Vec<&str> = extra_labels.iter().map(String::as_str).collect();
-    let compiled =
-        voyager_ogm::bulk::compile_bulk_merge_split(&voyager_ogm::bulk::BulkMergeConfig {
-            label: &label,
-            key_property: &key_property,
-            properties: &prop_refs,
-            create_only_properties: &create_only_refs,
-            extra_labels: &extra_label_refs,
-            batch_param: "batch",
-            row_alias: "row",
-            dialect: &dialect,
-            graph_name: graph_name.as_deref(),
-        })
-        .map_err(errors::core_err_to_py)?;
+    let compiled = voyager_ogm::bulk::compile_bulk_merge_split(
+        &voyager_ogm::bulk::BulkMergeConfig::new(&label, &key_property, &prop_refs, &dialect)
+            .with_create_only_properties(&create_only_refs)
+            .with_extra_labels(&extra_label_refs)
+            .with_graph_name(graph_name.as_deref()),
+    )
+    .map_err(errors::core_err_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("statement", compiled.statement)?;
@@ -5251,18 +5249,18 @@ fn compile_bulk_create_rel<'py>(
     #[pyo3(from_py_with = extract_query_optional_string)] graph_name: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let prop_refs: Vec<&str> = properties.iter().map(|s| s.as_str()).collect();
-    let config = voyager_ogm::bulk::BulkRelConfig {
-        rel_type: &rel_type,
-        properties: &prop_refs,
-        from_label: &from_label,
-        from_key: &from_key,
-        to_label: &to_label,
-        to_key: &to_key,
-        batch_param: &batch_param,
-        row_alias: &row_alias,
-        dialect: &dialect,
-        graph_name: graph_name.as_deref(),
-    };
+    let config = voyager_ogm::bulk::BulkRelConfig::new(
+        &rel_type,
+        &from_label,
+        &from_key,
+        &to_label,
+        &to_key,
+        &dialect,
+    )
+    .with_properties(&prop_refs)
+    .with_batch_param(&batch_param)
+    .with_row_alias(&row_alias)
+    .with_graph_name(graph_name.as_deref());
     let compiled = voyager_ogm::bulk::compile_bulk_create_rel_with_config(&config)
         .map_err(errors::core_err_to_py)?;
 
@@ -5444,7 +5442,8 @@ fn inspect_native_wire(
                 "values": values,
             })
         }
-        "postgres" | "pg19" | "sql_pgq" | "age" => {
+        "postgres" | "postgres_pgq" | "postgres19" | "postgresql19" | "pg19" | "sql_pgq"
+        | "age" => {
             match voyager_drivers::postgres::prepare_postgres_statement(statement, &converted) {
                 Ok(prepared) => {
                     let values: Vec<serde_json::Value> = prepared
@@ -6102,13 +6101,11 @@ impl NativeClientBuild {
             }
             None => None,
         };
-        let mut pool_config = voyager_drivers::PoolConfig {
-            min_idle: self.min_idle,
-            max_size: self.max_size,
-            test_on_acquire: self.test_on_acquire,
-            test_on_idle_after,
-            ..Default::default()
-        };
+        let mut pool_config = voyager_drivers::PoolConfig::new()
+            .with_min_idle(self.min_idle)
+            .with_max_size(self.max_size)
+            .with_test_on_acquire(self.test_on_acquire)
+            .with_test_on_idle_after(test_on_idle_after);
         if let Some(secs) = self.acquire_timeout {
             if secs.is_finite() && secs >= 0.0 {
                 pool_config.acquire_timeout = std::time::Duration::from_secs_f64(secs);
@@ -6118,11 +6115,9 @@ impl NativeClientBuild {
                 ));
             }
         }
-        let mut connect_options = voyager_drivers::ConnectOptions {
-            age: self.age,
-            read_only: self.read_only,
-            ..Default::default()
-        };
+        let mut connect_options = voyager_drivers::ConnectOptions::new()
+            .with_age(self.age)
+            .with_read_only(self.read_only);
         if let Some(graph_name) = self
             .graph_name
             .as_deref()
@@ -6654,6 +6649,7 @@ fn native_transaction_state_code(state: voyager_drivers::NativeTransactionState)
         voyager_drivers::NativeTransactionState::Failed => TX_STATE_FAILED,
         voyager_drivers::NativeTransactionState::Committed => TX_STATE_COMMITTED,
         voyager_drivers::NativeTransactionState::RolledBack => TX_STATE_ROLLED_BACK,
+        _ => TX_STATE_FAILED,
     }
 }
 
@@ -8690,11 +8686,11 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             };
             indexed = true;
             index_type = Some(IndexType::Vector);
-            vector_config = Some(VectorIndexConfig {
-                dimensions: dims,
-                similarity,
-                index_name: idx_name,
-            });
+            let mut vec_cfg = VectorIndexConfig::new(dims, similarity);
+            if let Some(name) = idx_name {
+                vec_cfg = vec_cfg.with_index_name(name);
+            }
+            vector_config = Some(vec_cfg);
         }
 
         let description = if let Some(d) = dict.get_item("description")? {
@@ -8703,20 +8699,19 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             None
         };
 
-        Ok(FieldDescriptor {
-            name: field_name,
-            field_type,
-            nullable,
-            nullable_explicit,
-            nullable_inferred,
-            primary_key,
-            unique,
-            indexed,
-            index_type,
-            default_value,
-            vector_config,
-            description,
-        })
+        let mut field = FieldDescriptor::new(field_name, field_type)
+            .with_nullable_flags(nullable, nullable_explicit, nullable_inferred)
+            .with_primary_key_flag(primary_key)
+            .with_unique_flag(unique)
+            .with_indexed_and_type(indexed, index_type);
+        field.default_value = default_value;
+        if let Some(cfg) = vector_config {
+            field = field.with_vector_config(cfg);
+        }
+        if let Some(desc) = description {
+            field = field.with_description(desc);
+        }
+        Ok(field)
     } else {
         let field_name = if obj.hasattr("name")? {
             let n = obj.getattr("name")?;
@@ -8872,11 +8867,11 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             };
             indexed = true;
             index_type = Some(IndexType::Vector);
-            vector_config = Some(VectorIndexConfig {
-                dimensions: dims,
-                similarity,
-                index_name: idx_name,
-            });
+            let mut vec_cfg = VectorIndexConfig::new(dims, similarity);
+            if let Some(name) = idx_name {
+                vec_cfg = vec_cfg.with_index_name(name);
+            }
+            vector_config = Some(vec_cfg);
         }
 
         let description = if obj.hasattr("description")? {
@@ -8886,20 +8881,19 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             None
         };
 
-        Ok(FieldDescriptor {
-            name: field_name,
-            field_type,
-            nullable,
-            nullable_explicit,
-            nullable_inferred,
-            primary_key,
-            unique,
-            indexed,
-            index_type,
-            default_value,
-            vector_config,
-            description,
-        })
+        let mut field = FieldDescriptor::new(field_name, field_type)
+            .with_nullable_flags(nullable, nullable_explicit, nullable_inferred)
+            .with_primary_key_flag(primary_key)
+            .with_unique_flag(unique)
+            .with_indexed_and_type(indexed, index_type);
+        field.default_value = default_value;
+        if let Some(cfg) = vector_config {
+            field = field.with_vector_config(cfg);
+        }
+        if let Some(desc) = description {
+            field = field.with_description(desc);
+        }
+        Ok(field)
     }
 }
 
@@ -10826,7 +10820,7 @@ fn resolve_fulltext_search<'py>(
 #[pyo3(signature = (uri, sample_size=voyager_drivers::introspect::DEFAULT_SAMPLE_SIZE))]
 fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyResult<String> {
     let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
-    let options = voyager_drivers::IntrospectOptions { sample_size };
+    let options = voyager_drivers::IntrospectOptions::new().with_sample_size(sample_size);
     let schema = py
         .detach(|| {
             get_tokio_runtime()
@@ -10916,27 +10910,26 @@ fn parse_run_options(
 )> {
     let dir_str = opt_str(map, "direction").unwrap_or_else(|| "upgrade".to_string());
     let direction = parse_migration_direction_py(&dir_str)?;
-    let opts = voyager_drivers::migrations::MigrationRunOptions {
-        migrations_dir: std::path::PathBuf::from(migrations_dir),
-        sum_file: opt_str(map, "sum_file").map(std::path::PathBuf::from),
-        to: opt_str(map, "to"),
-        dry_run: opt_bool(map, "dry_run", false),
-        plan_hash: opt_str(map, "plan_hash"),
-        resume: opt_bool(map, "resume", false),
-        read_only: opt_bool(map, "read_only", false),
-        protected: opt_bool(map, "protected", false),
-        allow_destructive: opt_bool(map, "allow_destructive", false),
-        allow_unsupported: opt_bool(map, "allow_unsupported", false),
-        graph_name: opt_str(map, "graph_name"),
-        database: opt_str(map, "database"),
-        dialect: opt_str(map, "dialect"),
-        lock_ttl_seconds: opt_u64(
+    let opts = voyager_drivers::migrations::MigrationRunOptions::new()
+        .with_migrations_dir(migrations_dir)
+        .with_sum_file(opt_str(map, "sum_file").map(std::path::PathBuf::from))
+        .with_to(opt_str(map, "to"))
+        .with_dry_run(opt_bool(map, "dry_run", false))
+        .with_plan_hash(opt_str(map, "plan_hash"))
+        .with_resume(opt_bool(map, "resume", false))
+        .with_read_only(opt_bool(map, "read_only", false))
+        .with_protected(opt_bool(map, "protected", false))
+        .with_allow_destructive(opt_bool(map, "allow_destructive", false))
+        .with_allow_unsupported(opt_bool(map, "allow_unsupported", false))
+        .with_graph_name(opt_str(map, "graph_name"))
+        .with_database(opt_str(map, "database"))
+        .with_dialect(opt_str(map, "dialect"))
+        .with_lock_ttl_seconds(opt_u64(
             map,
             "lock_ttl_seconds",
             voyager_drivers::migrations::DEFAULT_LOCK_TTL_SECONDS,
-        ),
-        owner_id: opt_str(map, "owner_id"),
-    };
+        ))
+        .with_owner_id(opt_str(map, "owner_id"));
     Ok((direction, opts))
 }
 
@@ -10956,18 +10949,17 @@ fn migrate_status_json(
         None => None,
     };
     let map = parse_options_json(options_json)?;
-    let drift_opts = voyager_drivers::migrations::DriftOptions {
-        sample_size: opt_u64(
+    let drift_opts = voyager_drivers::migrations::DriftOptions::new()
+        .with_sample_size(opt_u64(
             &map,
             "sample_size",
             voyager_drivers::introspect::DEFAULT_SAMPLE_SIZE as u64,
-        ) as usize,
-        label_prefix: opt_str(&map, "label_prefix"),
-        graph_name: opt_str(&map, "graph_name"),
-        database: opt_str(&map, "database"),
-        dialect: opt_str(&map, "dialect"),
-        sum_file: opt_str(&map, "sum_file").map(std::path::PathBuf::from),
-    };
+        ) as usize)
+        .with_label_prefix(opt_str(&map, "label_prefix"))
+        .with_graph_name(opt_str(&map, "graph_name"))
+        .with_database(opt_str(&map, "database"))
+        .with_dialect(opt_str(&map, "dialect"))
+        .with_sum_file(opt_str(&map, "sum_file").map(std::path::PathBuf::from));
     let dir = std::path::PathBuf::from(migrations_dir);
     let st = mig_tracing::with_migration_bridge(py, || {
         py.detach(|| {
@@ -11030,15 +11022,13 @@ fn migrate_plan_offline_json(
     let sum_path = voyager_ogm::migrations::resolve_sum_path(dir, opts.sum_file.as_deref());
     let _ = voyager_ogm::migrations::verify_voyager_sum_at_if_present(&sum_path, &chain)
         .map_err(errors::core_err_to_py)?;
-    let compile_opts = voyager_ogm::migrations::CompileMigrationOptions {
-        graph_name: opts.graph_name,
-        database: opts.database,
-        allow_unsupported: opts.allow_unsupported,
-        read_only: false,
-        protected: opts.protected,
-        allow_destructive: opts.allow_destructive,
-        expected_plan_hash: opt_str(&map, "plan_hash"),
-    };
+    let compile_opts = voyager_ogm::migrations::CompileMigrationOptions::new()
+        .with_graph_name(opts.graph_name)
+        .with_database(opts.database)
+        .with_allow_unsupported(opts.allow_unsupported)
+        .with_protected(opts.protected)
+        .with_allow_destructive(opts.allow_destructive)
+        .with_expected_plan_hash(opt_str(&map, "plan_hash"));
     let plan = mig_tracing::with_migration_bridge(py, || {
         voyager_ogm::migrations::compile_plan(
             &chain,
@@ -11148,13 +11138,11 @@ fn migrate_validate_json(
     if let Some(raw_uri) = uri {
         let parsed = voyager_drivers::ParsedUri::parse(raw_uri).map_err(errors::net_err_to_py)?;
         let dir_owned = dir.to_path_buf();
-        let drift_opts = voyager_drivers::migrations::DriftOptions {
-            graph_name,
-            database,
-            dialect,
-            sum_file: sum_file.map(std::path::PathBuf::from),
-            ..voyager_drivers::migrations::DriftOptions::default()
-        };
+        let drift_opts = voyager_drivers::migrations::DriftOptions::new()
+            .with_graph_name(graph_name)
+            .with_database(database)
+            .with_dialect(dialect)
+            .with_sum_file(sum_file.map(std::path::PathBuf::from));
         let st = mig_tracing::with_migration_bridge(py, || {
             py.detach(|| {
                 get_tokio_runtime().block_on(async move {
@@ -11212,14 +11200,12 @@ fn migrate_drift_json(
     let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
     let declared =
         SchemaDocument::from_json_str(declared_schema_json).map_err(errors::core_err_to_py)?;
-    let opts = voyager_drivers::migrations::DriftOptions {
-        sample_size,
-        label_prefix,
-        graph_name,
-        database: opt_str(&map, "database"),
-        dialect: opt_str(&map, "dialect"),
-        sum_file: None,
-    };
+    let opts = voyager_drivers::migrations::DriftOptions::new()
+        .with_sample_size(sample_size)
+        .with_label_prefix(label_prefix)
+        .with_graph_name(graph_name)
+        .with_database(opt_str(&map, "database"))
+        .with_dialect(opt_str(&map, "dialect"));
     let report = mig_tracing::with_migration_bridge(py, || {
         py.detach(|| {
             get_tokio_runtime().block_on(async move {
@@ -11290,14 +11276,13 @@ fn load_project_config_json(
     env_file: Option<&str>,
     redact: bool,
 ) -> PyResult<String> {
-    let resolved =
-        voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-            start_dir: start_dir.map(std::path::PathBuf::from),
-            profile,
-            env_file: env_file.map(std::path::PathBuf::from),
-            ..voyager_ogm::config::ConfigLoadOptions::default()
-        })
-        .map_err(errors::core_err_to_py)?;
+    let resolved = voyager_ogm::config::load_project_config(
+        &voyager_ogm::config::ConfigLoadOptions::new()
+            .with_start_dir(start_dir.map(std::path::PathBuf::from))
+            .with_profile(profile)
+            .with_env_file(env_file.map(std::path::PathBuf::from)),
+    )
+    .map_err(errors::core_err_to_py)?;
     let output = if redact {
         resolved.redacted(voyager_drivers::redact::redact_uri)
     } else {
@@ -11315,14 +11300,13 @@ fn resolve_project_connection_json(
     env_file: Option<&str>,
     resolve_credentials: bool,
 ) -> PyResult<String> {
-    let resolved =
-        voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-            start_dir: start_dir.map(std::path::PathBuf::from),
-            profile,
-            env_file: env_file.map(std::path::PathBuf::from),
-            ..voyager_ogm::config::ConfigLoadOptions::default()
-        })
-        .map_err(errors::core_err_to_py)?;
+    let resolved = voyager_ogm::config::load_project_config(
+        &voyager_ogm::config::ConfigLoadOptions::new()
+            .with_start_dir(start_dir.map(std::path::PathBuf::from))
+            .with_profile(profile)
+            .with_env_file(env_file.map(std::path::PathBuf::from)),
+    )
+    .map_err(errors::core_err_to_py)?;
     let connection_uri = if resolve_credentials {
         match resolved.effective.uri.as_deref() {
             Some(raw_uri) => {

@@ -317,7 +317,7 @@ pub(super) fn dialect_config_for_raw(dialect: Option<&str>) -> DialectConfig {
             DialectConfig::CYPHER_NEO4J
         }
         Some(EngineTarget::DuckPgq) => DialectConfig::SQL_DUCKDB,
-        Some(EngineTarget::Postgres19 | EngineTarget::Age) | None => DialectConfig::SQL_POSTGRES,
+        Some(EngineTarget::PostgresPgq | EngineTarget::Age) | None => DialectConfig::SQL_POSTGRES,
     }
 }
 

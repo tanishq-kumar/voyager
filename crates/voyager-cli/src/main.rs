@@ -312,7 +312,7 @@ enum Commands {
                       calls inside a read are not inspected, so protected is a guardrail, not a \
                       sandbox.\n\n\
                       --engine <name> selects the engine profile used to compile --spec input for \
-                      engine-specific guards (postgres19, duckpgq, age, neo4j_community, \
+                      engine-specific guards (postgres_pgq, duck_pgq, age, neo4j_community, \
                       neo4j_enterprise, memgraph, falkordb); when omitted on a Bolt or Redis \
                       connection, exec detects the server product and targets Memgraph or \
                       FalkorDB automatically and passes the detected server version. With \
@@ -332,7 +332,7 @@ enum Commands {
         long_about = "Print a query plan with EXPLAIN or PROFILE\n\n\
                       Accepts the same input modes and connection flags as exec. Neo4j and Memgraph \
                       use EXPLAIN, and --analyze uses PROFILE. PostgreSQL, Apache AGE and PostgreSQL \
-                      19 use EXPLAIN (FORMAT JSON), and --analyze uses EXPLAIN (ANALYZE, FORMAT JSON). \
+                      SQL/PGQ use EXPLAIN (FORMAT JSON), and --analyze uses EXPLAIN (ANALYZE, FORMAT JSON). \
                       Because ANALYZE executes the statement it fails closed: a raw statement on a \
                       protected profile is refused unless --allow-destructive is given, a read-only \
                       FalkorDB profile over Redis refuses raw --analyze (GRAPH.PROFILE has no read-only \
@@ -528,7 +528,7 @@ enum Commands {
         #[arg(long)]
         graph_name: Option<String>,
 
-        /// Target engine profile for engine-specific compile guards (postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb)
+        /// Target engine profile for engine-specific compile guards (postgres_pgq, duck_pgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb)
         #[arg(long, value_name = "ENGINE")]
         engine: Option<String>,
 
@@ -719,10 +719,9 @@ fn validate_env_file(env_file: Option<&PathBuf>) -> Result<(), Failure> {
 }
 
 fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, Option<bool>) {
-    resolve_ui_settings_with(voyager_ogm::config::ConfigLoadOptions {
-        env_file: env_file.cloned(),
-        ..voyager_ogm::config::ConfigLoadOptions::default()
-    })
+    resolve_ui_settings_with(
+        voyager_ogm::config::ConfigLoadOptions::new().with_env_file(env_file.cloned()),
+    )
 }
 
 fn resolve_ui_settings_with(
@@ -1285,12 +1284,12 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
         exec_cmd::validate_engine_version_arg("compile", version)?;
     }
     let cli_single_or_multi = req.dialect.clone();
-    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-        env_file: req.env_file,
-        optimize: req.optimize_flag,
-        optimization_level: req.optimization_level.clone(),
-        ..voyager_ogm::config::ConfigLoadOptions::default()
-    })
+    let cfg = voyager_ogm::config::load_project_config(
+        &voyager_ogm::config::ConfigLoadOptions::new()
+            .with_env_file(req.env_file)
+            .with_optimize(req.optimize_flag)
+            .with_optimization_level(req.optimization_level.clone()),
+    )
     .map_err(|err| config_cmd::map_config_err("compile", err))?;
     for warning in &cfg.warnings {
         out.warn(warning);
@@ -1318,13 +1317,11 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
 
     let (text, _) = read_optional_input(req.input.as_deref(), out.settings().stdin_tty)?;
     let parsed = parse_spec_input(&text)?;
-    let options = SpecCompileOptions {
-        graph_name,
-        optimize,
-        optimization_level,
-        use_cache: !explain_optimizations,
-        ..SpecCompileOptions::default()
-    };
+    let options = SpecCompileOptions::new()
+        .with_graph_name(graph_name)
+        .with_optimize(optimize)
+        .with_optimization_level(optimization_level)
+        .with_use_cache(!explain_optimizations);
 
     if dialects.len() == 1 {
         let parsed_dialect = dialects[0].clone();
@@ -1509,14 +1506,13 @@ fn compile_spec_value_with_engine(
     ),
     voyager_ogm::spec::SpecError,
 > {
-    let options = SpecCompileOptions {
-        graph_name,
-        optimize,
-        optimization_level: optimization_level.to_string(),
-        use_cache: false,
-        engine: Some(engine.engine),
-        engine_version: engine.version.map(str::to_string),
-    };
+    let options = SpecCompileOptions::new()
+        .with_graph_name(graph_name)
+        .with_optimize(optimize)
+        .with_optimization_level(optimization_level)
+        .with_use_cache(false)
+        .with_engine(Some(engine.engine))
+        .with_engine_version(engine.version.map(str::to_string));
     let dialect_name = dialect.canonical_name();
     if collect_report {
         compile_with_report(spec, dialect_name, &options)
@@ -1907,9 +1903,8 @@ async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<()
         env_file,
     } = req;
     let target = connection::resolve_connection("introspect", &connection, env_file, out)?;
-    let options = IntrospectOptions {
-        sample_size: sample_size.unwrap_or(target.cfg.defaults.sample_size),
-    };
+    let options = IntrospectOptions::new()
+        .with_sample_size(sample_size.unwrap_or(target.cfg.defaults.sample_size));
     let schema = {
         let _spin = out.spinner("Introspecting database schema...");
         exec_cmd::run_with_cancel("introspect", async {
@@ -2166,6 +2161,11 @@ async fn probe_connection(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
                 "DuckDB is embedded and was not opened by the CLI; DuckPGQ property-graph DDL (CREATE, ALTER and DROP PROPERTY GRAPH) is not transactional and ROLLBACK does not undo it. Voyager runs a single property-graph DDL statement with no bound parameters unprepared, does not guarantee unprepared execution for multi-statement strings, and refuses graph names containing quote characters.",
             )],
         }),
+        _ => Err(Failure::new(
+            voyager_ogm::ErrorCode::UnsupportedFeature,
+            format!("unsupported protocol {}", parsed.protocol),
+        )
+        .with_command("doctor")),
     }
 }
 
@@ -2189,7 +2189,8 @@ fn missing_feature(parsed: &ParsedUri) -> Failure {
 async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::{BoltConnection, ConnectionConfig};
 
-    let mut config = ConnectionConfig::from_uri(parsed.raw.clone());
+    let mut config = ConnectionConfig::try_from_uri(parsed.raw.clone())
+        .map_err(|error| Failure::new(error.code(), error.to_string()).with_command("doctor"))?;
     config.auth = parsed.auth.clone();
     config.database = parsed.database.clone();
     config.tls = parsed.tls;
@@ -2274,6 +2275,7 @@ async fn build_generic_probe_report(
             info.protocol_version.as_deref().unwrap_or("RESP2")
         ),
         DatabaseProtocol::DuckDb => "DuckDB".to_string(),
+        _ => parsed.protocol.to_string(),
     };
     let server_version = info.agent.or(info.version);
     let module_version = info.module_version;
@@ -2706,97 +2708,92 @@ mod tests {
         builder.add_property_type(EntityKind::Relationship, "KNOWS", "weight", None);
         builder.add_endpoint("KNOWS", Some("Person"), Some("Person"));
         builder.add_endpoint("WORKS_AT", None, Some("Company"));
-        builder.add_constraint(ConstraintEntry {
-            entity: EntityKind::Node,
-            label_or_type: "Person".to_string(),
-            properties: vec!["email".to_string()],
-            kind: ConstraintKind::Unique,
-            property_type: None,
-            name: Some("person_email".to_string()),
-            engine_type: "UNIQUENESS".to_string(),
-            confidence: None,
-        });
-        builder.add_constraint(ConstraintEntry {
-            entity: EntityKind::Node,
-            label_or_type: "Person".to_string(),
-            properties: vec!["age".to_string()],
-            kind: ConstraintKind::Exists,
-            property_type: None,
-            name: Some("person_age_exists".to_string()),
-            engine_type: "EXISTENCE".to_string(),
-            confidence: None,
-        });
-        builder.add_constraint(ConstraintEntry {
-            entity: EntityKind::Node,
-            label_or_type: "Person".to_string(),
-            properties: vec!["name".to_string()],
-            kind: ConstraintKind::Key,
-            property_type: None,
-            name: Some("person_name_key".to_string()),
-            engine_type: "KEY".to_string(),
-            confidence: None,
-        });
-        builder.add_constraint(ConstraintEntry {
-            entity: EntityKind::Relationship,
-            label_or_type: "KNOWS".to_string(),
-            properties: vec!["since".to_string()],
-            kind: ConstraintKind::Type,
-            property_type: Some("INTEGER".to_string()),
-            name: None,
-            engine_type: "TYPE".to_string(),
-            confidence: None,
-        });
-        builder.add_index(IndexEntry {
-            entity: EntityKind::Node,
-            labels_or_types: vec!["Person".to_string()],
-            properties: vec!["name".to_string()],
-            index_type: "BTREE".to_string(),
-            name: Some("person_name".to_string()),
-            owning_constraint: None,
-            engine_type: "BTREE".to_string(),
-            options: None,
-            confidence: None,
-        });
-        builder.add_index(IndexEntry {
-            entity: EntityKind::Node,
-            labels_or_types: vec!["Person".to_string()],
-            properties: vec!["email".to_string()],
-            index_type: "BTREE".to_string(),
-            name: Some("person_email_idx".to_string()),
-            owning_constraint: Some("person_email".to_string()),
-            engine_type: "BTREE".to_string(),
-            options: None,
-            confidence: None,
-        });
-        builder.add_index(IndexEntry {
-            entity: EntityKind::Relationship,
-            labels_or_types: vec!["KNOWS".to_string()],
-            properties: vec!["since".to_string()],
-            index_type: "BTREE".to_string(),
-            name: Some("knows_since".to_string()),
-            owning_constraint: None,
-            engine_type: "BTREE".to_string(),
-            options: None,
-            confidence: None,
-        });
-        builder.add_index(IndexEntry {
-            entity: EntityKind::Node,
-            labels_or_types: Vec::new(),
-            properties: vec!["any".to_string()],
-            index_type: "FULLTEXT".to_string(),
-            name: None,
-            owning_constraint: None,
-            engine_type: "FULLTEXT".to_string(),
-            options: None,
-            confidence: None,
-        });
-        let schema = builder.finish(SourceInfo {
-            engine: "neo4j".to_string(),
-            server_version: Some("5.26.0".to_string()),
-            edition: Some("community".to_string()),
-            database: Some("neo4j".to_string()),
-            sample_size: 1000,
-        });
+        builder.add_constraint(
+            ConstraintEntry::new(
+                EntityKind::Node,
+                "Person",
+                vec!["email".to_string()],
+                ConstraintKind::Unique,
+            )
+            .with_engine_type("UNIQUENESS")
+            .with_name(Some("person_email".to_string())),
+        );
+        builder.add_constraint(
+            ConstraintEntry::new(
+                EntityKind::Node,
+                "Person",
+                vec!["age".to_string()],
+                ConstraintKind::Exists,
+            )
+            .with_engine_type("EXISTENCE")
+            .with_name(Some("person_age_exists".to_string())),
+        );
+        builder.add_constraint(
+            ConstraintEntry::new(
+                EntityKind::Node,
+                "Person",
+                vec!["name".to_string()],
+                ConstraintKind::Key,
+            )
+            .with_engine_type("KEY")
+            .with_name(Some("person_name_key".to_string())),
+        );
+        builder.add_constraint(
+            ConstraintEntry::new(
+                EntityKind::Relationship,
+                "KNOWS",
+                vec!["since".to_string()],
+                ConstraintKind::Type,
+            )
+            .with_engine_type("TYPE")
+            .with_property_type(Some("INTEGER".to_string())),
+        );
+        builder.add_index(
+            IndexEntry::new(
+                EntityKind::Node,
+                vec!["Person".to_string()],
+                vec!["name".to_string()],
+                "BTREE",
+            )
+            .with_engine_type("BTREE")
+            .with_name(Some("person_name".to_string())),
+        );
+        builder.add_index(
+            IndexEntry::new(
+                EntityKind::Node,
+                vec!["Person".to_string()],
+                vec!["email".to_string()],
+                "BTREE",
+            )
+            .with_engine_type("BTREE")
+            .with_name(Some("person_email_idx".to_string()))
+            .with_owning_constraint(Some("person_email".to_string())),
+        );
+        builder.add_index(
+            IndexEntry::new(
+                EntityKind::Relationship,
+                vec!["KNOWS".to_string()],
+                vec!["since".to_string()],
+                "BTREE",
+            )
+            .with_engine_type("BTREE")
+            .with_name(Some("knows_since".to_string())),
+        );
+        builder.add_index(
+            IndexEntry::new(
+                EntityKind::Node,
+                Vec::new(),
+                vec!["any".to_string()],
+                "FULLTEXT",
+            )
+            .with_engine_type("FULLTEXT"),
+        );
+        let schema = builder.finish(
+            SourceInfo::new("neo4j", 1000)
+                .with_server_version(Some("5.26.0".to_string()))
+                .with_edition(Some("community".to_string()))
+                .with_database(Some("neo4j".to_string())),
+        );
         let expected = "engine: neo4j 5.26.0 (community)\ndatabase: neo4j\nsample size: 1000\nconfidence: sampled\n\nnodes (1):\n  Person\n    age: INTEGER, not null\n    email: STRING, unique\n    name: STRING, primary key, unique, not null, indexed BTREE\n    note: ?\n\nrelationships (2):\n  KNOWS  (:Person)-[:KNOWS]->(:Person)\n    since: INTEGER, indexed BTREE\n    weight: ?\n  WORKS_AT  ()-[:WORKS_AT]->(:Company)\n\nconstraints (4):\n  exists node Person(age) [person_age_exists]\n  unique node Person(email) [person_email]\n  key node Person(name) [person_name_key]\n  type relationship KNOWS(since) :: INTEGER\n\nindexes (4):\n  FULLTEXT node *(any)\n  BTREE node Person(email) [person_email_idx] backs person_email\n  BTREE node Person(name) [person_name]\n  BTREE relationship KNOWS(since) [knows_since]\n";
         assert_eq!(render_schema_text(&schema), expected);
     }
@@ -2809,23 +2806,21 @@ mod tests {
         let mut builder = SchemaBuilder::new();
         builder.add_property_type(EntityKind::Node, "Person", "email", Some("STRING NOT NULL"));
         builder.add_endpoint("KNOWS", Some("Person"), Some("Person"));
-        builder.add_constraint(ConstraintEntry {
-            entity: EntityKind::Node,
-            label_or_type: "Person".to_string(),
-            properties: vec!["email".to_string()],
-            kind: ConstraintKind::Unique,
-            property_type: None,
-            name: Some("person_email".to_string()),
-            engine_type: "UNIQUENESS".to_string(),
-            confidence: None,
-        });
-        let schema = builder.finish(SourceInfo {
-            engine: "neo4j".to_string(),
-            server_version: Some("5.26.0".to_string()),
-            edition: Some("community".to_string()),
-            database: None,
-            sample_size: 1000,
-        });
+        builder.add_constraint(
+            ConstraintEntry::new(
+                EntityKind::Node,
+                "Person",
+                vec!["email".to_string()],
+                ConstraintKind::Unique,
+            )
+            .with_engine_type("UNIQUENESS")
+            .with_name(Some("person_email".to_string())),
+        );
+        let schema = builder.finish(
+            SourceInfo::new("neo4j", 1000)
+                .with_server_version(Some("5.26.0".to_string()))
+                .with_edition(Some("community".to_string())),
+        );
         let text = render_schema_text(&schema);
         assert!(
             text.starts_with("engine: neo4j 5.26.0 (community)\n"),

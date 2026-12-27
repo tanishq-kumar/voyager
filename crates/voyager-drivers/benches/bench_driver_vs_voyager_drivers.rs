@@ -108,7 +108,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Initializing Comparative Benchmark: voyager-drivers vs neo4rs...");
 
     // 1. Setup voyager-drivers pool
-    let voyager_config = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let voyager_config =
+        ConnectionConfig::try_from_uri(NEO4J_URI)?.with_auth(NEO4J_USER, NEO4J_PASS);
     let voyager_factory = Arc::new(LiveBoltFactory {
         config: voyager_config.clone(),
     });

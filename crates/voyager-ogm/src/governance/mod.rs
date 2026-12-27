@@ -88,7 +88,7 @@ impl GovernanceTarget {
         standard_conforming_strings: bool,
     ) -> Self {
         match target {
-            EngineTarget::Postgres19 => Self::PostgresPgq {
+            EngineTarget::PostgresPgq => Self::PostgresPgq {
                 standard_conforming_strings,
             },
             EngineTarget::DuckPgq => Self::DuckPgq,

@@ -441,10 +441,7 @@ mod fixture_parity {
     }
 
     fn compile_case(spec: &Value, dialect: &str) -> Value {
-        let options = SpecCompileOptions {
-            use_cache: false,
-            ..SpecCompileOptions::default()
-        };
+        let options = SpecCompileOptions::new().with_use_cache(false);
         match compile(spec, dialect, &options) {
             Ok(result) => {
                 let parameters: BTreeMap<String, Value> = result

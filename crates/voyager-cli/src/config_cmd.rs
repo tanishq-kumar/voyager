@@ -171,14 +171,12 @@ pub(crate) fn run_init(args: InitArgs, out: &OutputWriter) -> Result<(), Failure
         }
     }
     let name = args.name.or_else(|| project_name_for_dir(&args.dir));
-    let opts = InitProjectOptions {
-        dir: args.dir,
-        pyproject: args.pyproject,
-        force,
-        name,
-        dialect: args.dialect,
-        migrations_dir: args.migrations_dir,
-    };
+    let opts = InitProjectOptions::new(args.dir)
+        .with_pyproject(args.pyproject)
+        .with_force(force)
+        .with_name(name)
+        .with_dialect(args.dialect)
+        .with_migrations_dir(args.migrations_dir);
     let created = init_project(&opts).map_err(|err| map_config_err("init", err))?;
     match fmt {
         OutputFormat::Json => {
@@ -213,11 +211,9 @@ pub(crate) fn run_config(
                 "config show",
                 &connection,
                 env_file,
-                ConfigLoadOptions {
-                    start_dir: dir,
-                    allow_outside_committed_paths: true,
-                    ..ConfigLoadOptions::default()
-                },
+                ConfigLoadOptions::new()
+                    .with_start_dir(dir)
+                    .with_allow_outside_committed_paths(true),
                 out,
             )?;
             let emitted_warnings = resolved.warnings.len();
@@ -360,13 +356,13 @@ pub(crate) fn run_trust(
         return Ok(());
     }
 
-    let resolved = load_project_config(&ConfigLoadOptions {
-        start_dir: args.dir.clone(),
-        env_file,
-        allow_untrusted_committed_env: true,
-        allow_outside_committed_paths: true,
-        ..ConfigLoadOptions::default()
-    })
+    let resolved = load_project_config(
+        &ConfigLoadOptions::new()
+            .with_start_dir(args.dir.clone())
+            .with_env_file(env_file)
+            .with_allow_untrusted_committed_env(true)
+            .with_allow_outside_committed_paths(true),
+    )
     .map_err(|err| map_config_err("trust", err))?;
     for warning in &resolved.warnings {
         out.warn(warning);

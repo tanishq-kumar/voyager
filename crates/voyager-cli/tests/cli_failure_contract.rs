@@ -544,7 +544,8 @@ fn falkordb_bolt_session_available(host: &str) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let mut config = ConnectionConfig::from_uri(format!("bolt://{host}:7689"));
+    let mut config = ConnectionConfig::try_from_uri(format!("bolt://{host}:7689"))
+        .map_err(|error| error.to_string())?;
     config.connect_timeout = std::time::Duration::from_secs(2);
     runtime.block_on(async move {
         let mut connection = BoltConnection::connect(&config)

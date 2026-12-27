@@ -301,7 +301,7 @@ pub(crate) async fn introspect_bolt(
     use crate::bolt::BoltConnection;
     use crate::config::ConnectionConfig;
 
-    let mut config = ConnectionConfig::from_uri(uri.raw.clone());
+    let mut config = ConnectionConfig::try_from_uri(uri.raw.clone())?;
     config.auth = uri.auth.clone();
     config.database = uri.database.clone();
     config.tls = uri.tls;

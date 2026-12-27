@@ -1060,6 +1060,12 @@ fn result_value_to_py<'py>(py: Python<'py>, value: &ResultValue) -> PyResult<Bou
         ResultValue::TypedText(text) => {
             parse_voyager_typed_utf8(py, text.meta_type, text.text.as_ref())
         }
+        other => Err(crate::errors::core_err_to_py(
+            voyager_ogm::Error::UnsupportedFeature {
+                dialect: "python".to_string(),
+                feature: format!("ResultValue variant {other:?}"),
+            },
+        )),
     }
 }
 

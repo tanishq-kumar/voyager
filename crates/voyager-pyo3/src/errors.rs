@@ -339,6 +339,15 @@ pub(crate) fn prepare_spec_export_err(error: SpecExportError) -> ConvertedError 
             Vec::new(),
             false,
         ),
+        other => prepare_err(
+            other.code(),
+            other.to_string(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+        ),
     }
 }
 

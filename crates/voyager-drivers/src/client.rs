@@ -21,6 +21,7 @@ use crate::uri::{DatabaseProtocol, ParsedUri};
 
 /// Extra connection intent that is not encoded in the URI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConnectOptions {
     /// Run Apache AGE setup (`LOAD 'age'; SET search_path = ...`) on every
     /// PostgreSQL connection, even when the URI has no AGE scheme or parameters.
@@ -35,6 +36,37 @@ pub struct ConnectOptions {
     pub database: Option<String>,
     /// Open connections with wire-level read-only access mode enforced.
     pub read_only: bool,
+}
+
+impl ConnectOptions {
+    /// Creates default connection options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enables or disables Apache AGE setup on PostgreSQL connections.
+    pub fn with_age(mut self, age: bool) -> Self {
+        self.age = age;
+        self
+    }
+
+    /// Overrides the PostgreSQL prepared-statement cache capacity.
+    pub fn with_prepared_statement_cache_size(mut self, size: Option<usize>) -> Self {
+        self.prepared_statement_cache_size = size;
+        self
+    }
+
+    /// Overrides the target database or graph name from the URI.
+    pub fn with_database(mut self, database: Option<String>) -> Self {
+        self.database = database;
+        self
+    }
+
+    /// Enables or disables wire-level read-only access mode.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
 }
 
 /// Asynchronously connects to any supported database protocol based on the URI scheme.
@@ -62,7 +94,7 @@ pub async fn connect_any_with_options(
         DatabaseProtocol::Bolt => {
             #[cfg(feature = "bolt")]
             {
-                let mut config = ConnectionConfig::from_uri(uri);
+                let mut config = ConnectionConfig::try_from_uri(uri)?;
                 if let Some(db) = db_override {
                     config.database = Some(db.to_string());
                 }

@@ -32,6 +32,7 @@ use crate::value::{
 /// Declared Arrow column type used when a typed backend column (such as PostgreSQL)
 /// has 0 rows or all-`NULL` values and must still preserve its schema type and metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EmptyColumnKind {
     /// `Boolean`.
     Bool,
@@ -64,6 +65,7 @@ pub enum EmptyColumnKind {
 /// Optional per-column schema hint passed by typed backends (PostgreSQL, Apache AGE)
 /// into [`values_to_record_batch_with_hints`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColumnHint {
     /// Infer column type dynamically from [`ResultValue`] rows (Bolt, FalkorDB).
     #[default]

@@ -518,7 +518,7 @@ def _relationship_write_dialect(session: Any) -> str:
 def _require_relationship_write_support(session: Any, attribute: str) -> None:
     """Rejects staged edge writes on read-only query dialects before any I/O.
 
-    SQL/PGQ (``sql_pgq`` and ``duckpgq``) compiles to the read-only
+    SQL/PGQ (``sql_pgq`` and ``duck_pgq``) compiles to the read-only
     ``GRAPH_TABLE`` operator, which has no edge mutation form.
 
     Args:
@@ -530,7 +530,7 @@ def _require_relationship_write_support(session: Any, attribute: str) -> None:
             express a relationship write.
     """
     dialect = _relationship_write_dialect(session)
-    if dialect in ("sql_pgq", "duckpgq"):
+    if dialect in ("sql_pgq", "duck_pgq", "duckpgq"):
         raise VoyagerError(
             f"Relationship '{attribute}' cannot connect or disconnect on dialect "
             f"'{dialect}': SQL/PGQ GRAPH_TABLE is a read-only query operator and "
@@ -569,6 +569,7 @@ _EXPLICIT_SQL_NULL_DIALECTS = frozenset(
         "sql",
         "postgres",
         "postgresql",
+        "postgres_pgq",
         "postgres19",
         "postgresql19",
         "duckdb",

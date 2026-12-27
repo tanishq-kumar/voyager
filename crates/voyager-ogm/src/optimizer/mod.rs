@@ -84,6 +84,7 @@ pub enum OptimizerRule {
 /// Summary of rewrite passes applied by [`AstOptimizer`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct OptimizationReport {
     /// Optimization level applied.
     pub level: OptimizationLevel,

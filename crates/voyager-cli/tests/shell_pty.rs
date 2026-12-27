@@ -2971,7 +2971,9 @@ fn neo4j_run(uri: &str, statements: &[&str]) -> Result<(), String> {
         .build()
         .map_err(|error| format!("build runtime: {error}"))?;
     runtime.block_on(async {
-        let mut connection = BoltConnection::connect(&ConnectionConfig::from_uri(uri))
+        let config =
+            ConnectionConfig::try_from_uri(uri).map_err(|error| format!("parse {uri}: {error}"))?;
+        let mut connection = BoltConnection::connect(&config)
             .await
             .map_err(|error| format!("connect {uri}: {error}"))?;
         for statement in statements {

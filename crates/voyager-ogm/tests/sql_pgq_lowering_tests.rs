@@ -10,12 +10,10 @@ use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::spec::{SpecCompileOptions, compile};
 
 fn options() -> SpecCompileOptions {
-    SpecCompileOptions {
-        graph_name: Some("g".to_string()),
-        optimize: false,
-        use_cache: false,
-        ..SpecCompileOptions::default()
-    }
+    SpecCompileOptions::new()
+        .with_graph_name(Some("g".to_string()))
+        .with_optimize(false)
+        .with_use_cache(false)
 }
 
 fn statement(spec: &Value, dialect: &str) -> String {
