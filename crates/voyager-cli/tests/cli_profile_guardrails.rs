@@ -514,6 +514,16 @@ fn memgraph_and_falkordb_profiles_refuse_comment_boundary_escapes_before_connect
                 stdout(&output)
             );
             let message = stderr(&output);
+            if profile == "fk" && statement.contains("// note") {
+                // FalkorDB treats a bare CR as part of the line comment, so the
+                // decoded DELETE stays commented out and the read is allowed to
+                // proceed to the connection attempt.
+                assert!(
+                    message.contains("CONNECTION_FAILED"),
+                    "{profile}: {statement} must reach the connection attempt: {message}"
+                );
+                continue;
+            }
             assert!(
                 message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
                 "{profile}: {statement} must be blocked on a protected profile: {message}"
@@ -1819,5 +1829,254 @@ fn live_cypher_engines_protected_exec_allows_reads_and_search_procedures() {
             "FalkorDB db.idx.fulltext.queryNodes must not be blocked by protected: {}",
             stderr(&search)
         );
+    }
+}
+
+#[test]
+fn cypher_profiles_classify_known_read_call_writes() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let cypher_profiles = [
+        ("neo_prot", "bolt://127.0.0.1:1", None, true, false),
+        ("neo_ro", "bolt://127.0.0.1:1", None, false, true),
+        (
+            "mg_prot",
+            "bolt://127.0.0.1:1",
+            Some("memgraph"),
+            true,
+            false,
+        ),
+        ("mg_ro", "bolt://127.0.0.1:1", Some("memgraph"), false, true),
+        (
+            "fk_prot",
+            "falkordb://127.0.0.1:1/zz_govpr2_guard",
+            None,
+            true,
+            false,
+        ),
+        (
+            "fk_ro",
+            "falkordb://127.0.0.1:1/zz_govpr2_guard",
+            None,
+            false,
+            true,
+        ),
+        (
+            "iso_prot",
+            "bolt://127.0.0.1:1",
+            Some("iso_gql"),
+            true,
+            false,
+        ),
+        ("iso_ro", "bolt://127.0.0.1:1", Some("iso_gql"), false, true),
+    ];
+    let mut config = String::new();
+    for (name, uri, dialect, protected, read_only) in cypher_profiles {
+        config.push_str(&format!("[profiles.{name}]\nuri = \"{uri}\"\n"));
+        if let Some(dialect) = dialect {
+            config.push_str(&format!("dialect = \"{dialect}\"\n"));
+        }
+        if protected {
+            config.push_str("protected = true\n");
+        }
+        if read_only {
+            config.push_str("read_only = true\n");
+        }
+        config.push('\n');
+    }
+    write_config(dir, &config);
+    for (name, _, _, _, _) in cypher_profiles {
+        for statement in [
+            "CALL db.labels()",
+            "CALL db.propertyKeys()",
+            "CALL db.info()",
+            "CALL dbms.components()",
+            "CALL vector_search.search('x', 1, [1.0])",
+        ] {
+            let output = run(dir, &["exec", "--profile", name, statement], &[]);
+            let message = stderr(&output);
+            assert!(
+                message.contains("CONNECTION_FAILED"),
+                "{name}: {statement} must reach the connection: {message}"
+            );
+        }
+    }
+    let read_prefixed = [
+        "CALL db.labels() YIELD label CREATE (n)",
+        "CALL db.labels() YIELD label MERGE (n:Zz {id: 1})",
+        "CALL db.labels() YIELD label SET n.x = 1",
+        "CALL db.labels() YIELD label FOREACH (x IN [1] | CREATE (:Zz))",
+        "CALL db.labels() YIELD label CALL { MATCH (n) CREATE (m) } RETURN label",
+        "CALL db.labels() YIELD label CALL { CREATE (n) } IN TRANSACTIONS",
+        "CALL { MATCH (n) CREATE (m) }",
+    ];
+    for statement in read_prefixed {
+        for (name, _, _, _, read_only) in cypher_profiles {
+            let output = run(dir, &["exec", "--profile", name, statement], &[]);
+            let message = stderr(&output);
+            if read_only {
+                assert!(
+                    message.contains("READ_ONLY_VIOLATION"),
+                    "{name}: {statement} must be refused as mutating: {message}"
+                );
+                assert!(
+                    !message.contains("CONNECTION_FAILED"),
+                    "{name}: {statement} must be refused before connecting: {message}"
+                );
+            } else {
+                assert!(
+                    message.contains("CONNECTION_FAILED"),
+                    "{name}: {statement} must reach the connection: {message}"
+                );
+            }
+        }
+    }
+    let destructive = [
+        "CALL db.labels() YIELD label REMOVE label",
+        "CALL db.labels() YIELD label DELETE label",
+        "CALL db.labels() YIELD label DETACH DELETE label",
+        "CALL db.labels() YIELD label SET n.x = null",
+        "CALL db.labels() YIELD label RETURN label; CREATE (n)",
+    ];
+    for statement in destructive {
+        for (name, _, _, _, read_only) in cypher_profiles {
+            let output = run(dir, &["exec", "--profile", name, statement], &[]);
+            let message = stderr(&output);
+            assert!(
+                !message.contains("CONNECTION_FAILED"),
+                "{name}: {statement} must be refused before connecting: {message}"
+            );
+            if read_only {
+                assert!(
+                    message.contains("READ_ONLY_VIOLATION"),
+                    "{name}: {statement} must be refused on read-only: {message}"
+                );
+            } else {
+                assert!(
+                    message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+                    "{name}: {statement} must be blocked on protected: {message}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sql_profiles_refuse_known_read_procedures_and_select_into_aliases() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.pg_prot]\nuri = \"postgresql://postgres@127.0.0.1:1/voyager_graph\"\nprotected = true\n\n[profiles.pg_ro]\nuri = \"postgresql://postgres@127.0.0.1:1/voyager_graph\"\nread_only = true\n\n[profiles.age_prot]\nuri = \"age://postgres@127.0.0.1:1/voyager_graph\"\nprotected = true\n\n[profiles.age_ro]\nuri = \"age://postgres@127.0.0.1:1/voyager_graph\"\nread_only = true\n\n[profiles.duck_prot]\nuri = \"duckdb://memory\"\nprotected = true\n\n[profiles.duck_ro]\nuri = \"duckdb://memory\"\nread_only = true\n",
+    );
+    let sql_profiles = [
+        ("pg_prot", false),
+        ("pg_ro", true),
+        ("age_prot", false),
+        ("age_ro", true),
+        ("duck_prot", false),
+        ("duck_ro", true),
+    ];
+    for statement in [
+        "CALL db.labels()",
+        "CALL db.propertyKeys()",
+        "CALL db.info()",
+        "CALL dbms.components()",
+        "CALL vector_search.search('x', 1, [1.0])",
+    ] {
+        for (name, read_only) in sql_profiles {
+            let output = run(dir, &["exec", "--profile", name, statement], &[]);
+            let message = stderr(&output);
+            if !read_only {
+                assert!(
+                    !message.contains("CONNECTION_FAILED"),
+                    "{name}: {statement} must be refused before connecting: {message}"
+                );
+                assert!(
+                    message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+                    "{name}: {statement} must be blocked on protected: {message}"
+                );
+            } else if name == "duck_ro" {
+                assert!(
+                    !message.contains("CONNECTION_FAILED"),
+                    "{name}: {statement} must be refused before connecting: {message}"
+                );
+                assert!(
+                    message.contains("READ_ONLY_VIOLATION"),
+                    "{name}: {statement} must be refused on read-only: {message}"
+                );
+            } else {
+                // Server-enforced PostgreSQL/AGE read-only connections leave the
+                // ordinary Procedure class to the server.
+                assert!(
+                    message.contains("CONNECTION_FAILED"),
+                    "{name}: {statement} must reach the server-enforced read-only connection: {message}"
+                );
+            }
+        }
+    }
+    for name in ["pg_prot", "pg_ro", "age_prot", "age_ro"] {
+        for statement in [
+            "SELECT 1 INTO zz_govpr2_t",
+            "SELECT 1 IS DISTINCT FROM 2 INTO zz_govpr2_t",
+            "SELECT 1 AS from INTO zz_govpr2_t",
+            "SELECT s.from INTO zz_govpr2_t FROM (SELECT 1 AS from) s",
+            "WITH x AS (SELECT 1 AS from) SELECT x.from INTO zz_govpr2_t FROM x",
+            "SELECT * FROM zz_govpr2_t INTO zz_govpr2_x",
+        ] {
+            let output = run(dir, &["exec", "--profile", name, statement], &[]);
+            let message = stderr(&output);
+            assert!(
+                !message.contains("CONNECTION_FAILED"),
+                "{name}: {statement} must be refused before connecting: {message}"
+            );
+            assert!(
+                message.contains(if name.ends_with("_ro") {
+                    "READ_ONLY_VIOLATION"
+                } else {
+                    "DESTRUCTIVE_OPERATION_BLOCKED"
+                }),
+                "{name}: {statement} refusal code: {message}"
+            );
+        }
+        for statement in [
+            "SELECT 1 AS into",
+            "SELECT 1 AS into FROM (SELECT 1) zz_govpr2_t",
+            "SELECT zz_govpr2_t.into FROM zz_govpr2_t",
+            "SELECT 'INTO' FROM zz_govpr2_t",
+        ] {
+            let output = run(dir, &["exec", "--profile", name, statement], &[]);
+            let message = stderr(&output);
+            assert!(
+                message.contains("CONNECTION_FAILED"),
+                "{name}: {statement} must stay a read: {message}"
+            );
+        }
+    }
+    for (name, read_only) in [("duck_prot", false), ("duck_ro", true)] {
+        for statement in [
+            "FROM (DELETE FROM zz_govpr2_t RETURNING *)",
+            "FROM zz_govpr2_t CALL x.write()",
+            "CALL duckdb_tables() DROP TABLE zz_govpr2_t",
+            "PRAGMA version DROP TABLE zz_govpr2_t",
+            "SET threads = 4 DROP TABLE zz_govpr2_t",
+            "DESCRIBE (DROP TABLE zz_govpr2_t)",
+            "DESCRIBE zz_govpr2_t `x`",
+        ] {
+            let output = run(dir, &["exec", "--profile", name, statement], &[]);
+            let message = stderr(&output);
+            assert!(
+                !message.contains("CONNECTION_FAILED"),
+                "{name}: {statement} must be refused before connecting: {message}"
+            );
+            assert!(
+                message.contains(if read_only {
+                    "READ_ONLY_VIOLATION"
+                } else {
+                    "DESTRUCTIVE_OPERATION_BLOCKED"
+                }),
+                "{name}: {statement} refusal code: {message}"
+            );
+        }
     }
 }

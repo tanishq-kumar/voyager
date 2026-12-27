@@ -242,6 +242,21 @@ mod tests {
         let dangling_prefix = unwrap_sql_explain(&dangling_tokens, dangling);
         assert!(dangling_prefix.malformed_options);
         assert!(dangling_prefix.unwrapped.is_empty());
+
+        let duplicate_options = "EXPLAIN (ANALYZE off, ANALYZE) UPDATE t SET c = NULL";
+        let dup_tokens = lex(duplicate_options, DialectConfig::SQL_POSTGRES);
+        let dup_prefix = unwrap_sql_explain(&dup_tokens, duplicate_options);
+        assert!(dup_prefix.had_explain);
+        assert!(dup_prefix.has_analyze);
+        assert!(!dup_prefix.malformed_options);
+        assert_eq!(dup_prefix.unwrapped[0].text(duplicate_options), "UPDATE");
+
+        let commented_analyze = "EXPLAIN (/* ANALYZE */ COSTS false) SELECT 1";
+        let commented_tokens = lex(commented_analyze, DialectConfig::SQL_POSTGRES);
+        let commented_prefix = unwrap_sql_explain(&commented_tokens, commented_analyze);
+        assert!(commented_prefix.had_explain);
+        assert!(!commented_prefix.has_analyze);
+        assert!(!commented_prefix.malformed_options);
     }
 
     #[test]

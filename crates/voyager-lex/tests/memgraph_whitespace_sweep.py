@@ -6,14 +6,16 @@ categories is tested against a disposable Memgraph server via Bolt.
 
 The sweep refuses to run unless `VOYAGER_MEMGRAPH_THROWAWAY=1` is set and
 an explicit `--uri` is supplied. Memgraph 3.14.0 exits with status 139 on
-the bare-CR comment probes (`// comment\rRETURN 1 AS x`), so only run this
-against a throwaway container, never against the shared `127.0.0.1:7688`
-instance.
+bare carriage returns, so the sweep skips the U+000D code point and never
+sends a bare CR in any probe. The expected whitespace set was pinned live
+against Memgraph 3.14: it includes U+001C-U+001F and U+180E and excludes
+U+0085 (NEL).
 
-Skips cleanly with exit code 0 when the disposable Memgraph is unreachable
+Skips cleanly with exit code 0 when the chosen Memgraph is unreachable
 unless `VOYAGER_LIVE_REQUIRED=1` is set in the environment.
 
-Run against a disposable container with the project virtualenv:
+Run against a disposable container or an explicitly selected instance with
+the project virtualenv:
 
     VOYAGER_MEMGRAPH_THROWAWAY=1 uv run --no-sync python \
         crates/voyager-lex/tests/memgraph_whitespace_sweep.py --uri bolt://127.0.0.1:7687
@@ -50,22 +52,24 @@ def port_reachable(uri: str, timeout: float = 1.5) -> tuple[bool, str]:
         return False, f"{host}:{port} ({exc})"
 
 
-def memgraph_accepts_sep(session, code_point: int, neo4j_err_cls: type[BaseException]) -> bool:
+def memgraph_accepts_sep(driver, code_point: int) -> bool:
     """Return True when `RETURN<cp>1 AS x` executes and returns `[{'x': 1}]`."""
     ch = chr(code_point)
     try:
-        rows = [dict(r) for r in session.run(f"RETURN{ch}1 AS x")]
+        with driver.session() as session:
+            rows = [dict(r) for r in session.run(f"RETURN{ch}1 AS x")]
         return rows == [{"x": 1}]
-    except neo4j_err_cls:
+    except Exception:
         return False
 
 
-def probe_edge(session, query: str, neo4j_err_cls: type[BaseException]) -> tuple[bool, str]:
+def probe_edge(driver, query: str) -> tuple[bool, str]:
     """Execute one probe query and return `(ok, repr_or_error)`."""
     try:
-        rows = [dict(r) for r in session.run(query)]
+        with driver.session() as session:
+            rows = [dict(r) for r in session.run(query)]
         return True, repr(rows)
-    except neo4j_err_cls as exc:
+    except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
 
 
@@ -106,7 +110,6 @@ def main() -> int:
 
     try:
         from neo4j import GraphDatabase
-        from neo4j.exceptions import Neo4jError
     except ImportError as error:
         if required:
             print(
@@ -125,39 +128,45 @@ def main() -> int:
         code_point
         for code_point in range(0x110000)
         if unicodedata.category(chr(code_point)) in CATEGORIES
+        # A bare carriage return (U+000D without a following U+000A) crashes
+        # Memgraph 3.14.0, so skip it and never send it in a probe.
+        and code_point != 0x0D
     }
-    unicode_ws_baseline = {
-        cp
-        for cp in candidates
-        if (chr(cp).isspace() and cp not in range(0x1C, 0x20)) or cp in {0x0B, 0x0C}
+    expected_ws = {
+        0x09,
+        0x0A,
+        0x0B,
+        0x0C,
+        0x1C,
+        0x1D,
+        0x1E,
+        0x1F,
+        0x20,
+        0x00A0,
+        0x1680,
+        0x180E,
+        *range(0x2000, 0x200B),
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
     }
+    expected_ws &= candidates
 
     driver = GraphDatabase.driver(uri, auth=auth, connection_timeout=3.0)
     try:
         driver.verify_connectivity()
-        with driver.session() as session:
-            mg_ws = {
-                cp for cp in sorted(candidates) if memgraph_accepts_sep(session, cp, Neo4jError)
-            }
-            sep_0x1c_0x1f = {
-                cp for cp in range(0x1C, 0x20) if memgraph_accepts_sep(session, cp, Neo4jError)
-            }
-            edges = {
-                "cr_line_comment_eof": probe_edge(session, "// comment\rRETURN 1 AS x", Neo4jError),
-                "cr_line_comment_then_nl": probe_edge(
-                    session, "// comment\rRETURN 1 AS x\nRETURN 2 AS y", Neo4jError
-                ),
-                "non_nested_block_comment": probe_edge(
-                    session, "/* /* */ RETURN 1 AS x", Neo4jError
-                ),
-                "nested_block_comment": probe_edge(
-                    session, "/* /* */ */ RETURN 1 AS x", Neo4jError
-                ),
-                "doubled_backtick": probe_edge(session, "RETURN 1 AS `a``b`", Neo4jError),
-                "single_quote_backslash": probe_edge(session, r"RETURN 'a\'b' AS x", Neo4jError),
-                "single_quote_doubled": probe_edge(session, "RETURN 'a''b' AS x", Neo4jError),
-                "unicode_ident": probe_edge(session, "RETURN 1 AS \u00dcser", Neo4jError),
-            }
+        mg_ws = {cp for cp in sorted(candidates) if memgraph_accepts_sep(driver, cp)}
+        sep_0x1c_0x1f = {cp for cp in range(0x1C, 0x20) if memgraph_accepts_sep(driver, cp)}
+        edges = {
+            "non_nested_block_comment": probe_edge(driver, "/* /* */ RETURN 1 AS x"),
+            "nested_block_comment": probe_edge(driver, "/* /* */ */ RETURN 1 AS x"),
+            "doubled_backtick": probe_edge(driver, "RETURN 1 AS `a``b`"),
+            "single_quote_backslash": probe_edge(driver, r"RETURN 'a\'b' AS x"),
+            "single_quote_doubled": probe_edge(driver, "RETURN 'a''b' AS x"),
+            "unicode_ident": probe_edge(driver, "RETURN 1 AS \u00dcser"),
+        }
     except Exception as exc:
         if required:
             print(f"[FAIL] Memgraph sweep error: {exc}", file=sys.stderr)
@@ -167,35 +176,34 @@ def main() -> int:
     finally:
         driver.close()
 
-    missing_from_baseline = mg_ws - unicode_ws_baseline
-    extra_in_baseline = unicode_ws_baseline - mg_ws
+    missing_from_expected = expected_ws - mg_ws
+    extra_in_memgraph = mg_ws - expected_ws
 
     print(f"Memgraph URI: {uri}")
+    print("Skipped code point (bare carriage return): U+000D")
     print(f"Candidate code points (Cf/Zs/Zl/Zp/Cc): {len(candidates)}")
     print(f"Memgraph whitespace set ({len(mg_ws)}): {format_points(mg_ws)}")
     print(f"0x1C..=0x1F accepted: {format_points(sep_0x1c_0x1f)}")
-    print(f"Missing from Unicode baseline: {format_points(missing_from_baseline)}")
-    print(f"Extra in Unicode baseline: {format_points(extra_in_baseline)}")
+    print(f"Missing from pinned set: {format_points(missing_from_expected)}")
+    print(f"Extra in Memgraph set: {format_points(extra_in_memgraph)}")
     for name, (ok, info) in edges.items():
         status = "OK" if ok else "ERR"
         print(f"Edge[{name}]: {status} -> {info}")
 
-    if missing_from_baseline or extra_in_baseline:
+    if missing_from_expected or extra_in_memgraph:
         print(
-            "FAIL: Memgraph whitespace set diverged from expected Unicode baseline",
+            "FAIL: Memgraph whitespace set diverged from the pinned engine set",
             file=sys.stderr,
         )
         return 1
-    if sep_0x1c_0x1f:
+    if sep_0x1c_0x1f != set(range(0x1C, 0x20)):
         print(
-            f"FAIL: Memgraph unexpectedly accepted 0x1C..=0x1F: {format_points(sep_0x1c_0x1f)}",
+            f"FAIL: Memgraph 0x1C..=0x1F acceptance changed: {format_points(sep_0x1c_0x1f)}",
             file=sys.stderr,
         )
         return 1
 
     expected_ok_edges = {
-        "cr_line_comment_eof": "[{'x': 1}]",
-        "cr_line_comment_then_nl": "[{'x': 1}]",
         "non_nested_block_comment": "[{'x': 1}]",
         "doubled_backtick": "[{'a`b': 1}]",
         "single_quote_backslash": "[{'x': \"a'b\"}]",

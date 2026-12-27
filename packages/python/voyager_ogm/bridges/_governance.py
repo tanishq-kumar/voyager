@@ -19,11 +19,15 @@ def reject_bolt_read_only_mutation(
     """Rejects a recognized mutation when Bolt read-only enforcement is client-side."""
     if not client_side_check:
         return
-    target = (
-        "cypher_falkordb"
-        if isinstance(product, str) and product.lower() == "falkordb"
-        else "cypher_neo4j"
-    )
+    lowered = product.lower() if isinstance(product, str) else None
+    if lowered == "falkordb":
+        target = "cypher_falkordb"
+    elif lowered == "memgraph":
+        target = "cypher_memgraph"
+    elif lowered == "neo4j":
+        target = "cypher_neo4j"
+    else:
+        target = "cypher_bolt_ambiguous"
     enforce_statement_policy(
         statement,
         target,

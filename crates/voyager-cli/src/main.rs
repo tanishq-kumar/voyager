@@ -256,18 +256,61 @@ enum Commands {
                       Neo4j, Memgraph, PostgreSQL and Apache AGE, and GRAPH.RO_QUERY on Redis/FalkorDB; \
                       over the FalkorDB Bolt listener, which ignores Bolt mode `r`, and on any Bolt \
                       server whose product is not positively recognised as Neo4j or Memgraph \
-                      (including unrecognised or missing products), mutations are rejected \
-                      client-side before sending. --read-only can only \
+                      (including unrecognised or missing products), mutations and statements that \
+                      cannot be proven read-only are rejected client-side before sending. --read-only can only \
                       tighten it. read_only is a guardrail, not a sandbox: use a least-privilege \
                       database role for isolation. protected profiles lex raw statements by the target engine's \
                       rules (SQL vs Cypher), refuse destructive clauses (including DELETE, DETACH \
-                      DELETE, REMOVE, DROP, TRUNCATE, property erasure SET x.p = null, and \
-                      replace-all SET n = ...) and unknown statement kinds, allow CALL { ... } \
-                      subqueries, CYPHER <version> prefixes, PROFILE, LET, FILTER, and FOR when \
-                      non-destructive, require every procedure CALL to name a known read-only \
-                      procedure, inspect the body of an AGE cypher() call, and block destructive \
-                      or metadata-less compiled statements; other function calls inside a read are \
-                      not inspected, so protected is a guardrail, not a sandbox.\n\n\
+                      DELETE, REMOVE, DROP, TRUNCATE, property erasure SET x.p = null, \
+                      replace-all SET n = ..., SQL UPDATE or MERGE assignments whose right-hand \
+                      side is not a plain non-null literal, SQL WITH data-writing CTE bodies \
+                      (INSERT, UPDATE, DELETE or MERGE), or a DELETE, UPDATE or MERGE main \
+                      verb (a plain INSERT main verb is a non-destructive write allowed under \
+                      protected and refused under read-only), EXPLAIN ANALYZE of a write, and \
+                      calls to listed destructive \
+                      PostgreSQL or Apache AGE catalog functions such as drop_graph, drop_label \
+                      or lo_unlink), schema and admin statements, lexical errors, and unknown \
+                      statement kinds, allow CALL { ... } and \
+                      CALL (vars) { ... } subqueries whose bodies are scanned as statements \
+                      (an empty call { ... }, one starting with `.`, or one starting with a \
+                      name: map key is a map projection on the identifier call), CYPHER \
+                      <version> prefixes, PROFILE, LET, FILTER, and FOR when non-destructive, \
+                      treat `call` as an identifier or label after `.`, `:`, `,`, `(`, `[`, `=`, \
+                      an operator, `AS`, or an expression word (WITH, RETURN, WHERE, AND, OR, XOR, \
+                      NOT, IN, IS, UNWIND, BY, WHEN, THEN, ELSE, CASE, SET, SKIP, LIMIT), require \
+                      every procedure call anywhere in a Cypher statement (leading, after YIELD, \
+                      after another CALL, inside CALL subqueries; including a keyword or \
+                      backticked name) followed by `.` or `(` must be on the read-only procedure \
+                      allowlist of its Cypher target (Neo4j, Memgraph, Relate, ISO GQL and \
+                      generic Bolt; FalkorDB also allows its algorithm and metadata procedures); \
+                      PostgreSQL, PostgreSQL SQL/PGQ, Apache AGE outer SQL and cypher() bodies, \
+                      and DuckDB have no known read procedures (DuckDB keeps its own SQL \
+                      read-statement allowlist), and unknown takes the strictest SQL and Cypher \
+                      reading, treat backticked names as quoted identifiers and \
+                      the \
+                      keywords AND, OR, XOR, NOT, IN, IS, AS, STARTS, ENDS, CONTAINS, ASC, DESC, \
+                      ASCENDING and DESCENDING not followed by `.` or `(` as identifiers on \
+                      Cypher targets (and even before `.` or `(` on SQL targets), classify SQL \
+                      SELECT ... INTO as a schema-creating write when a SELECT main verb \
+                      (including after WITH/CTEs and inside EXPLAIN) has any top-level INTO \
+                      keyword not directly preceded by AS or `.` and not part of INSERT INTO, \
+                      MERGE INTO or COPY ... INTO (so SELECT 1 AS into and SELECT t.into FROM t \
+                      stay reads), refused under protected and read-only profiles, treat \
+                      punctuation, operators and end of text after CALL as identifiers and fail \
+                      closed on other shapes, split SQL statements on PostgreSQL, Apache AGE and \
+                      DuckDB into top-level `;` segments and make the verdict take the strictest \
+                      segment class and the union of mutation, destructive, schema, COPY \
+                      streaming, read-only-disallowed and lexical-error flags, inspect AGE \
+                      cypher() bodies (dollar-quoted, single-quoted, E'...', U&'...' with \
+                      UESCAPE, and N'...', including quoted and U& quoted function names) and \
+                      make the outer verdict take the strictest class of the outer statement and \
+                      each body (including Procedure, Schema, Destructive and Unknown), fail \
+                      closed on a nested or bare dollar-quote tag inside an AGE cypher() body, \
+                      never downgrade a body's class on an unknown target, and block destructive \
+                      or metadata-less compiled \
+                      statements; the catalog function list is defense in depth, and other function \
+                      calls inside a read are not inspected, so protected is a guardrail, not a \
+                      sandbox.\n\n\
                       --engine <name> selects the engine profile used to compile --spec input for \
                       engine-specific guards (postgres19, duckpgq, age, neo4j_community, \
                       neo4j_enterprise, memgraph, falkordb); when omitted on a Bolt or Redis \

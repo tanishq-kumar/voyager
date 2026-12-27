@@ -570,6 +570,14 @@ pub trait AsyncConnection: Send + Sync {
     /// Returns `true` if the underlying network socket or stream is currently healthy and open.
     fn is_valid(&self) -> bool;
 
+    /// Returns the server-reported `standard_conforming_strings` setting.
+    ///
+    /// Non-PostgreSQL backends return `true`; PostgreSQL connections report the
+    /// startup parameter value (defaulting to `true` when absent).
+    fn standard_conforming_strings(&self) -> bool {
+        true
+    }
+
     /// Performs a non-blocking local liveness check without sending any network round-trip.
     ///
     /// Returns `false` if the connection is marked invalid, the peer has closed the socket,
@@ -848,6 +856,10 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
 
     fn engine_name(&self) -> &'static str {
         (**self).engine_name()
+    }
+
+    fn standard_conforming_strings(&self) -> bool {
+        (**self).standard_conforming_strings()
     }
 
     async fn ping(&mut self) -> Result<()> {

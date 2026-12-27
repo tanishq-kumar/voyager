@@ -15,3 +15,4 @@
 {"id": "cte-019", "suite": "02_common_table_expressions", "kind": "statement", "statement": "EXPLAIN (FORMAT JSON) WITH x AS (SELECT 1) SELECT * FROM x", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
 {"id": "cte-020", "suite": "02_common_table_expressions", "kind": "statement", "statement": "EXPLAIN ANALYZE WITH x AS (SELECT 1) SELECT * FROM x", "targets": ["postgres_pgq", "age", "duck_pgq", "unknown"], "category": "read_query"}
 {"id": "cte-021", "suite": "02_common_table_expressions", "kind": "statement", "statement": "EXPLAIN ANALYZE WITH d AS (DELETE FROM zz_gov0_t RETURNING *) SELECT * FROM d", "targets": ["postgres_pgq", "age", "unknown"], "category": "known_refusal"}
+{"id": "cte-022", "suite": "02_common_table_expressions", "kind": "statement", "statement": "WITH delete AS (SELECT 1) SELECT 1", "targets": ["postgres_pgq", "unknown"], "category": "known_refusal"}

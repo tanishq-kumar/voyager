@@ -3,6 +3,20 @@ use core::iter::FusedIterator;
 use crate::dialect::{BacktickMode, DialectConfig, DoubleQuoteMode, WhitespaceMode};
 use crate::token::{LexErrorKind, Span, Token, TokenKind};
 
+impl WhitespaceMode {
+    fn is_unicode_whitespace(self, ch: char) -> bool {
+        match self {
+            Self::Unicode => ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}'),
+            Self::UnicodeNoControls => ch.is_whitespace(),
+            Self::MemgraphUnicode => {
+                ch != '\u{0085}'
+                    && (ch.is_whitespace() || matches!(ch, '\u{001C}'..='\u{001F}' | '\u{180E}'))
+            }
+            Self::PostgresAscii | Self::AsciiBasic | Self::DuckDb => ch.is_whitespace(),
+        }
+    }
+}
+
 /// Zero-copy, pull-based lexer over a UTF-8 query string.
 #[derive(Debug, Clone)]
 pub struct Lexer<'a> {
@@ -292,7 +306,10 @@ impl<'a> Lexer<'a> {
                 }
                 (i > start).then_some(i)
             }
-            WhitespaceMode::Unicode => {
+            WhitespaceMode::Unicode
+            | WhitespaceMode::UnicodeNoControls
+            | WhitespaceMode::MemgraphUnicode => {
+                let mode = self.dialect.whitespace_mode;
                 let mut i = start;
                 while i < len {
                     let b = bytes[i];
@@ -300,14 +317,22 @@ impl<'a> Lexer<'a> {
                         break;
                     }
                     if b < 0x80 {
-                        if matches!(b, b' ' | b'\t' | 0x0B | 0x0C) {
+                        if b == b' ' || b == b'\t' || b == 0x0B || b == 0x0C {
+                            i += 1;
+                            continue;
+                        }
+                        if matches!(
+                            mode,
+                            WhitespaceMode::Unicode | WhitespaceMode::MemgraphUnicode
+                        ) && (0x1C..=0x1F).contains(&b)
+                        {
                             i += 1;
                             continue;
                         }
                         break;
                     }
                     if let Some(ch) = self.src[i..].chars().next()
-                        && ch.is_whitespace()
+                        && mode.is_unicode_whitespace(ch)
                     {
                         i += ch.len_utf8();
                         continue;
@@ -488,10 +513,12 @@ impl<'a> Lexer<'a> {
             return false;
         }
         match self.dialect.whitespace_mode {
-            WhitespaceMode::Unicode => self.src[pos..]
+            WhitespaceMode::Unicode
+            | WhitespaceMode::UnicodeNoControls
+            | WhitespaceMode::MemgraphUnicode => self.src[pos..]
                 .chars()
                 .next()
-                .is_some_and(|c| !c.is_whitespace()),
+                .is_some_and(|c| !self.dialect.whitespace_mode.is_unicode_whitespace(c)),
             WhitespaceMode::DuckDb => self.src[pos..]
                 .chars()
                 .next()
@@ -505,8 +532,14 @@ impl<'a> Lexer<'a> {
         let len = bytes.len();
         let dollar_cont = self.dialect.dollar_in_ident_cont;
         let high_bytes = self.dialect.high_bytes_in_ident;
-        let unicode_ws = self.dialect.whitespace_mode == WhitespaceMode::Unicode;
-        let duckdb_ws = self.dialect.whitespace_mode == WhitespaceMode::DuckDb;
+        let mode = self.dialect.whitespace_mode;
+        let unicode_ws = matches!(
+            mode,
+            WhitespaceMode::Unicode
+                | WhitespaceMode::UnicodeNoControls
+                | WhitespaceMode::MemgraphUnicode
+        );
+        let duckdb_ws = mode == WhitespaceMode::DuckDb;
 
         let mut i = start;
         if bytes[i] < 0x80 {
@@ -529,7 +562,7 @@ impl<'a> Lexer<'a> {
             }
             if unicode_ws {
                 if let Some(ch) = self.src[i..].chars().next()
-                    && !ch.is_whitespace()
+                    && !mode.is_unicode_whitespace(ch)
                 {
                     i += ch.len_utf8();
                     continue;
@@ -614,8 +647,14 @@ impl<'a> Lexer<'a> {
         let bytes = self.bytes;
         let len = bytes.len();
         let high_bytes = self.dialect.high_bytes_in_ident;
-        let unicode_ws = self.dialect.whitespace_mode == WhitespaceMode::Unicode;
-        let duckdb_ws = self.dialect.whitespace_mode == WhitespaceMode::DuckDb;
+        let mode = self.dialect.whitespace_mode;
+        let unicode_ws = matches!(
+            mode,
+            WhitespaceMode::Unicode
+                | WhitespaceMode::UnicodeNoControls
+                | WhitespaceMode::MemgraphUnicode
+        );
+        let duckdb_ws = mode == WhitespaceMode::DuckDb;
 
         let mut i = start;
         if bytes[i] < 0x80 {
@@ -638,7 +677,7 @@ impl<'a> Lexer<'a> {
             }
             if unicode_ws {
                 if let Some(ch) = self.src[i..].chars().next()
-                    && !ch.is_whitespace()
+                    && !mode.is_unicode_whitespace(ch)
                 {
                     i += ch.len_utf8();
                     continue;
@@ -913,6 +952,58 @@ mod tests {
                 .map(|token| token.kind)
                 .collect();
         assert_eq!(scs_off_semicolon, vec![TokenKind::NationalStringLit]);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn unicode_whitespace_modes_match_engine_sweeps() {
+        fn kinds(src: &str, dialect: DialectConfig) -> Vec<TokenKind> {
+            Lexer::new(src, dialect).map(|token| token.kind).collect()
+        }
+        let separators = "MATCH\u{1c}(n)";
+        for dialect in [
+            DialectConfig::CYPHER_NEO4J,
+            DialectConfig::CYPHER_MEMGRAPH,
+            DialectConfig::ISO_GQL,
+        ] {
+            assert_eq!(
+                kinds(separators, dialect),
+                vec![
+                    TokenKind::Ident,
+                    TokenKind::Whitespace,
+                    TokenKind::LParen,
+                    TokenKind::Ident,
+                    TokenKind::RParen
+                ]
+            );
+        }
+        let relate = kinds(separators, DialectConfig::CYPHER_RELATE);
+        assert!(!relate.contains(&TokenKind::Whitespace), "{relate:?}");
+
+        let mongolian = "MATCH\u{180e}(n)";
+        assert_eq!(
+            kinds(mongolian, DialectConfig::CYPHER_MEMGRAPH),
+            vec![
+                TokenKind::Ident,
+                TokenKind::Whitespace,
+                TokenKind::LParen,
+                TokenKind::Ident,
+                TokenKind::RParen
+            ]
+        );
+        assert!(!kinds(mongolian, DialectConfig::CYPHER_NEO4J).contains(&TokenKind::Whitespace));
+        assert!(!kinds(mongolian, DialectConfig::CYPHER_RELATE).contains(&TokenKind::Whitespace));
+
+        let nel = "MATCH\u{0085}(n)";
+        assert!(kinds(nel, DialectConfig::CYPHER_NEO4J).contains(&TokenKind::Whitespace));
+        assert!(kinds(nel, DialectConfig::CYPHER_RELATE).contains(&TokenKind::Whitespace));
+        assert!(!kinds(nel, DialectConfig::CYPHER_MEMGRAPH).contains(&TokenKind::Whitespace));
+
+        let cr_comment = "// comment\rRETURN 1";
+        let falkor = kinds(cr_comment, DialectConfig::CYPHER_FALKORDB);
+        assert_eq!(falkor, vec![TokenKind::LineComment]);
+        let neo4j = kinds(cr_comment, DialectConfig::CYPHER_NEO4J);
+        assert!(neo4j.contains(&TokenKind::Ident));
     }
 
     #[cfg(feature = "alloc")]

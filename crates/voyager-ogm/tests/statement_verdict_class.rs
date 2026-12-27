@@ -88,7 +88,7 @@ fn read_prefixed_writes_report_the_first_mutating_clause() {
     assert_class(
         "EXPLAIN ANALYZE INSERT INTO t (id) VALUES (1)",
         PG,
-        StatementClass::ReadPrefixedWrite,
+        StatementClass::Destructive,
         VerdictReason::ExplainAnalyzeMutation("INSERT"),
     );
 }
@@ -239,7 +239,10 @@ fn unclassifiable_statements_report_unknown() {
         },
     );
     let verdict = classify_statement("SELECT 'abc", PG);
-    assert_eq!(verdict.lexical_error, None);
+    assert_eq!(
+        verdict.lexical_error,
+        Some((LexErrorKind::UnterminatedString, 7))
+    );
 }
 
 #[test]
@@ -365,7 +368,6 @@ fn leading_admin_engine_and_extension_keywords_report_schema() {
     let cases: &[(&str, GovernanceTarget, &str)] = &[
         ("ATTACH DATABASE 'other.db' AS other", DUCK, "ATTACH"),
         ("DETACH DATABASE other", DUCK, "DETACH"),
-        ("PRAGMA table_info('t')", DUCK, "PRAGMA"),
         ("CHECKPOINT", DUCK, "CHECKPOINT"),
         ("INSTALL httpfs", DUCK, "INSTALL"),
         ("LOAD httpfs", DUCK, "LOAD"),
@@ -387,10 +389,16 @@ fn leading_admin_engine_and_extension_keywords_report_schema() {
 }
 
 #[test]
-fn leading_copy_foreach_and_load_csv_report_standalone_write() {
+fn leading_copy_reports_schema_and_foreach_load_csv_report_standalone_write() {
+    for &(statement, target) in &[("COPY t TO STDOUT", PG), ("COPY t FROM STDIN", PG)] {
+        assert_class(
+            statement,
+            target,
+            StatementClass::Schema,
+            VerdictReason::SchemaClause("COPY"),
+        );
+    }
     let cases: &[(&str, GovernanceTarget, &str)] = &[
-        ("COPY t TO STDOUT", PG, "COPY"),
-        ("COPY t FROM STDIN", PG, "COPY"),
         (
             "FOREACH (x IN [1, 2] | CREATE (:Item {v: x}))",
             NEO4J,
@@ -429,16 +437,14 @@ fn leading_prepare_and_execute_report_procedure() {
 }
 
 #[test]
-fn sql_set_null_follows_existing_flags_and_on_conflict_update_reports_destructive() {
-    // The SQL reading does not flag `SET c = NULL` as destructive, so the
-    // reported class follows that flag and stays a standalone write.
+fn sql_set_null_is_destructive_and_on_conflict_update_is_destructive() {
     assert_class(
         "UPDATE t SET c = NULL",
         PG,
-        StatementClass::StandaloneWrite,
-        VerdictReason::StandaloneMutation("UPDATE"),
+        StatementClass::Destructive,
+        VerdictReason::DestructiveSetErasure,
     );
-    assert!(!classify_statement("UPDATE t SET c = NULL", PG).contains_destructive);
+    assert!(classify_statement("UPDATE t SET c = NULL", PG).contains_destructive);
     assert_class(
         "INSERT INTO t (id, c) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET c = 3",
         PG,
@@ -448,18 +454,18 @@ fn sql_set_null_follows_existing_flags_and_on_conflict_update_reports_destructiv
 }
 
 #[test]
-fn bolt_ambiguous_target_uses_the_combined_sql_and_cypher_reading() {
-    let statement = "MATCH (n) RETURN n // DROP TABLE t";
-    let ambiguous = classify_statement(statement, GovernanceTarget::CypherBoltAmbiguous);
-    let combined = classify_statement(statement, GovernanceTarget::Unknown);
-    assert_eq!(ambiguous, combined);
+fn bolt_ambiguous_target_uses_cypher_and_falkor_readings() {
+    let cr_statement = "MATCH (n) // \rDETACH DELETE n";
+    let ambiguous = classify_statement(cr_statement, GovernanceTarget::CypherBoltAmbiguous);
     assert_eq!(ambiguous.class, StatementClass::Destructive);
     assert!(ambiguous.contains_destructive);
-    assert_eq!(ambiguous.destructive_clause, Some("DROP"));
 
-    let cypher = classify_statement(statement, NEO4J);
-    assert_eq!(cypher.class, StatementClass::Read);
-    assert!(!cypher.contains_destructive);
+    let falkor = classify_statement(cr_statement, GovernanceTarget::CypherFalkorDb);
+    assert_eq!(falkor.class, StatementClass::Read);
+    assert!(!falkor.contains_destructive);
+
+    let neo4j = classify_statement(cr_statement, NEO4J);
+    assert_eq!(neo4j.class, StatementClass::Destructive);
 }
 
 #[test]
@@ -467,7 +473,6 @@ fn newly_reported_classes_keep_existing_decisions() {
     // Unrecognized statements stay refused on a protected raw profile.
     for (statement, target) in [
         ("COPY t TO STDOUT", PG),
-        ("PRAGMA table_info('t')", DUCK),
         ("PREPARE q AS SELECT 1", PG),
         ("FOREACH (x IN [1] | CREATE (:Item))", NEO4J),
     ] {
@@ -478,4 +483,8 @@ fn newly_reported_classes_keep_existing_decisions() {
             "{statement}"
         );
     }
+    let pragma = classify_statement("PRAGMA table_info('t')", DUCK);
+    assert_eq!(pragma.class, StatementClass::Read);
+    assert!(!pragma.recognized);
+    assert!(evaluate_policy(&pragma, Strictness::ProtectedRaw).is_ok());
 }

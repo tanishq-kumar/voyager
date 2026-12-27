@@ -1,8 +1,8 @@
 //! SQL clause scanning, CTE inspection, AGE `cypher()` body routing, and shared token classification.
 
 use super::cypher::{
-    parse_statement_detach_procedure, parse_statement_procedure, procedure_is_destructive,
-    procedure_is_mutating, scan_set_clause_destructive, statement_call_starts_clause,
+    StatementCallRole, parse_statement_detach_procedure, procedure_is_destructive,
+    procedure_is_mutating, scan_set_clause_destructive, statement_call_role,
 };
 use super::legacy::StatementMutationInfo;
 use super::safety_net::{
@@ -92,9 +92,53 @@ pub(crate) fn age_cypher_body_spans(tokens: &[Token], src: &str) -> Vec<Span> {
 
 struct MutationScanState {
     allow_entity_replace: bool,
+    sql_keywords: bool,
     recognized: bool,
     mutation_clause: Option<&'static str>,
     destructive_clause: Option<&'static str>,
+}
+
+pub(crate) const SQL_EXPRESSION_PREFIXES: &[&str] = &[
+    "SELECT", "WHERE", "AND", "OR", "NOT", "HAVING", "BY", "CASE", "WHEN", "THEN", "ELSE",
+    "DISTINCT", "AS", "RETURN", "WITH", "UNWIND", "YIELD", "UNION", "ALL", "LIMIT", "SKIP",
+    "ORDER", "FROM", "USING", "IN", "IS", "LIKE", "BETWEEN",
+];
+
+pub(crate) const SQL_MUTATION_KEYWORDS: &[&str] = &[
+    "CALL", "DETACH", "DELETE", "SET", "CREATE", "MERGE", "INSERT", "UPDATE", "UPSERT", "ALTER",
+    "REMOVE", "DROP", "TRUNCATE",
+];
+
+pub(crate) const SQL_RECOGNIZED_CLAUSE_KEYWORDS: &[&str] = &[
+    "MATCH", "OPTIONAL", "UNWIND", "RETURN", "WITH", "LET", "FILTER", "FOR", "LOAD", "SELECT",
+    "VALUES", "YIELD", "FOREACH", "USING", "WHERE", "ORDER", "SKIP", "LIMIT", "AS", "DISTINCT",
+    "UNION", "CASE", "WHEN", "THEN", "ELSE", "END", "SHOW", "EXPLAIN", "PROFILE", "CYPHER",
+    "TABLE", "USE",
+];
+
+fn previous_word_is_expression_prefix(tokens: &[Token], index: usize, src: &str) -> bool {
+    let Some(prev) = index.checked_sub(2).and_then(|i| tokens.get(i)) else {
+        return false;
+    };
+    if prev.kind != TokenKind::Ident {
+        return false;
+    }
+    let word = prev.text(src);
+    SQL_EXPRESSION_PREFIXES
+        .iter()
+        .any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
+fn set_word_starts_clause(tokens: &[Token], index: usize, src: &str) -> bool {
+    // `index` points at the token after SET; the previous token is at index-2.
+    let Some(prev) = index.checked_sub(2).and_then(|i| tokens.get(i)) else {
+        return true;
+    };
+    match prev.kind {
+        TokenKind::Semicolon | TokenKind::RParen => true,
+        TokenKind::Ident => !previous_word_is_expression_prefix(tokens, index, src),
+        _ => false,
+    }
 }
 
 impl MutationScanState {
@@ -122,18 +166,21 @@ impl MutationScanState {
                 }
                 return next;
             }
-            if !statement_call_starts_clause(tokens, index, src) {
-                return index;
-            }
-            let (procedure, next) = parse_statement_procedure(tokens, index, src);
-            index = next;
-            if !procedure.is_empty() {
-                if procedure_is_mutating(None, &procedure) && self.mutation_clause.is_none() {
-                    self.mutation_clause = Some("CALL");
+            match statement_call_role(tokens, index - 1, src, self.sql_keywords) {
+                StatementCallRole::Procedure { procedure, after } => {
+                    if procedure_is_mutating(None, &procedure) && self.mutation_clause.is_none() {
+                        self.mutation_clause = Some("CALL");
+                    }
+                    if procedure_is_destructive(None, &procedure)
+                        && self.destructive_clause.is_none()
+                    {
+                        self.destructive_clause = Some("CALL");
+                    }
+                    return after;
                 }
-                if procedure_is_destructive(None, &procedure) && self.destructive_clause.is_none() {
-                    self.destructive_clause = Some("CALL");
-                }
+                StatementCallRole::Subquery { .. }
+                | StatementCallRole::Identifier
+                | StatementCallRole::Ambiguous => return index,
             }
         } else if word.eq_ignore_ascii_case("DETACH") {
             if mark_recognized {
@@ -153,6 +200,14 @@ impl MutationScanState {
                 self.mutation_clause = Some("DETACH DELETE");
             }
         } else if word.eq_ignore_ascii_case("SET") {
+            let skip_as_identifier = if self.allow_entity_replace {
+                previous_word_is_expression_prefix(tokens, index, src)
+            } else {
+                !set_word_starts_clause(tokens, index, src)
+            };
+            if skip_as_identifier {
+                return index;
+            }
             if mark_recognized {
                 self.recognized = true;
             }
@@ -220,14 +275,9 @@ impl MutationScanState {
             self.mutation_clause.get_or_insert("TRUNCATE");
             self.destructive_clause.get_or_insert("TRUNCATE");
         } else if mark_recognized
-            && [
-                "MATCH", "OPTIONAL", "UNWIND", "RETURN", "WITH", "LET", "FILTER", "FOR", "LOAD",
-                "SELECT", "VALUES", "YIELD", "FOREACH", "USING", "WHERE", "ORDER", "SKIP", "LIMIT",
-                "AS", "DISTINCT", "UNION", "CASE", "WHEN", "THEN", "ELSE", "END", "SHOW",
-                "EXPLAIN", "PROFILE", "CYPHER", "TABLE", "USE",
-            ]
-            .iter()
-            .any(|kw| word.eq_ignore_ascii_case(kw))
+            && SQL_RECOGNIZED_CLAUSE_KEYWORDS
+                .iter()
+                .any(|kw| word.eq_ignore_ascii_case(kw))
         {
             self.recognized = true;
         }
@@ -327,6 +377,7 @@ pub(crate) fn classify_tokens_mutations(
                 .any(|&tok| token_has_lexical_anomaly(tok, src, dialect, ignored_anomaly_spans));
     let mut state = MutationScanState {
         allow_entity_replace,
+        sql_keywords: dialect.dollar_quotes,
         recognized: false,
         mutation_clause: None,
         destructive_clause: None,
@@ -335,6 +386,15 @@ pub(crate) fn classify_tokens_mutations(
     while index < tokens.len() {
         let tok = tokens[index];
         index += 1;
+        if ignored_anomaly_spans.iter().any(|span| {
+            span.start <= tok.span.start
+                && tok.span.end <= span.end
+                && src
+                    .get(span.start as usize..span.end as usize)
+                    .is_some_and(|text| text.starts_with('`') || text.starts_with("$`"))
+        }) {
+            continue;
+        }
         let prev_index = index;
         if tok.kind == TokenKind::Ident && tok.text(src).is_ascii() {
             index = state.apply_word(tok.text(src), tokens, index, src, true);

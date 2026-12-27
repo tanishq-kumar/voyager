@@ -310,14 +310,18 @@ def test_falkordb_bolt_bridge_read_only_refuses_keyword_identifiers() -> None:
     for statement in (
         "MATCH (n:ZzBridgeRo) RETURN n.create AS c",
         "MATCH (n:ZzBridgeRo) RETURN n.set AS s",
-        "MATCH (n:ZzBridgeRo) RETURN n.`create` AS c",
-        "MATCH (n:ZzBridgeRo:`Set`) RETURN n",
-        "MATCH (n:ZzBridgeRo:`Delete`) RETURN n",
     ):
         with pytest.raises(ReadOnlyViolation) as exc_info:
             bridge.execute(statement)
         assert exc_info.value.code == "READ_ONLY_VIOLATION", statement
     assert driver.run_calls == []
+    for statement in (
+        "MATCH (n:ZzBridgeRo) RETURN n.`create` AS c",
+        "MATCH (n:ZzBridgeRo:`Set`) RETURN n",
+        "MATCH (n:ZzBridgeRo:`Delete`) RETURN n",
+    ):
+        assert bridge.execute(statement) == [{"x": 1}]
+    assert len(driver.run_calls) == 3
 
 
 def test_neo4j_bolt_bridge_read_only_keeps_server_side_mode() -> None:

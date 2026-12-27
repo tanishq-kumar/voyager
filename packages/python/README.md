@@ -271,9 +271,9 @@ writable client (`NativeClient.begin_transaction_sync`/`begin_transaction`, or
 the Rust `NativeClient::begin_transaction_with_options`) applies the same
 client-side check to every statement inside it unless the server product is
 positively recognised as Neo4j or Memgraph and Voyager opened the transaction
-in that engine's enforced read mode. Because the classifier is lexical, identifiers spelled like
-mutation keywords (for example `n.create`, `n.set`, `:Set`, `:Delete`, including
-backticked spellings) are also refused; use a `redis://` URI for server-side
+in that engine's enforced read mode. Because the classifier is lexical, unquoted identifiers spelled like
+mutation keywords (for example `n.create`, `n.set`, `:Set`, `:Delete`) are also refused, while
+backticked identifiers are treated as quoted names; use a `redis://` URI for server-side
 `GRAPH.RO_QUERY` if you need those identifiers. A DuckDB file is opened in
 DuckDB's own read-only mode. When Voyager cannot enforce read-only for a backend
 or a caller-supplied handle, construction raises `READ_ONLY_UNSUPPORTED` instead
@@ -284,8 +284,23 @@ are the security boundary. Raw statement strings are not keyword-scanned
 client-side on other backends, and a caller-supplied driver/bridge is never
 mutated.
 
-`protected=True` blocks destructive clauses, known destructive procedures, and
-SchemaManager drop helpers unless `allow_destructive=True` is also set.
+`protected=True` blocks destructive `Query` and `CompiledQuery` operations, known destructive
+procedures, SchemaManager drop helpers and destructive or unclassifiable bulk-plan statements
+unless `allow_destructive=True` is also set; raw statement strings handed directly to a Python
+session are not keyword-scanned client-side, so use the guarded helpers there. Protected profiles
+and `enforce_statement_policy(..., protected=True)` lex raw statements with the target engine's
+rules (SQL for PostgreSQL, Apache AGE and DuckDB; Cypher for Neo4j, Memgraph, FalkorDB, Relate and
+ISO GQL), refuse destructive clauses, known destructive procedures, schema and admin statements,
+lexical errors, unknown statement kinds and any procedure call in a Cypher statement that is not on
+its Cypher target's read-only allowlist (including calls after `YIELD`, after another `CALL`, or
+inside subqueries; PostgreSQL, PostgreSQL SQL/PGQ, Apache AGE outer SQL and `cypher()` bodies and
+DuckDB have no known read procedures, so SQL `CALL` is refused there and on target `unknown`;
+DuckDB keeps its own SQL read-statement allowlist), classify SQL `SELECT ... INTO` as a
+schema-creating write when a statement whose main verb is `SELECT` (including after `WITH`/CTEs
+and inside `EXPLAIN`) has any top-level `INTO` keyword not directly preceded by `AS` or `.` and not
+part of `INSERT INTO`, `MERGE INTO` or `COPY ... INTO` (so `SELECT 1 AS into`, `SELECT t.into
+FROM t` and string literals stay reads), and treat backticked names as quoted identifiers rather
+than keywords.
 `dry_run=True` still runs these governance checks without network I/O and
 reports `validated=False` for raw strings that were not parsed. The engine
 guard applies on a dry run only when an engine was explicitly selected or

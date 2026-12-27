@@ -52,11 +52,12 @@ pub enum GovernanceTarget {
     DuckPgq,
     /// Pre-connect Bolt where the server product is not yet confirmed.
     ///
-    /// For now this target uses the combined SQL and Cypher reading of
-    /// [`GovernanceTarget::Unknown`], which reports every flag either reading
-    /// finds. The SQL reading does not treat `//` as a comment, so
-    /// `MATCH (n) RETURN n // DROP TABLE t` reports a destructive `DROP` here,
-    /// while [`GovernanceTarget::CypherNeo4j`] reports a read.
+    /// This target classifies with the Neo4j Cypher reading as the primary
+    /// verdict and applies a flag-only FalkorDB reading (which treats a bare
+    /// carriage return inside `//` comments as comment text and keeps
+    /// FalkorDB backtick rules) so flags seen only there still surface. It does
+    /// not combine the SQL reading: `MATCH (n) RETURN n // DROP TABLE t` is a
+    /// read here, matching [`GovernanceTarget::CypherNeo4j`].
     CypherBoltAmbiguous,
     /// Target engine unknown: evaluates both SQL and Cypher readings.
     Unknown,
@@ -420,19 +421,19 @@ pub struct StatementVerdict {
     pub copy_streaming: Option<CopyStreamingKind>,
     /// Statement keyword disallowed under read-only enforcement.
     pub read_only_disallowed: Option<&'static str>,
-    /// Lexical error kind and byte offset, if lexing failed.
+    /// Lexical error kind and byte offset when lexing failed.
     ///
-    /// The classifiers in this release leave this `None` and report a lexer
-    /// error through [`Self::reason`] ([`VerdictReason::LexicalError`]) instead,
-    /// so that [`evaluate_policy`] keeps its existing decisions.
+    /// Set together with [`VerdictReason::LexicalError`], and every strictness
+    /// level except [`Strictness::ReportOnly`] refuses the verdict.
     pub lexical_error: Option<(LexErrorKind, u32)>,
     /// `true` when compiled metadata omitted `contains_mutation`.
     pub metadata_unknown_mutation: bool,
     /// `true` when compiled metadata omitted `contains_destructive_mutation`.
     pub metadata_unknown_destructive: bool,
     /// Coarse class [`evaluate_policy`] decides from: `Read`, `ReadPrefixedWrite`,
-    /// `GraphPatternWrite` (AST only), `Destructive` or `Unknown`, exactly as the
-    /// existing statement classification computes it.
+    /// `GraphPatternWrite`, `StandaloneWrite`, `Schema`, `Procedure`,
+    /// `Destructive` or `Unknown`, exactly as the statement classification
+    /// computes it.
     decision_class: StatementClass,
 }
 
@@ -457,6 +458,54 @@ impl StatementVerdict {
             lexical_error: None,
             metadata_unknown_mutation: false,
             metadata_unknown_destructive: false,
+        }
+    }
+
+    /// Merges the mutation and destructive flags of a secondary flag-only
+    /// reading, escalating this verdict to destructive or read-prefixed write
+    /// when the secondary reading reports a stricter result.
+    pub fn merge_flag_only_verdict(&mut self, secondary: &Self) {
+        if secondary.contains_mutation {
+            self.contains_mutation = true;
+        }
+        if secondary.contains_destructive {
+            self.contains_destructive = true;
+        }
+        if self.mutation_clause.is_none() {
+            self.mutation_clause = secondary.mutation_clause;
+        }
+        if self.destructive_clause.is_none() {
+            self.destructive_clause = secondary.destructive_clause;
+        }
+        if secondary.class == StatementClass::Destructive {
+            self.class = StatementClass::Destructive;
+            self.decision_class = StatementClass::Destructive;
+            self.reason = secondary.reason.clone();
+        } else if secondary.contains_mutation
+            && matches!(
+                self.class,
+                StatementClass::Read | StatementClass::ReadPrefixedWrite
+            )
+        {
+            self.class = StatementClass::ReadPrefixedWrite;
+            if matches!(
+                self.decision_class,
+                StatementClass::Read | StatementClass::ReadPrefixedWrite
+            ) {
+                self.decision_class = StatementClass::ReadPrefixedWrite;
+            }
+            if matches!(
+                self.reason,
+                VerdictReason::KnownReadKeyword(_)
+                    | VerdictReason::KnownReadProcedure(_)
+                    | VerdictReason::PlanOnlyExplain
+            ) {
+                self.reason =
+                    VerdictReason::ReadPrefixedMutation(self.mutation_clause.unwrap_or("mutation"));
+            }
+        }
+        if secondary.contains_schema {
+            self.contains_schema = true;
         }
     }
 }
@@ -508,56 +557,17 @@ impl PolicyRefusal {
     }
 }
 
-fn syntax_for_target(target: GovernanceTarget) -> legacy::GovernanceSyntax {
-    match target {
-        GovernanceTarget::PostgresPgq { .. }
-        | GovernanceTarget::Age { .. }
-        | GovernanceTarget::DuckPgq => legacy::GovernanceSyntax::Sql,
-        GovernanceTarget::CypherNeo4j
-        | GovernanceTarget::CypherMemgraph
-        | GovernanceTarget::CypherFalkorDb
-        | GovernanceTarget::CypherRelate
-        | GovernanceTarget::IsoGql => legacy::GovernanceSyntax::Cypher,
-        GovernanceTarget::CypherBoltAmbiguous | GovernanceTarget::Unknown => {
-            legacy::GovernanceSyntax::Unknown
-        }
-    }
-}
-
 /// Classifies a raw statement under `target` into a [`StatementVerdict`].
 ///
-/// The flags (`recognized`, `contains_mutation`, `contains_destructive`, and the
-/// clause keywords) come from the target-syntax statement classification: a
-/// statement is `recognized` only when it leads with a known read keyword or an
-/// allowlisted read-only procedure, so a statement such as `CREATE (n)` or
-/// `DROP TABLE t` reports `recognized == false`. [`StatementVerdict::class`] and
-/// [`StatementVerdict::reason`] describe the statement in more detail (for
-/// example [`StatementClass::GraphPatternWrite`] for `CREATE (n)` or
-/// [`StatementClass::Schema`] for `CREATE INDEX ...`); they are reporting only
-/// and do not change what [`evaluate_policy`] allows.
+/// The statement is lexed and classified with the target engine's lexical and
+/// clause rules. `recognized` is true for statements that start with a known
+/// read keyword or allowlisted read-only procedure (or one of the plan-only
+/// `EXPLAIN` forms kept from the branch base); other classes report their
+/// specific [`StatementClass`] and [`VerdictReason`]. [`evaluate_policy`]
+/// decides from the class and flags.
 #[must_use]
 pub fn classify_statement(statement: &str, target: GovernanceTarget) -> StatementVerdict {
-    let syntax = syntax_for_target(target);
-    let info = legacy::classify_statement_governance_for_syntax(statement, syntax);
-    let decision_class = if !info.recognized {
-        StatementClass::Unknown
-    } else if info.contains_destructive_mutation {
-        StatementClass::Destructive
-    } else if info.contains_mutation {
-        StatementClass::ReadPrefixedWrite
-    } else {
-        StatementClass::Read
-    };
-    let (class, reason) = report::report_class_and_reason(statement, syntax, &info);
-
-    let mut verdict = StatementVerdict::new(class, reason);
-    verdict.decision_class = decision_class;
-    verdict.contains_mutation = info.contains_mutation;
-    verdict.contains_destructive = info.contains_destructive_mutation;
-    verdict.recognized = info.recognized;
-    verdict.mutation_clause = info.mutation_clause;
-    verdict.destructive_clause = info.destructive_clause;
-    verdict
+    report::classify_statement_verdict(statement, target)
 }
 
 /// Classifies a compiled statement using `target`, bound parameter safety, and compilation metadata.
@@ -585,8 +595,9 @@ pub fn classify_compiled<P: ParamSafetyLookup + ?Sized>(
 /// Evaluates `verdict` against `strictness`, returning `Err(PolicyRefusal)` if blocked.
 ///
 /// The decision uses the coarse class the classifier computed alongside
-/// [`StatementVerdict::class`] (read, read-prefixed write, graph-pattern write,
-/// destructive or unknown), so the finer reported class and reason do not
+/// [`StatementVerdict::class`] (`Read`, `ReadPrefixedWrite`,
+/// `GraphPatternWrite`, `StandaloneWrite`, `Schema`, `Procedure`,
+/// `Destructive` or `Unknown`), so the finer reported class and reason do not
 /// change which statements are allowed. Reassigning `class` on a classified
 /// verdict does not change the decision.
 pub fn evaluate_policy(
@@ -686,15 +697,15 @@ pub fn evaluate_policy(
             StatementClass::Read
             | StatementClass::ReadPrefixedWrite
             | StatementClass::GraphPatternWrite
-            | StatementClass::StandaloneWrite
-            | StatementClass::Schema => Ok(()),
-            StatementClass::Procedure | StatementClass::Destructive | StatementClass::Unknown => {
-                Err(PolicyRefusal::new(
-                    ErrorCode::DestructiveOperationBlocked,
-                    clause,
-                    verdict.reason.clone(),
-                ))
-            }
+            | StatementClass::StandaloneWrite => Ok(()),
+            StatementClass::Schema
+            | StatementClass::Procedure
+            | StatementClass::Destructive
+            | StatementClass::Unknown => Err(PolicyRefusal::new(
+                ErrorCode::DestructiveOperationBlocked,
+                clause,
+                verdict.reason.clone(),
+            )),
         },
     }
 }

@@ -152,13 +152,15 @@ pub(crate) fn base_statement_word_subwords(text: &str) -> impl Iterator<Item = &
         .filter(|s| !s.is_empty())
 }
 
+/// Clause words that the flag-only sub-word scan reports as destructive on their own.
+pub(crate) const DESTRUCTIVE_CLAUSE_KEYWORDS: &[&str] = &["DELETE", "REMOVE", "DROP", "TRUNCATE"];
+
 /// Returns `true` for a clause word that the flag-only sub-word scan reports as
 /// destructive on its own.
 pub(crate) fn is_destructive_clause_word(word: &str) -> bool {
-    word.eq_ignore_ascii_case("DELETE")
-        || word.eq_ignore_ascii_case("REMOVE")
-        || word.eq_ignore_ascii_case("DROP")
-        || word.eq_ignore_ascii_case("TRUNCATE")
+    DESTRUCTIVE_CLAUSE_KEYWORDS
+        .iter()
+        .any(|kw| word.eq_ignore_ascii_case(kw))
 }
 
 #[cfg(test)]

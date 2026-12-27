@@ -199,6 +199,13 @@ impl NativeClient {
         Ok(conn.server_info())
     }
 
+    /// Acquires a pooled connection and returns the server-reported
+    /// `standard_conforming_strings` setting.
+    pub async fn standard_conforming_strings(&self) -> Result<bool> {
+        let conn = self.pool.acquire().await?;
+        Ok(conn.standard_conforming_strings())
+    }
+
     /// Probes whether the connected PostgreSQL server supports SQL/PGQ.
     ///
     /// Returns `Ok(None)` for non-PostgreSQL protocols. The capability is cached

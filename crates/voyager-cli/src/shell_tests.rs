@@ -294,6 +294,14 @@ fn shell_dialect_maps_every_protocol_dialect_product_and_scs_arm() {
             false,
             Some("Neo4j"),
             true,
+            DialectConfig::CYPHER_NEO4J,
+        ),
+        (
+            P::Bolt,
+            "memgraph",
+            false,
+            None,
+            true,
             DialectConfig::CYPHER_MEMGRAPH,
         ),
         (
@@ -302,6 +310,14 @@ fn shell_dialect_maps_every_protocol_dialect_product_and_scs_arm() {
             false,
             Some("Neo4j"),
             true,
+            DialectConfig::CYPHER_NEO4J,
+        ),
+        (
+            P::Bolt,
+            "falkordb",
+            false,
+            None,
+            true,
             DialectConfig::CYPHER_FALKORDB,
         ),
         (
@@ -309,6 +325,14 @@ fn shell_dialect_maps_every_protocol_dialect_product_and_scs_arm() {
             "falkor",
             false,
             Some("Neo4j"),
+            true,
+            DialectConfig::CYPHER_NEO4J,
+        ),
+        (
+            P::Bolt,
+            "falkor",
+            false,
+            None,
             true,
             DialectConfig::CYPHER_FALKORDB,
         ),
@@ -349,6 +373,14 @@ fn shell_dialect_maps_every_protocol_dialect_product_and_scs_arm() {
             "cypher_25",
             false,
             Some("Memgraph"),
+            true,
+            DialectConfig::CYPHER_MEMGRAPH,
+        ),
+        (
+            P::Bolt,
+            "cypher_25",
+            false,
+            None,
             true,
             DialectConfig::CYPHER_NEO4J,
         ),
@@ -468,24 +500,46 @@ fn profile_labels_the_lexer_rules_in_use() {
 }
 
 #[test]
-fn explicit_falkordb_dialect_wins_over_the_neo4j_server_product() {
-    let dialect = shell_dialect_for(
-        voyager_drivers::DatabaseProtocol::Bolt,
-        "falkordb",
-        false,
-        Some("Neo4j/5.26.0"),
-        true,
-    );
-    assert_eq!(dialect, DialectConfig::CYPHER_FALKORDB);
-    assert_ne!(dialect, DialectConfig::CYPHER_NEO4J);
-    let alias = shell_dialect_for(
-        voyager_drivers::DatabaseProtocol::Bolt,
-        "falkor",
-        false,
-        Some("Neo4j"),
-        true,
-    );
-    assert_eq!(alias, DialectConfig::CYPHER_FALKORDB);
+fn server_product_wins_over_conflicting_explicit_dialect() {
+    for dialect in ["falkordb", "falkor"] {
+        let resolved = shell_dialect_for(
+            voyager_drivers::DatabaseProtocol::Bolt,
+            dialect,
+            false,
+            Some("Neo4j/5.26.0"),
+            true,
+        );
+        assert_eq!(resolved, DialectConfig::CYPHER_NEO4J, "{dialect}");
+    }
+    let cases: [(&str, Option<&str>, DialectConfig); 6] = [
+        (
+            "memgraph",
+            Some("FalkorDB/4.14.0"),
+            DialectConfig::CYPHER_FALKORDB,
+        ),
+        (
+            "memgraph",
+            Some("Neo4j/5.26.0"),
+            DialectConfig::CYPHER_NEO4J,
+        ),
+        ("iso_gql", Some("Neo4j/5.26.0"), DialectConfig::CYPHER_NEO4J),
+        ("iso_gql", None, DialectConfig::ISO_GQL),
+        ("memgraph", None, DialectConfig::CYPHER_MEMGRAPH),
+        ("falkor", None, DialectConfig::CYPHER_FALKORDB),
+    ];
+    for (dialect, product, expected) in cases {
+        assert_eq!(
+            shell_dialect_for(
+                voyager_drivers::DatabaseProtocol::Bolt,
+                dialect,
+                false,
+                product,
+                true,
+            ),
+            expected,
+            "{dialect} product={product:?}"
+        );
+    }
     let inferred = shell_dialect_for(
         voyager_drivers::DatabaseProtocol::Bolt,
         "cypher",

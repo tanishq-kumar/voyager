@@ -31,17 +31,21 @@ use voyager_drivers::{
     ParamValue, ParsedUri, PoolConfig,
 };
 use voyager_lex::{DialectConfig, LexErrorKind, Lexer, Token, TokenKind, split_statements};
+use voyager_ogm::governance::GovernanceTarget;
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::Failure;
 use crate::exec_cmd::{
     ActiveCancelGuard, PostConnectServerInfo, QueryFormat, ResolvedConnection, ResolvedInput,
     RowSink, ShellArgs, cell_text, connect_database, connection_uses_age,
-    enforce_analyze_governance, enforce_raw_governance, engine_product, explain_plan, io_failure,
-    net_failure, net_failure_with_statement, parse_duration, plan_rows, query_format_output,
+    enforce_analyze_governance_with, enforce_raw_governance_with, engine_product, explain_plan,
+    governance_target_with_engine, io_failure, net_failure, net_failure_with_statement,
+    parse_duration, plan_rows, query_format_output, read_only_server_enforced,
     render_buffered_rows, resolve_connection, resolve_post_connect_spec_engine, usage_error,
     write_sink,
 };
+#[cfg(test)]
+use crate::exec_cmd::{enforce_analyze_governance, enforce_raw_governance};
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text, write_stderr_line};
 
 /// Entities sampled per label or relationship type when the shell loads its
@@ -536,10 +540,10 @@ impl Validator for StatementValidator {
 /// `iso_gql`/`gql` only selects ISO GQL on a Bolt connection, where the server
 /// can execute it.
 ///
-/// On Bolt, an explicit `memgraph`/`falkordb`/`falkor` dialect wins. The shell
-/// cannot tell an inferred `cypher` dialect from an explicit one (the resolved
-/// config does not record the source), so a generic `cypher` uses the product
-/// reported by the Bolt handshake and otherwise falls back to Neo4j.
+/// On Bolt the product reported by the handshake wins when it names Neo4j,
+/// Memgraph or FalkorDB; otherwise an explicit `memgraph`/`falkordb`/`falkor`
+/// dialect is used, `iso_gql`/`gql` selects ISO GQL on Bolt, and a generic
+/// `cypher` or unknown dialect falls back to Neo4j.
 fn shell_dialect(
     connection: &ResolvedConnection,
     server_product: Option<&str>,
@@ -583,21 +587,31 @@ fn shell_dialect_for(
         }
         DatabaseProtocol::Redis => DialectConfig::CYPHER_FALKORDB,
         DatabaseProtocol::Bolt => {
+            let product = server_product.map(str::to_ascii_lowercase);
+            if product
+                .as_deref()
+                .is_some_and(|value| value.contains("falkor"))
+            {
+                return DialectConfig::CYPHER_FALKORDB;
+            }
+            if product
+                .as_deref()
+                .is_some_and(|value| value.contains("memgraph"))
+            {
+                return DialectConfig::CYPHER_MEMGRAPH;
+            }
+            if product
+                .as_deref()
+                .is_some_and(|value| value.contains("neo4j"))
+            {
+                return DialectConfig::CYPHER_NEO4J;
+            }
             if matches!(dialect.as_str(), "iso_gql" | "gql") {
                 return DialectConfig::ISO_GQL;
             }
             match dialect.as_str() {
                 "memgraph" => DialectConfig::CYPHER_MEMGRAPH,
                 "falkordb" | "falkor" => DialectConfig::CYPHER_FALKORDB,
-                "cypher" => match server_product {
-                    Some(product) if product.to_ascii_lowercase().contains("memgraph") => {
-                        DialectConfig::CYPHER_MEMGRAPH
-                    }
-                    Some(product) if product.to_ascii_lowercase().contains("falkordb") => {
-                        DialectConfig::CYPHER_FALKORDB
-                    }
-                    _ => DialectConfig::CYPHER_NEO4J,
-                },
                 _ => DialectConfig::CYPHER_NEO4J,
             }
         }
@@ -3078,6 +3092,34 @@ impl ShellSession {
         self.dialect
     }
 
+    fn shell_standard_conforming_strings(&self) -> bool {
+        if self.resolved.parsed.protocol != voyager_drivers::DatabaseProtocol::Postgres {
+            return true;
+        }
+        self.dialect != DialectConfig::SQL_POSTGRES_SCS_OFF
+            && self.dialect != DialectConfig::sql_postgres_age(false)
+    }
+
+    fn shell_governance_target(&self) -> GovernanceTarget {
+        let scs = self.shell_standard_conforming_strings();
+        governance_target_with_engine(
+            &self.resolved,
+            self.server_info
+                .as_ref()
+                .and_then(|info| info.product.as_deref()),
+            scs,
+        )
+    }
+
+    fn shell_read_only_server_enforced(&self) -> bool {
+        let target = self.shell_governance_target();
+        if target == GovernanceTarget::CypherBoltAmbiguous {
+            false
+        } else {
+            read_only_server_enforced(&self.resolved, target)
+        }
+    }
+
     fn set_dialect(&mut self, dialect: DialectConfig) {
         self.dialect = dialect;
         self.buffer.set_dialect(dialect);
@@ -4048,7 +4090,14 @@ impl ShellSession {
             params: self.params.clone(),
             compiled: None,
         };
-        if let Err(error) = enforce_analyze_governance(&self.resolved, "shell", &input, analyze) {
+        if let Err(error) = enforce_analyze_governance_with(
+            &self.resolved,
+            "shell",
+            &input,
+            analyze,
+            self.shell_governance_target(),
+            self.shell_read_only_server_enforced(),
+        ) {
             return ShellReply::error(&error);
         }
         let cancel = CancelHandle::new();
@@ -4074,7 +4123,13 @@ impl ShellSession {
         if count > 1 {
             return ShellReply::error(&multiple_statement_error(statement, count));
         }
-        if let Err(error) = enforce_raw_governance(&self.resolved, "shell", statement) {
+        if let Err(error) = enforce_raw_governance_with(
+            &self.resolved,
+            "shell",
+            statement,
+            self.shell_governance_target(),
+            self.shell_read_only_server_enforced(),
+        ) {
             return ShellReply::error(&error);
         }
         let started = Instant::now();
