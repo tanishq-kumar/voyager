@@ -24,7 +24,7 @@ doctor:
     @echo "  [OK] sccache            : $(sccache --version 2>/dev/null || echo 'not installed')"
     @echo "  [OK] mold linker        : $(mold --version 2>/dev/null | cut -d' ' -f1-2 || echo 'not installed')"
     @echo "  [OK] Python Toolchain   : $(uv --version)"
-    @echo "  [OK] TypeScript Runtime : Bun v$(bun --version)"
+    @echo "  [OK] TypeScript Runtime : $(if [ -d packages/typescript ]; then echo "Bun v$(bun --version)"; else echo 'skipped (packages/typescript absent)'; fi)"
     @echo ""
     @echo "=== Auditing Dialect & Vendor TCK Suites ==="
     @uv run python test_data/tck/verify_tck.py
@@ -37,21 +37,32 @@ doctor:
     @Write-Host "  [OK] Nextest Runner     : cargo-nextest $( (cargo nextest --version)[0].Split(' ')[1] )"
     @Write-Host "  [OK] sccache            : $( (sccache --version).Trim() )"
     @Write-Host "  [OK] Python Toolchain   : $(uv --version)"
-    @Write-Host "  [OK] TypeScript Runtime : Bun v$(bun --version)"
+    @Write-Host "  [OK] TypeScript Runtime : $(if (Test-Path packages/typescript) { "Bun v$((bun --version).Trim())" } else { 'skipped (packages/typescript absent)' })"
     @Write-Host ""
     @Write-Host "=== Auditing Dialect & Vendor TCK Suites ===" -ForegroundColor Cyan
     @uv run python test_data/tck/verify_tck.py
     @Write-Host "`n[PASS] All environment checks completed successfully!" -ForegroundColor Green
 
 # Setup development dependencies across Rust, Python, and TypeScript
+[unix]
 setup:
     @echo "=== Setting up Python virtual environment ==="
     @uv sync --all-extras
     @echo "=== Setting up TypeScript workspace ==="
-    @bun install
+    @if [ -d packages/typescript ]; then bun install; else echo "[SKIP] packages/typescript not present; skipping bun install."; fi
     @echo "=== Fetching official conformance repositories ==="
     @uv run python scripts/fetch_conformance.py
     @echo "[PASS] Environment setup complete!"
+
+[windows]
+setup:
+    @Write-Host "=== Setting up Python virtual environment ==="
+    @uv sync --all-extras
+    @Write-Host "=== Setting up TypeScript workspace ==="
+    @if (Test-Path packages/typescript) { bun install } else { Write-Host "[SKIP] packages/typescript not present; skipping bun install." }
+    @Write-Host "=== Fetching official conformance repositories ==="
+    @uv run python scripts/fetch_conformance.py
+    @Write-Host "[PASS] Environment setup complete!" -ForegroundColor Green
 
 # Fetch or update official vendor conformance repositories (Apache AGE, FalkorDB)
 fetch-conformance:
@@ -625,50 +636,51 @@ prune-debug: prune
 
 # Run all Rust code examples (offline / no database needed)
 examples-rust:
-    uv run cargo run -p voyager-ogm --example 01_step_by_step_chaining
-    uv run cargo run -p voyager-ogm --example 02_semantic_shortcuts
-    uv run cargo run -p voyager-ogm --example 03_single_call_pattern
-    uv run cargo run -p voyager-ogm --example 04_expression_tree_builder
-    uv run cargo run -p voyager-ogm --example 05_direct_arena_allocation
-    uv run cargo run -p voyager-ogm --example 06_ast_optimizer_constant_folding
-    uv run cargo run -p voyager-ogm --example 07_explain_and_profile_queries
-    uv run cargo run -p voyager-ogm --example 08_schema_ddl_and_indexes
-    uv run cargo run -p voyager-ogm --example 09_mutation_builder
-    uv run cargo run -p voyager-ogm --example 10_bulk_ingest_compilation
-    uv run cargo run -p voyager-ogm --example 11_transactions_and_unit_of_work
-    uv run cargo run -p voyager-ogm --example 12_vector_and_fulltext_search
+    cargo run -p voyager-ogm --example 01_step_by_step_chaining
+    cargo run -p voyager-ogm --example 02_semantic_shortcuts
+    cargo run -p voyager-ogm --example 03_single_call_pattern
+    cargo run -p voyager-ogm --example 04_expression_tree_builder
+    cargo run -p voyager-ogm --example 05_direct_arena_allocation
+    cargo run -p voyager-ogm --example 06_ast_optimizer_constant_folding
+    cargo run -p voyager-ogm --example 07_explain_and_profile_queries
+    cargo run -p voyager-ogm --example 08_schema_ddl_and_indexes
+    cargo run -p voyager-ogm --example 09_mutation_builder
+    cargo run -p voyager-ogm --example 10_bulk_ingest_compilation
+    cargo run -p voyager-ogm --example 11_transactions_and_unit_of_work
+    cargo run -p voyager-ogm --example 12_vector_and_fulltext_search
 
 # Run all Python code examples (Beginner to Advanced, offline / no database needed)
 examples-python:
-    uv run python examples/python/01_hello_graph.py
-    uv run python examples/python/02_minimal_type_annotations.py
-    uv run python examples/python/03_custom_labels_and_constraints.py
-    uv run python examples/python/04_relationships_and_traversals.py
-    uv run python examples/python/05_oop_class_inheritance.py
-    uv run python examples/python/06_multihop_aggregations.py
-    uv run python examples/python/07_mutation_dsl.py
-    uv run python examples/python/08_multi_dialect_compilation.py
-    uv run python examples/python/09_enterprise_dialects.py
-    uv run python examples/python/10_query_optimizer_constant_folding.py
-    uv run python examples/python/11_query_profiling_and_explain.py
-    uv run python examples/python/12_vector_and_fulltext_search.py
-    uv run python examples/python/13_schema_ddl_and_indexes.py
-    uv run python examples/python/14_schema_validation.py
-    uv run python examples/python/15_topology_extraction.py
-    uv run python examples/python/16_spec_interchange.py
-    uv run python examples/python/17_database_bridges.py
-    uv run python examples/python/18_transactions_and_identity_map.py
-    uv run python examples/python/19_bulk_ingestion.py
-    uv run python examples/python/20_embedded_relate_bridge.py
-    uv run python examples/python/21_data_science_polars_streaming.py
-    uv run python examples/python/22_async_and_hybrid_sessions.py
-    uv run python examples/python/23_sqlalchemy_hybrid_bridge.py
-    uv run python examples/python/24_sqlalchemy_graph_table.py
-    uv run python examples/python/25_networkx_analytics.py
-    uv run python examples/python/26_query_path_visualization.py
-    uv run python examples/python/27_marimo_graphrag_demo.py
-    uv run python examples/python/29_native_rust_builder.py
-    uv run python examples/python/33_result_streaming.py
+    uv run --no-sync python examples/python/01_hello_graph.py
+    uv run --no-sync python examples/python/02_minimal_type_annotations.py
+    uv run --no-sync python examples/python/03_custom_labels_and_constraints.py
+    uv run --no-sync python examples/python/04_relationships_and_traversals.py
+    uv run --no-sync python examples/python/05_oop_class_inheritance.py
+    uv run --no-sync python examples/python/06_multihop_aggregations.py
+    uv run --no-sync python examples/python/07_mutation_dsl.py
+    uv run --no-sync python examples/python/08_multi_dialect_compilation.py
+    uv run --no-sync python examples/python/09_enterprise_dialects.py
+    uv run --no-sync python examples/python/10_query_optimizer_constant_folding.py
+    uv run --no-sync python examples/python/11_query_profiling_and_explain.py
+    uv run --no-sync python examples/python/12_vector_and_fulltext_search.py
+    uv run --no-sync python examples/python/13_schema_ddl_and_indexes.py
+    uv run --no-sync python examples/python/14_schema_validation.py
+    uv run --no-sync python examples/python/15_topology_extraction.py
+    uv run --no-sync python examples/python/16_spec_interchange.py
+    uv run --no-sync python examples/python/17_database_bridges.py
+    uv run --no-sync python examples/python/18_transactions_and_identity_map.py
+    uv run --no-sync python examples/python/19_bulk_ingestion.py
+    uv run --no-sync python examples/python/20_embedded_relate_bridge.py
+    uv run --no-sync python examples/python/21_data_science_polars_streaming.py
+    uv run --no-sync python examples/python/22_async_and_hybrid_sessions.py
+    uv run --no-sync python examples/python/23_sqlalchemy_hybrid_bridge.py
+    uv run --no-sync python examples/python/24_sqlalchemy_graph_table.py
+    uv run --no-sync python examples/python/25_networkx_analytics.py
+    uv run --no-sync python examples/python/26_query_path_visualization.py
+    uv run --no-sync python examples/python/27_marimo_graphrag_demo.py
+    uv run --no-sync python examples/python/29_native_rust_builder.py
+    uv run --no-sync python examples/python/32_declarative_relationship_navigation.py
+    uv run --no-sync python examples/python/33_result_streaming.py
 
 # Run live code examples (requires running database containers via `just up` or Compose runner)
 examples-live:

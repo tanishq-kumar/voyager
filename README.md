@@ -21,10 +21,10 @@ Pick the package that matches what you are building:
 | Compile and validate Query Specs and check connections with the `voyager` CLI | [`voyager-cli` on crates.io](https://crates.io/crates/voyager-cli) | `cargo install voyager-cli` |
 
 > [!IMPORTANT]
-> **Pre-1.0: minor releases may contain breaking changes.** Until 1.0.0, a new minor version (for example 0.4 → 0.5) can change the API, while patch releases (0.4.x) only fix bugs. Pin to a minor version and read the [CHANGELOG](CHANGELOG.md) before upgrading:
+> **Pre-1.0: minor releases may contain breaking changes.** Until 1.0.0, a new minor version (for example 0.5 → 0.6) can change the API, while patch releases (0.5.x) only fix bugs. Pin to a minor version and read the [CHANGELOG](CHANGELOG.md) before upgrading:
 >
-> - Python: `pip install "voyager-ogm>=0.4,<0.5"` (or `voyager-ogm~=0.4.0` in `pyproject.toml` / `requirements.txt`).
-> - Rust: `voyager-ogm = "0.4"` in `Cargo.toml` already stays on 0.4.x; Cargo never upgrades it to 0.5 on its own.
+> - Python: `pip install "voyager-ogm>=0.6,<0.7"` (or `voyager-ogm~=0.6.0` in `pyproject.toml` / `requirements.txt`).
+> - Rust: `voyager-ogm = "0.6"` in `Cargo.toml` already stays on 0.6.x; Cargo never upgrades it to 0.7 on its own.
 
 ### Python
 
@@ -70,6 +70,7 @@ Some integrations live behind extras so the base install stays small:
 | `sqlalchemy` | `sqlalchemy` | SQLAlchemy interop and SQLAlchemy-backed query compilation (`HybridSession`) | `pip install "voyager-ogm[sqlalchemy]"` |
 | `analytics` | `networkx` | NetworkX graph export via `to_networkx()` | `pip install "voyager-ogm[analytics]"` |
 | `notebook` | `marimo`, `anywidget`, `traitlets` | Interactive `show()` / `explore()` viewer widget in Marimo and Jupyter/VS Code notebooks | `pip install "voyager-ogm[notebook]"` |
+| `cli` | `voyager-cli` (same version as `voyager-ogm`) | The `voyager` command (with the short `voy` alias in release archives) | `pip install "voyager-ogm[cli]"` |
 
 In a uv project, swap `pip install` for `uv add` (or use `uv pip install` for an existing environment). Combine extras in one command, with pip:
 
@@ -83,7 +84,7 @@ or with uv:
 uv add "voyager-ogm[neo4j,sqlalchemy]"
 ```
 
-> The `duckdb` and `age` extras carry a `python_version < '3.14'` marker, so on Python 3.14 they install without their driver. The FalkorDB/Redis bridge uses the `falkordb` package, which has no extra: `pip install falkordb`.
+> The `duckdb` and `age` extras install their drivers on every supported Python version, including 3.14. The FalkorDB/Redis bridge uses the `falkordb` package, which has no extra: `pip install falkordb`.
 
 #### Pre-releases
 
@@ -99,7 +100,7 @@ or with uv:
 uv pip install --prerelease allow --index https://test.pypi.org/simple/ --default-index https://pypi.org/simple/ --index-strategy unsafe-best-match voyager-ogm
 ```
 
-The Rust crates publish pre-releases to crates.io. Cargo never selects them for a plain `voyager-ogm = "0.4"` requirement, so pin the exact version to try one, e.g. `cargo add voyager-ogm@=0.5.0-alpha.1`.
+The Rust crates publish pre-releases to crates.io. Cargo never selects them for a plain `voyager-ogm = "0.6"` requirement, so pin the exact version to try one, e.g. `cargo add voyager-ogm@=0.6.0-alpha.1`.
 
 ### Rust
 
@@ -138,7 +139,7 @@ cargo add voyager-ogm --no-default-features
 cargo add voyager-drivers
 ```
 
-The default features are `bolt`, `postgres`, `redis`, and `arrow`:
+The default features are `bolt`, `postgres`, `redis`, `arrow`, and `tls`:
 
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
@@ -146,6 +147,7 @@ The default features are `bolt`, `postgres`, `redis`, and `arrow`:
 | `postgres` | yes | PostgreSQL wire client (Apache AGE, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)) |
 | `redis` | yes | Redis RESP2/RESP3 client (FalkorDB) |
 | `arrow` | yes | Arrow result batches (`rows_to_record_batch`) |
+| `tls` | yes | TLS via rustls for Bolt (`bolt+s`/`neo4j+s`/`memgraph+s`), Redis (`rediss`/`falkordbs`) and PostgreSQL/AGE (`sslmode`) |
 | `testkit` | no | Mock engine and `BoltStubServer` for tests |
 
 For example, a Bolt-only build:
@@ -356,10 +358,8 @@ query = (
 # 1. Compile to openCypher (Neo4j, Memgraph, FalkorDB)
 cypher = query.compile("cypher")
 print(cypher.statement)
-# MATCH (p:Person)-[w:WORKS_AT]->(c:Company)
-# WHERE (p.age >= $__v0) AND (c.name = $__v1)
-# RETURN p.name, p.age, c.name AS company_name
-# ORDER BY p.name ASC LIMIT 10
+# MATCH (p:Person)-[w:WORKS_AT]->(c:Company {name: $__v0}) WHERE p.age >= $__v1 RETURN p.name, p.age, c.name AS company_name ORDER BY p.name ASC LIMIT 10
+# Parameters: $__v0 = 'Acme Corp', $__v1 = 21
 
 # 2. Compile to SQL:2023 PGQ (DuckDB DuckPGQ; PostgreSQL SQL/PGQ experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)
 pgq = query.compile("sql_pgq", graph_name="corp_graph")
@@ -431,9 +431,8 @@ query = (
 )
 
 # Optimized query emitted to the database:
-# MATCH (_user_0:Person {city: $__v0})-[_action_0:PERFORMED]->(_event_0:Event)
-# WHERE (_event_0.duration_sec >= _user_0.base_quota + 604800)  <-- Folded at compile time
-# RETURN _user_0.name, _event_0.type
+# MATCH (user:Person {city: $__v0})-[action:PERFORMED]->(event:Event) WHERE event.duration_sec >= (user.base_quota + $__v1) RETURN user.name, event.type
+# Parameters: $__v0 = 'London', $__v1 = 604800  <-- 7 * 24 * 60 * 60 folded to 604800 at compile time
 ```
 
 ### 4. Complex Expressions & Graph Functions
@@ -545,7 +544,7 @@ Models are registered under a module-qualified identity (`package.module.Model`)
 
 ## Database Compatibility
 
-Voyager is verified against 6 database backends:
+Voyager is verified against 7 database backends:
 
 | Database             | Dialect / Standard                                      | Connection / Transport   |
 | :------------------- | :------------------------------------------------------ | :----------------------- |
@@ -555,6 +554,7 @@ Voyager is verified against 6 database backends:
 | **DuckDB & DuckPGQ** | SQL:2023 PGQ (`GRAPH_TABLE`) — **generally available SQL/PGQ target Voyager supports today** | In-Memory / Arrow FFI    |
 | **FalkorDB**         | openCypher                                              | Redis RESP / Bolt        |
 | **PostgreSQL**       | Relational / Recursive SQL (14–19)<br>SQL:2023 PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) | PostgreSQL Wire Protocol |
+| **Relate (embedded)**| openCypher                                              | In-process (`relate://`, `relatedb://`) |
 
 Cypher compatibility per engine:
 
@@ -575,6 +575,8 @@ The `cypher` dialect keeps emitting the openCypher subset every engine accepts. 
 > **SQL/PGQ target availability:** DuckPGQ (the DuckDB extension) is the generally available SQL/PGQ target Voyager supports today. Other databases such as Oracle Database 23ai ship SQL/PGQ (`GRAPH_TABLE`) but are not Voyager targets yet. PostgreSQL SQL/PGQ (`sql_pgq`) stays experimental and is tested against a PostgreSQL 19 Beta 1-3 build (`postgres:19beta3`): no released PostgreSQL version has SQL/PGQ, because the feature was reverted before PostgreSQL 19 GA and removed from master, and the PostgreSQL 20 development branch has no SQL/PGQ grammar. Voyager probes server catalog support (`pg_catalog.pg_propgraph_element`) rather than checking version numbers: `voyager doctor` emits a coded warning (`POSTGRES_PGQ_UNSUPPORTED`) and `Session.execute()` raises `POSTGRES_PGQ_UNAVAILABLE` when you execute a compiled `sql_pgq` query against a PostgreSQL server without SQL/PGQ. Raw SQL strings passed to `Session.execute()` are not capability-checked, because plain text carries no dialect metadata; compile the query with `dialect="sql_pgq"` to get the coded error.
 
 > **DuckPGQ variable-length paths:** DuckPGQ element pattern quantifiers cannot express Cypher trail results: a quantifier that allows zero hops omits the 0-hop self match, and one that allows more than one hop returns deduplicated reachable endpoints instead of one row per path, which differs from Cypher trail semantics data-dependently (a fixed-length `hops(2, 2)` can agree on one graph and differ on another). Voyager refuses every DuckPGQ quantifier other than `hops(1, 1)` with `UNSUPPORTED_FEATURE` at compile time and emits no warning, including fixed-length `hops(n, n)` with `n > 1` that previously compiled. Unbounded upper bounds (`{1,}`, `hops(1, "unbounded")`) are also refused with `UNSUPPORTED_FEATURE`. Write the hops explicitly as a chain of single-hop relationships (or use `hops(1, 1)`) when compiling for DuckPGQ.
+
+> **Cross-engine query caveats:** `=~` (the `regex` operator) is emitted unchanged and follows the target's match mode: Neo4j and embedded Relate require the pattern to match the whole string, while FalkorDB and Apache AGE match a substring, so anchor the pattern (`^...$`) when you need whole-string matching on every engine (SQL/PGQ, DuckPGQ and ISO GQL reject the operator). On Apache AGE, `UNWIND null` (or `UNWIND $items` with `None`) returns one row whose value is `null`, whereas Neo4j, FalkorDB and Relate return no rows. FalkorDB's `toInteger` floors negative floats (`toInteger(-3.7)` returns `-4`), while Neo4j, Apache AGE, PostgreSQL SQL/PGQ, DuckPGQ and Relate truncate toward zero (`-3`). `fn.cardinality(x)` emits SQL `CARDINALITY(x)` directly for array columns on PostgreSQL SQL/PGQ; `fn.size(x)` also handles arrays through its JSONB dispatch and returns character length for strings.
 
 > **SQL/PGQ and DuckPGQ function semantics:** `toInteger`/`toFloat` conversions use a compact guarded lowering and match Neo4j's result and error behavior for ordinary inputs. `toInteger` truncates toward zero, maps booleans to `1`/`0`, saturates out-of-range floating-point values to the signed 64-bit range and maps `NaN` to `0`. String operands allow an optional sign, decimal point and exponent (no surrounding whitespace; `'1.'` and `'.5'` are valid) and are range-checked as decimals: in-range values truncate toward zero (for example `'9.223372036854775e18'` -> `9223372036854775000` and `'-9223372036854775807.9'` -> `-9223372036854775807`), while out-of-range values such as `'1e400'`, `'9223372036854775808'`, `'9223372036854775807.9'` and `'-9223372036854775808.4'` raise a runtime database error on both dialects instead of returning `NULL` or a saturated integer; non-numeric strings, `'true'`/`'false'`, `'NaN'` and `'Infinity'` return `NULL`, and exponent fields with 11 or more digits or values `<= -2147483648` or `> 2147483648` return `NULL` (`2147483648` itself raises as out of range). `toFloat` trims ASCII spaces, tabs, newlines, carriage returns, form feeds and vertical tabs, accepts only `NaN`/`Infinity`/`+Infinity`/`-Infinity` in that spelling, preserves the sign of negative zero (`'-0'`, `'-0.0'`, `'-0.000'` and `'-0e5'` give `-0.0`), and converts numeric strings as IEEE doubles so `'1e400'` is `Infinity`, `'-1e400'` is `-Infinity`, `'1e-400'` is `0.0` and `'-1e-400'` is `-0.0` across literals and runtime values on fresh connections/plans on both dialects. `sql_pgq` dispatches on `pg_typeof`, preserving DOUBLE precision (for example `9223372036854774784.0` converts exactly to `9223372036854774784`), wrapping parameters at each reference as `(ARRAY[$p])[1]`, and guarding numeric, double and integer casts so fresh-plan constant folding cannot raise on untaken overflow/underflow branches; runtime `toInteger` text range checks use PostgreSQL `numeric`, so text strings with more than PostgreSQL numeric's 16383 fractional digits raise a runtime error (compile-time string literals still fold exactly), exponent fields outside the bounds above return `NULL`, negative-exponent underflow returns `0`, and `toFloat` handles long fractions through PostgreSQL's double-precision input parser (for example `'1.'` followed by 20000 zeros is `1.0` and `'9.'` followed by 17000 nines is `10.0`). A runtime string parameter `'true'`/`'false'` returns `NULL`, booleans and boolean expressions return `1`/`0` for `toInteger` and `NULL` for `toFloat`, and `toInteger` rejects surrounding whitespace while `toFloat` accepts the whitespace set above. `duck_pgq` dispatches on `typeof(x)`: integer types cast directly without a lossy `DOUBLE` round-trip, `FLOAT`/`DOUBLE` saturate to the 64-bit range, `BOOLEAN` maps to `1`/`0` for `toInteger` and `NULL` for `toFloat`, `DECIMAL` values convert from their text through `DECIMAL(38,19)` (up to 19 fractional digits are exact; longer scales can round) and out-of-range `DECIMAL` values saturate to the signed 64-bit range like PostgreSQL `NUMERIC` and Neo4j floating-point values, and `VARCHAR` uses regex validation plus `DECIMAL(38,19)` whose out-of-range strings raise a runtime database error (up to 19 fractional digits are exact, longer fractions or values/exponents outside the 38-digit decimal range can round, truncate or underflow; for example a `DECIMAL` cast can turn `'9.'` followed by 17000 nines into `10`, and `'0.'` followed by 1500 zeros and `1e1501` returns `0` on DuckPGQ where PostgreSQL and Neo4j return `1`). `size()` returns the element count for list/array operands and character count for strings (including runtime list parameters on PostgreSQL; the outer list dimension is counted for homogeneous nested lists such as `[[1, 2], [3, 4]]` and `[[], []]`, while ragged nested lists are rejected at bind time as malformed PostgreSQL arrays instead of matching Neo4j/DuckPGQ's outer length), rejects map and scalar literals at compile time, and returns `NULL` for other runtime values such as a map parameter or numeric column instead of raising (raw psycopg callers must encode map parameters themselves; the Voyager bridge/native/CLI lanes adapt them and return `NULL`). On PostgreSQL an untyped runtime string parameter whose value is a PostgreSQL array literal is interpreted as an array by parameter wrappers (`'{}'` gives `0` instead of Neo4j's `2`, and `'{a,b}'` gives `2` instead of `5`), and boolean `toFloat` yields `NULL` instead of raising a type error. `left`/`right`/`round` refuse literal negative lengths or precision at compile time and raise a runtime error for negative parameter values.
 

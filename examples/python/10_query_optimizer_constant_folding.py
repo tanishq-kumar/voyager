@@ -3,7 +3,7 @@
 Teaches:
     - Compile-time arithmetic reduction across nested AST sub-expressions in Rust
     - Safe constant folding boundaries: untyped property expressions like `((u.age + 10) + 20)` stay intact (reassociation only runs on non-folding literal-only integer subtrees), and `+ 0` identity folding is limited to known integer subtrees so IEEE signed-zero addition stays with the engine
-    - Index seek predicate pushdown hoisting: `u.age == (10 + 15)` folded to `{age: 25}`
+    - Index seek predicate pushdown hoisting: `u.age == (10 + 15)` folds to 25 and pushes into the node pattern (`u:User {age: $__v0}`)
     - Pruning redundant AST binary operators and lowering parameter counts
     - Cross-dialect emission across openCypher, ISO GQL, and SQL:2023 PGQ
 

@@ -9,6 +9,8 @@ Teaches:
         * `"age"`: Apache AGE Cypher-in-SQL extension for PostgreSQL
     - How multi-labels compile differently: `:Person:Engineer` (Cypher) vs `Person&Engineer` (GQL),
       and why SQL:2023 PGQ needs a single-label model (`IS "Engineer"`)
+    - SQL/PGQ rejects element-pattern quantifiers, so the SQL/PGQ branch uses a
+      single-hop traversal while openCypher and ISO GQL use `.hops(1, 2)`
     - Specifying graph schema names for SQL:2023 PGQ (`graph_name="infra_graph"`)
 
 Prerequisites:
@@ -83,14 +85,14 @@ def main() -> None:
     print(f"    Parameters: {cypher.parameters}\n")
 
     # 2. Compile to SQL:2023 PGQ (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build).
-    # The same traversal is rebuilt from the single-label model; using `query`
-    # here raises UnsupportedFeature because `:Person:Engineer` is a label
-    # conjunction that a GRAPH_TABLE node pattern cannot express.
+    # The same traversal is rebuilt from the single-label model without `.hops(...)`:
+    # using `query` here raises UnsupportedFeature because `:Person:Engineer` is a
+    # label conjunction that a GRAPH_TABLE node pattern cannot express, and
+    # `hops(1, 2)` is an element-pattern quantifier that SQL/PGQ rejects.
     pgq_eng = SingleLabelEngineer.alias("eng")
     pgq_query = (
         Query.match(pgq_eng)
         .to(maint)
-        .hops(1, 2)
         .node(svc)
         .where(
             pgq_eng.experience_years >= 5,

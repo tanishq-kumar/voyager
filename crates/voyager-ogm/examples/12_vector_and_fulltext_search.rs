@@ -106,6 +106,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("score"),
     );
     b_ft.where_gte("score", "", 0.75);
+    b_ft.r#return()
+        .field("doc", "", None::<String>)
+        .field("score", "", None::<String>);
     let (arena_ft, root_ft) = b_ft.build();
     let mut cypher_emitter = CypherEmitter::new();
     let compiled_ft = cypher_emitter.visit_query(&arena_ft, root_ft)?;

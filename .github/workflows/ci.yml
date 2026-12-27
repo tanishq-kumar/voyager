@@ -98,6 +98,8 @@ jobs:
               - 'uv.lock'
               - 'test_data/**'
               - 'tests/**'
+              - 'examples/**'
+              - 'justfile'
               - '.github/workflows/ci.yml'
 
   # =========================================================================
@@ -398,6 +400,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: just doc-check
 
+      - name: Run Offline Rust Examples
+        if: matrix.os == 'ubuntu-latest'
+        run: just examples-rust
+
       - name: Check CLI startup with a 1 MiB main-thread stack
         if: matrix.os == 'ubuntu-latest'
         run: just cli-stack-check
@@ -480,6 +486,10 @@ jobs:
             echo "::warning::Skipping live DuckPGQ tests: duckpgq extension unavailable on ${{ runner.os }}/${{ runner.arch }}"
             echo "installed=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Run Offline Python Examples
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: uvx --from rust-just==1.59.0 just examples-python
 
       - name: Run Pytest Suite (Unit & Functional Tests)
         run: uv run --all-extras --no-extra cli --python ${{ matrix.python-version }} pytest -m "not live"

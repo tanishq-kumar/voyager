@@ -45,6 +45,7 @@ To work on Voyager locally, make sure you have the following installed:
 3. **uv**: Fast Python package installer (`curl -LsSf https://astral.sh/uv/install.sh` or `winget install astral-sh.uv`)
 4. **just**: Command runner (`cargo install just` or `winget install Casey.Just`)
 5. **Docker or Podman** (optional): Needed for running live database integration tests
+6. **Bun** (optional): Used by the TypeScript workspace targets when `packages/typescript` exists; `just setup` and `just doctor` skip Bun while that directory is absent.
 
 **MSRV policy**: the minimum supported Rust version is declared in the workspace `Cargo.toml` (`rust-version`) and checked by the CI MSRV job. It trails the current stable Rust release and is raised only in minor releases, never in a patch release; update the README badges and MSRV sections in the same change.
 
@@ -62,7 +63,7 @@ To work on Voyager locally, make sure you have the following installed:
    ```bash
    just setup
    ```
-   This installs the Python dependencies into a local virtual environment and fetches the official conformance corpora. The recipe also runs `bun install`; that only matters once the TypeScript workspace (`packages/typescript`) exists, and it is not part of this repository yet.
+   This installs the Python dependencies into a local virtual environment and fetches the official conformance corpora. The recipe runs `bun install` only when the TypeScript workspace (`packages/typescript`) exists; that directory is not part of this repository yet, so `just setup` and `just doctor` skip Bun.
 
 3. **Verify your toolchain**:
    ```bash
@@ -188,13 +189,13 @@ just ci
 
 Voyager is structured as a monorepo:
 
-* `crates/voyager-lex`: Shared zero-dependency, `no_std` dialect-aware lexer and statement splitter; the compiler, drivers and CLI move onto it in later stages of #570.
-* `crates/voyager-ogm`: Core query compiler — fluent builder, AST arena, optimizer, multi-dialect emitters (openCypher, SQL:2023 PGQ, ISO GQL, Apache AGE), schema registry, Arrow bridge.
-* `crates/voyager-drivers`: Native async driver layer — Bolt (Neo4j, Memgraph), PostgreSQL wire (Apache AGE, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)), Redis RESP (FalkorDB), connection pooling, native transactions.
-* `crates/voyager-cli`: The `voyager` binary — diagnostics (`doctor`), plus early `compile`/`bench` placeholders (the release archives add the short alias `voy`).
+* `crates/voyager-lex`: Shared zero-dependency, `no_std` dialect-aware lexer and statement splitter used by `voyager-ogm`, `voyager-drivers`, `voyager-cli` and `voyager-pyo3`.
+* `crates/voyager-ogm`: Core query compiler — fluent builder, AST arena, optimizer, multi-dialect emitters (openCypher, Cypher 25, SQL:2023 PGQ, ISO GQL, Apache AGE), statement governance, schema registry and diffing, configuration and migrations, and Arrow bridge.
+* `crates/voyager-drivers`: Native async driver layer — Bolt (Neo4j, Memgraph), PostgreSQL wire (Apache AGE, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)), Redis RESP (FalkorDB), TLS via rustls, connection pooling, native transactions, introspection and migration storage.
+* `crates/voyager-cli`: The `voyager` binary — `compile`, `exec`, `explain`, interactive `shell`, `validate`, `fmt`, `errors`, `completions`, `doctor`, `introspect`, `init`, `config`, `trust` and schema migrations (`migrate`); release archives also add the short `voy` alias.
 * `crates/voyager-pyo3`: PyO3 native extension for the Python package (not published to crates.io; built into the wheel by maturin).
 * `packages/python/voyager_ogm`: Python SDK — sessions, models, bridges, Polars streaming, graph viewer.
-* `examples/`: Progressive Python learning path (01-31) plus a README cross-indexing the Rust examples in `crates/*/examples/`.
+* `examples/`: Progressive Python learning path (01–33, including the interactive notebook 28 and live database examples 30–31) plus a README cross-indexing the Rust examples in `crates/*/examples/` (offline in `voyager-ogm`, live in `voyager-drivers`).
 * `benchmarks/`: Benchmark scripts, `benchmark_summary.json`, the published SVGs; see `benchmarks/README.md`.
 * `scripts/`: Release, benchmark, smoke-test, and conformance-fetch automation.
 * `spec/`: The query-spec JSON schema (`query_spec.v1.schema.json`).
