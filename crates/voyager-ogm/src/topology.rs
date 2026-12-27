@@ -476,6 +476,7 @@ impl GraphTopology {
 
     /// Serializes the graph topology into a JSON string.
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub fn to_json(&self) -> Result<String> {
         serde_json::to_string(self).map_err(|e| crate::error::Error::EmissionError(e.to_string()))
     }

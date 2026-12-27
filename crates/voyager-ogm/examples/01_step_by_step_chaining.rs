@@ -11,7 +11,7 @@
 //! - Crates: voyager-ogm
 //!
 //! Run with:
-//! `cargo run --example 01_step_by_step_chaining`
+//! `cargo run -p voyager-ogm --example 01_step_by_step_chaining`
 
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::emitters::{CypherEmitter, IsoGqlEmitter, SqlPgqEmitter};

@@ -1512,7 +1512,7 @@ impl QueryBuilder {
     ///
     /// No `RETURN` clause is emitted, so callers can add filters with
     /// [`Self::where_property`] / [`Self::where_expr`] and project the targets
-    /// with [`Self::select_expr`] and [`Self::r#return`].
+    /// with [`Self::select_expr`] and [`Self::return`].
     pub fn navigate_relationship(&mut self, spec: &RelationshipNavigationSpec) -> &mut Self {
         self.r#match();
         self.node_with_props(
@@ -3928,7 +3928,7 @@ impl QueryBuilder {
         self.finish(false)
     }
 
-    /// Compiles this query for `dialect` using [`crate::compile`].
+    /// Compiles this query for `dialect` using [`crate::compile()`].
     ///
     /// Optimization defaults to [`crate::OptimizationLevel::Standard`] via
     /// [`crate::CompileOptions::default()`]; pass

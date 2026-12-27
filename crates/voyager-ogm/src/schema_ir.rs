@@ -2,7 +2,7 @@
 //!
 //! Defines the canonical, JSON-serializable schema representation shared by
 //! declared OGM models (`SchemaRegistry`), live database introspection
-//! (`voyager-drivers::introspect`), the CLI, and Python `export_schema` /
+//! (`voyager_drivers::introspect`), the CLI, and Python `export_schema` /
 //! `introspect_schema`.
 
 use std::collections::{BTreeMap, BTreeSet};

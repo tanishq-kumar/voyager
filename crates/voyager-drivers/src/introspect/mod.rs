@@ -56,6 +56,7 @@ pub mod parse;
 #[cfg(feature = "postgres")]
 mod pgq;
 #[cfg(feature = "postgres")]
+#[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
 pub use pgq::{
     PGQ_UNSUPPORTED_WARNING_CODE, PgqSupport, no_pgq_support_message, pgq_unavailable_guidance,
     probe_pgq_support,

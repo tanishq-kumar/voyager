@@ -18,7 +18,7 @@ cargo add voyager-ogm
 
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
-| `serde` | yes | `serde` and `serde_json` derives, Query Spec (`spec`), Schema IR (`schema_ir`), and AST serialization |
+| `serde` | yes | Serialization derives on AST, schema, topology, governance, optimizer, compiler and error types, and the `schema_ir`, `spec` (including `spec::export`) and `SchemaDiff`/`SchemaChange` APIs; required by `config` and `migrations` |
 | `migrations` | no | Versioned schema migrations engine, `voyager.sum` checksums (`sha2`), and drift/lint helpers |
 | `config` | no | Project configuration discovery and serialization (`voyager.toml`, `.voyager.local.toml`, `pyproject.toml`), `.env` parsing, and `schema_command` trust |
 | `arrow` | no | Apache Arrow bridge (`arrow-array`, `arrow-schema`) for columnar results |
@@ -192,12 +192,14 @@ More runnable examples live in [`crates/voyager-ogm/examples`](https://github.co
 
 ## Supported dialects
 
-| Dialect | Emitter | Targets |
-| :--- | :--- | :--- |
-| openCypher 9 / Cypher 25 | `CypherEmitter::new()` | Neo4j, Memgraph, FalkorDB |
-| SQL:2023 PGQ (`GRAPH_TABLE`) | `SqlPgqEmitter::new("graph_name")` | DuckDB/DuckPGQ, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) |
-| ISO GQL (ISO/IEC 39075:2024) | `IsoGqlEmitter::new()` | Standard GQL engines |
-| Apache AGE | `AgeEmitter::new("age_graph")` | Cypher-in-SQL on PostgreSQL |
+Compile through `compile` or `QueryBuilder::compile` with a `Dialect`: it selects the emitter flavour for Cypher 25, FalkorDB and DuckPGQ, runs the optimizer and engine guards, and returns a `CompiledQuery`. The low-level emitters below implement `AstVisitor` directly, skip the optimizer and engine guards, and do not switch flavours by themselves; use them only for raw AST emission.
+
+| Dialect | `Dialect` | Low-level emitter | Targets |
+| :--- | :--- | :--- | :--- |
+| openCypher 9 / Cypher 25 | `Dialect::Cypher`, `Dialect::Cypher25` | `CypherEmitter` | Neo4j, Memgraph, FalkorDB |
+| SQL:2023 PGQ (`GRAPH_TABLE`) | `Dialect::SqlPgq`, `Dialect::DuckPgq` | `SqlPgqEmitter` | DuckDB/DuckPGQ, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) |
+| ISO GQL (ISO/IEC 39075:2024) | `Dialect::IsoGql` | `IsoGqlEmitter` | Standard GQL engines |
+| Apache AGE | `Dialect::Age { graph_name }` | `AgeEmitter` | Cypher-in-SQL on PostgreSQL |
 
 `CompileOptions` carries an optional `engine: Option<EngineTarget>` (set it with
 `CompileOptions::with_engine`) and an optional `engine_version: Option<String>`

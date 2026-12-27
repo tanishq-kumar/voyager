@@ -1,4 +1,4 @@
-//! # Thread-Safe LRU Compiled Query Cache (`voyager-ogm::cache`)
+//! # Thread-Safe LRU Compiled Query Cache (`voyager_ogm::cache`)
 //!
 //! Provides an in-memory, thread-safe Least Recently Used (LRU) query compilation cache.
 //! Eliminates repetitive AST traversals and string allocations for high-frequency queries

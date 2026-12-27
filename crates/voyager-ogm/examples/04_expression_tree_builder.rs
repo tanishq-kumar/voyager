@@ -11,7 +11,7 @@
 //! - Crates: voyager-ogm
 //!
 //! Run with:
-//! `cargo run --example 04_expression_tree_builder`
+//! `cargo run -p voyager-ogm --example 04_expression_tree_builder`
 
 use voyager_ogm::ast::BinaryOp;
 use voyager_ogm::builder::QueryBuilder;

@@ -134,6 +134,17 @@ cli-stack-check:
 test-doc:
     uv run cargo test --doc --workspace
 
+# Check rustdoc builds with warnings denied for every published crate (all features and no default features)
+doc-check:
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-lex --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-lex --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-ogm --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-ogm --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-drivers --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-drivers --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-cli --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p voyager-cli --no-default-features
+
 # Run snapshot tests with cargo-insta
 test-snapshot:
     uv run cargo insta test --workspace
@@ -614,13 +625,13 @@ prune-debug: prune
 
 # Run all Rust code examples (offline / no database needed)
 examples-rust:
-    uv run cargo run --example 01_step_by_step_chaining
-    uv run cargo run --example 02_semantic_shortcuts
-    uv run cargo run --example 03_single_call_pattern
-    uv run cargo run --example 04_expression_tree_builder
-    uv run cargo run --example 05_direct_arena_allocation
-    uv run cargo run --example 06_ast_optimizer_constant_folding
-    uv run cargo run --example 07_explain_and_profile_queries
+    uv run cargo run -p voyager-ogm --example 01_step_by_step_chaining
+    uv run cargo run -p voyager-ogm --example 02_semantic_shortcuts
+    uv run cargo run -p voyager-ogm --example 03_single_call_pattern
+    uv run cargo run -p voyager-ogm --example 04_expression_tree_builder
+    uv run cargo run -p voyager-ogm --example 05_direct_arena_allocation
+    uv run cargo run -p voyager-ogm --example 06_ast_optimizer_constant_folding
+    uv run cargo run -p voyager-ogm --example 07_explain_and_profile_queries
     uv run cargo run -p voyager-ogm --example 08_schema_ddl_and_indexes
     uv run cargo run -p voyager-ogm --example 09_mutation_builder
     uv run cargo run -p voyager-ogm --example 10_bulk_ingest_compilation

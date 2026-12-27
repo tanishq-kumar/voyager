@@ -195,9 +195,11 @@ impl BufferedStreamCursor {
 pub enum StreamCursor {
     /// Native Bolt v4+/v5+ `PULL` / `DISCARD` streaming cursor.
     #[cfg(feature = "bolt")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bolt")))]
     Bolt(BoltStreamCursor),
     /// Native PostgreSQL / Apache AGE named-portal streaming cursor.
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     Postgres(PostgresStreamCursor),
     /// Client-side chunk slicer for protocols without wire cursors (FalkorDB, Bolt v3, Mock).
     Buffered(BufferedStreamCursor),

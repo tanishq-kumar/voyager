@@ -468,6 +468,7 @@ pub enum NetStream {
     Plain(TcpStream),
     /// TLS over TCP.
     #[cfg(feature = "tls")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 

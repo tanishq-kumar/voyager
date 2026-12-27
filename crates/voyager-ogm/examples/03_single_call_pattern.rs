@@ -10,7 +10,7 @@
 //! - Crates: voyager-ogm
 //!
 //! Run with:
-//! `cargo run --example 03_single_call_pattern`
+//! `cargo run -p voyager-ogm --example 03_single_call_pattern`
 
 use voyager_ogm::ast::Direction;
 use voyager_ogm::builder::QueryBuilder;

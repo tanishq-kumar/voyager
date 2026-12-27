@@ -25,8 +25,10 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(feature = "arrow")]
+#[cfg_attr(docsrs, doc(cfg(feature = "arrow")))]
 pub mod arrow;
 pub mod ast;
 pub mod builder;
@@ -34,6 +36,7 @@ pub mod bulk;
 pub mod cache;
 pub mod compile;
 #[cfg(feature = "config")]
+#[cfg_attr(docsrs, doc(cfg(feature = "config")))]
 pub mod config;
 pub mod diagnostics;
 pub mod emitters;
@@ -44,14 +47,17 @@ pub mod governance;
 mod guards;
 pub mod ident;
 #[cfg(feature = "migrations")]
+#[cfg_attr(docsrs, doc(cfg(feature = "migrations")))]
 pub mod migrations;
 pub mod optimizer;
 pub mod schema;
 pub mod schema_diff;
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 pub mod schema_ir;
 mod scope;
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 pub mod spec;
 pub mod topology;
 pub mod transaction;
@@ -101,8 +107,10 @@ pub use schema_diff::{
     normalize_index_kind,
 };
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 pub use schema_diff::{SchemaChange, SchemaDiff};
 #[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 pub use schema_ir::{
     Confidence, ConstraintEntry, ConstraintKind, DeclaredModelExtras, DeclaredPropertyExtras,
     EntityKind, IndexEntry, NodeEntry, PgqElementKind, PgqElementMapping, PgqPhysicalSchema,

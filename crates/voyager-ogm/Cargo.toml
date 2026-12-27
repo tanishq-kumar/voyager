@@ -17,6 +17,10 @@ exclude = ["tests/"]
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 voyager-lex = { workspace = true }
 # Exact `DEFAULT_IGNORABLE_RANGES` consistency with Unicode 17.0.0 is verified by `governance::safety_net::tests::default_ignorable_table_is_sorted_disjoint_and_complete`.

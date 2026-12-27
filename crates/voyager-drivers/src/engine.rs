@@ -477,6 +477,7 @@ impl QueryResult {
 
     /// Consolidates multiple Arrow record batches into a single `RecordBatch`.
     #[cfg(feature = "arrow")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "arrow")))]
     pub fn into_single_batch(self) -> Result<Option<RecordBatch>> {
         if !self.batches.is_empty() {
             if self.batches.len() == 1 {
@@ -655,12 +656,14 @@ pub trait AsyncConnection: Send + Sync {
 
     /// Probes whether this connection exposes SQL/PGQ property graph catalogs, when applicable.
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     async fn pgq_support(&mut self) -> Result<Option<crate::introspect::PgqSupport>> {
         Ok(None)
     }
 
     /// Returns a previously probed SQL/PGQ capability for this physical connection, if any.
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     fn cached_pgq_support(&self) -> Option<bool> {
         None
     }
@@ -945,11 +948,13 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
     }
 
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     async fn pgq_support(&mut self) -> Result<Option<crate::introspect::PgqSupport>> {
         (**self).pgq_support().await
     }
 
     #[cfg(feature = "postgres")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
     fn cached_pgq_support(&self) -> Option<bool> {
         (**self).cached_pgq_support()
     }

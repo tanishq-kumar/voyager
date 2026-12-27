@@ -53,7 +53,7 @@ cargo add voyager-lex
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
 | `std` | yes | Implies `alloc`; there is no `std`-only API |
-| `alloc` | via `std` | [`tokenize_vec`], which collects all tokens into a `Vec`, and the [`pg_params`] helpers |
+| `alloc` | via `std` | [`tokenize_vec`](https://docs.rs/voyager-lex/latest/voyager_lex/fn.tokenize_vec.html), which collects all tokens into a `Vec`, and the [`pg_params`](https://docs.rs/voyager-lex/latest/voyager_lex/pg_params/index.html) helpers |
 
 For a `no_std` build that never allocates:
 

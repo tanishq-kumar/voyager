@@ -11,7 +11,7 @@
 //! - Crates: voyager-ogm
 //!
 //! Run with:
-//! `cargo run --example 06_ast_optimizer_constant_folding`
+//! `cargo run -p voyager-ogm --example 06_ast_optimizer_constant_folding`
 
 use voyager_ogm::ast::BinaryOp;
 use voyager_ogm::builder::QueryBuilder;

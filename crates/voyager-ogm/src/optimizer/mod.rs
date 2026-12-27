@@ -10,9 +10,9 @@
 //! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
 //! - **Dead Variable Pruning**: In aggressive mode, anonymises fresh internal `_`-prefixed node and path aliases only when they occur once in `MATCH` patterns within their clause scope (occurrence counts reset at `WITH`), are not already bound in scope (`WITH`, `CALL`, `UNWIND`, `LET`, `LOAD CSV`, or an earlier clause), and are never referenced elsewhere in the statement.
 //!
-//! The passes live in [`rules`] behind the [`rules::RewriteRule`] registry; shared
-//! traversal and analysis live in `walk` and `analysis`. The public API is re-exported
-//! from this module.
+//! The rewrite passes are internal and selected through [`OptimizerRule`]; shared
+//! traversal and analysis are internal too. The public API is re-exported from this
+//! module.
 
 mod analysis;
 mod context;
