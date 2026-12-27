@@ -8,8 +8,9 @@ Teaches:
     - Unified database bridge interface (`execute()`, `ping()`, `close()`)
 
 Prerequisites:
-    - Engine: None (runs offline using in-memory DuckDB, Relate, and mock bridges)
-    - Extras: None
+    - Engine: None (runs offline using in-memory DuckDB, mock, and optional Relate bridges)
+    - Extras: `duckdb` extra (`pip install "voyager-ogm[duckdb]"`); `relate` and
+      `age` extras are optional for their sections
 
 Run with:
     `uv run python examples/python/17_database_bridges.py`

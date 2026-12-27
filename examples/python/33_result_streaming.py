@@ -40,7 +40,8 @@ Prerequisites:
     - Engine: None (embedded DuckDB, runs offline)
     - Live section (optional): Neo4j on 7687 and/or Apache AGE on 5455,
       database `voyager_graph`, host from `VOYAGER_HOST` (default `localhost`)
-    - Extras: `duckdb`, `neo4j`, `psycopg` for the live section
+    - Extras: `duckdb` (required for the offline sections); `neo4j` and `psycopg`
+      are optional for the live section
     - DuckPGQ (optional): `INSTALL duckpgq FROM community;` once, which needs
       network; without it the offline sections use the SQL join fallback
 

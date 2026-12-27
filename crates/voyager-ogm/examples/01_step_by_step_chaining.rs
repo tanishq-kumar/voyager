@@ -5,6 +5,8 @@
 //! - Directional path navigation: `.r#match()`, `.node()`, `.to()`, `.node()`
 //! - Parameterized filtering with `.where_gt()` and `.where_eq()`
 //! - Multi-dialect AST emission across openCypher, SQL:2023 PGQ, and ISO GQL
+//! - SQL/PGQ rejects element-pattern quantifiers, so the SQL/PGQ branch compiles
+//!   a single-hop version of the same pattern
 //!
 //! Prerequisites:
 //! - Engine: None (offline / compile-only)
@@ -20,25 +22,31 @@ use voyager_ogm::visitor::AstVisitor;
 fn main() {
     println!("=== Voyager OGM (Rust) - Approach 1: Step-by-Step Path Chaining ===\n");
 
-    let mut builder = QueryBuilder::new();
-    builder
-        .r#match()
-        .node(Some("p"), vec!["Person"])
-        .to(vec!["ACTED_IN"], Some("r"))
-        .hops(1, 2)
-        .node(Some("m"), vec!["Movie"])
-        .from(vec!["DIRECTED"], Some("d_rel"))
-        .node(Some("d"), vec!["Director"])
-        .where_gt("p", "age", 21)
-        .where_eq("m", "released", 1999)
-        .r#return()
-        .field("p", "name", Some("actor"))
-        .field("m", "title", Some("movie"))
-        .field("d", "name", Some("director"))
-        .order_by_asc("p", "name")
-        .limit(10);
+    let build_query = |with_hops: bool| {
+        let mut builder = QueryBuilder::new();
+        builder
+            .r#match()
+            .node(Some("p"), vec!["Person"])
+            .to(vec!["ACTED_IN"], Some("r"));
+        if with_hops {
+            builder.hops(1, 2);
+        }
+        builder
+            .node(Some("m"), vec!["Movie"])
+            .from(vec!["DIRECTED"], Some("d_rel"))
+            .node(Some("d"), vec!["Director"])
+            .where_gt("p", "age", 21)
+            .where_eq("m", "released", 1999)
+            .r#return()
+            .field("p", "name", Some("actor"))
+            .field("m", "title", Some("movie"))
+            .field("d", "name", Some("director"))
+            .order_by_asc("p", "name")
+            .limit(10);
+        builder
+    };
 
-    let (arena, root) = builder.build();
+    let (arena, root) = build_query(true).build();
 
     // 1. Compile to openCypher 9 / Cypher 25
     let mut cypher_emitter = CypherEmitter::new();
@@ -48,9 +56,11 @@ fn main() {
         cypher.statement, cypher.parameters
     );
 
-    // 2. Compile to SQL:2023 PGQ (GRAPH_TABLE)
+    // 2. Compile to SQL:2023 PGQ (GRAPH_TABLE); element-pattern quantifiers
+    //    are rejected by SQL/PGQ, so compile a single-hop version of the path.
+    let (pgq_arena, pgq_root) = build_query(false).build();
     let mut pgq_emitter = SqlPgqEmitter::new("cinema_graph");
-    let pgq = pgq_emitter.visit_query(&arena, root).unwrap();
+    let pgq = pgq_emitter.visit_query(&pgq_arena, pgq_root).unwrap();
     println!(
         " [SQL:2023 PGQ (GRAPH_TABLE)]:\n  Statement:  {}\n  Parameters: {:?}\n",
         pgq.statement, pgq.parameters

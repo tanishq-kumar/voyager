@@ -91,7 +91,7 @@ cargo run -p voyager-drivers --example <example_name>
 
 ## Python Learning Path (`examples/python/`)
 
-The Python examples form a progressive **beginner → advanced learning path** (numbered `01` through `31`).
+The Python examples form a progressive **beginner → advanced learning path** (numbered `01` through `33`).
 
 Run all offline Python examples with:
 ```bash
@@ -99,6 +99,7 @@ just examples-python
 # or individual example:
 uv run python examples/python/<filename>.py
 ```
+`just examples-python` runs every offline script (`01`–`27`, `29`, `32`, `33`); example `28` is an interactive notebook, and `30`–`31` require live database containers (`just examples-live`).
 
 Run live database examples (requires running database containers) with:
 ```bash
@@ -140,7 +141,7 @@ just examples-live
 
 | # | File | What It Teaches | Prerequisites | Run Command |
 | :-: | :--- | :--- | :--- | :--- |
-| 17 | [`17_database_bridges.py`](python/17_database_bridges.py) | Unified connectivity with `create_bridge()`, URI schemes (`bolt://`, `duckdb://`, `postgres://`, `falkordb://`, `relate://`), graceful `fallback="mock"`, OGM session dispatch. | None (in-memory DuckDB, Relate, Mock) | `uv run python examples/python/17_database_bridges.py` |
+| 17 | [`17_database_bridges.py`](python/17_database_bridges.py) | Unified connectivity with `create_bridge()`, URI schemes (`bolt://`, `duckdb://`, `postgres://`, `falkordb://`, `relate://`), graceful `fallback="mock"`, OGM session dispatch. | `duckdb` extra (`pip install "voyager-ogm[duckdb]"`); Relate/PostgreSQL sections optional | `uv run python examples/python/17_database_bridges.py` |
 | 18 | [`18_transactions_and_identity_map.py`](python/18_transactions_and_identity_map.py) | Real database transactions (`session.transaction()`, commit/rollback on every execution path) on Bolt, AGE/PostgreSQL, DuckDB/DuckPGQ and Relate, plus the in-memory Unit of Work (`session.unit_of_work()`), entity-restoring savepoints, Identity Map caching, and vectorized `session.flush()`. | None for offline; Neo4j for the live transaction section (auto-skipped) | `uv run python examples/python/18_transactions_and_identity_map.py` |
 | 19 | [`19_bulk_ingestion.py`](python/19_bulk_ingestion.py) | High-throughput UNWIND ingestion: `session.ingest_csv()`, `session.ingest_parquet()`, `session.bulk_create()`, `session.bulk_create_relationships()`. | None (in-memory MockBridge + temp dir) | `uv run python examples/python/19_bulk_ingestion.py` |
 | 20 | [`20_embedded_relate_bridge.py`](python/20_embedded_relate_bridge.py) | Zero-network embedded graph database execution via `relate://:memory:`, OGM schema constraints, OGM entity creation, traversal queries, and bulk ingestion. | `relate` extra (`pip install 'voyager-ogm[relate]'`) | `uv run python examples/python/20_embedded_relate_bridge.py` |
@@ -149,6 +150,7 @@ just examples-live
 | 23 | [`23_sqlalchemy_hybrid_bridge.py`](python/23_sqlalchemy_hybrid_bridge.py) | Relational-to-graph bridging via `PropertyGraph`, `graph_table()`, live recursive CTE graph traversal on SQLite, `graph_relationship()` descriptor. | `sqlalchemy` extra (`pip install 'voyager-ogm[sqlalchemy]'`) | `uv run python examples/python/23_sqlalchemy_hybrid_bridge.py` |
 | 24 | [`24_sqlalchemy_graph_table.py`](python/24_sqlalchemy_graph_table.py) | SQLAlchemy Core `graph_table()` FromClause, multi-label pattern derivation from AST arena, composing relational `select()` queries. | `sqlalchemy` extra (`pip install 'voyager-ogm[sqlalchemy]'`) | `uv run python examples/python/24_sqlalchemy_graph_table.py` |
 | 25 | [`25_networkx_analytics.py`](python/25_networkx_analytics.py) | Exporting OGM query results to NetworkX DiGraphs via `result.to_networkx()`, running PageRank, centrality, and shortest paths. | `analytics` extra (`pip install 'voyager-ogm[analytics]'`) | `uv run python examples/python/25_networkx_analytics.py` |
+| 32 | [`32_declarative_relationship_navigation.py`](python/32_declarative_relationship_navigation.py) | Declarative `RelationshipTo`/`RelationshipFrom` descriptors, `.all()`/`.filter()` navigation, staged `connect()`/`disconnect()`, unit-of-work rollback and identity-map hydration. | None (offline / in-memory `MockBridge`) | `uv run python examples/python/32_declarative_relationship_navigation.py` |
 
 ### Phase 5: Visualization, UI & Native Integration
 
@@ -170,4 +172,4 @@ just examples-live
 
 | # | File | What It Teaches | Prerequisites | Run Command |
 | :-: | :--- | :--- | :--- | :--- |
-| 33 | [`33_result_streaming.py`](python/33_result_streaming.py) | Bounded `Session.stream()` / `AsyncSession.stream()` / `Transaction.stream()` batches over a modelled shop graph (`Customer`-[:`PURCHASED`]->`Product`), streaming the compiled SQL/PGQ `GRAPH_TABLE` query over a DuckPGQ property graph built from the same models (automatic SQL-join fallback when the community extension is unavailable) alongside openCypher and Apache AGE compiles, `iter_rows()`, `to_arrow_reader()`, Polars batches, flat-memory Parquet export vs `execute()`, transaction fail-fast, and optional live Neo4j/Apache AGE streaming. | None (embedded DuckDB; DuckPGQ optional with SQL-join fallback); Neo4j/AGE optional for the live section | `uv run python examples/python/33_result_streaming.py` |
+| 33 | [`33_result_streaming.py`](python/33_result_streaming.py) | Bounded `Session.stream()` / `AsyncSession.stream()` / `Transaction.stream()` batches over a modelled shop graph (`Customer`-[:`PURCHASED`]->`Product`), streaming the compiled SQL/PGQ `GRAPH_TABLE` query over a DuckPGQ property graph built from the same models (automatic SQL-join fallback when the community extension is unavailable) alongside openCypher and Apache AGE compiles, `iter_rows()`, `to_arrow_reader()`, Polars batches, flat-memory Parquet export vs `execute()`, transaction fail-fast, and optional live Neo4j/Apache AGE streaming. | `duckdb` extra (`pip install "voyager-ogm[duckdb]"`); Neo4j/AGE optional for the live section (DuckPGQ optional with SQL-join fallback) | `uv run python examples/python/33_result_streaming.py` |
