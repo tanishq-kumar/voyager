@@ -5343,7 +5343,8 @@ class Session(_SessionBase):
             fallback: Strategy when connection initialization fails (e.g. fallback="mock" for testing).
             graph_name: Apache AGE or SQL:2023 PGQ graph name to target for queries, bulk ingestion,
                 transactions, and session flushes. Serves as the single source of truth for this session,
-                overriding any bridge or URI graph name. For Apache AGE, defaults to "age_graph".
+                overriding any bridge or URI graph name. For Apache AGE, defaults to "age_graph";
+                for FalkorDB over Redis, defaults to "voyager_graph".
             install_duckpgq: For a DuckDB session with the ``duck_pgq``/``duckpgq`` dialect,
                 install the DuckPGQ extension before loading it when it is not already
                 available. Off by default because installing downloads the extension;
@@ -7598,7 +7599,8 @@ class AsyncSession(_SessionBase):
             fallback: Strategy when connection initialization fails (e.g. fallback="mock" for testing).
             graph_name: Apache AGE or SQL:2023 PGQ graph name to target for queries, bulk ingestion,
                 transactions, and session flushes. Serves as the single source of truth for this session,
-                overriding any bridge or URI graph name. For Apache AGE, defaults to "age_graph".
+                overriding any bridge or URI graph name. For Apache AGE, defaults to "age_graph";
+                for FalkorDB over Redis, defaults to "voyager_graph".
             install_duckpgq: For a DuckDB session with the ``duck_pgq``/``duckpgq`` dialect,
                 install the DuckPGQ extension before loading it when it is not already
                 available. Off by default because installing downloads the extension;

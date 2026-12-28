@@ -865,6 +865,8 @@ class AsyncFalkorDBBridge:
         Args:
             connection: FalkorDB client or Graph instance.
             graph_name: Target graph key name if a FalkorDB instance is provided.
+                Defaults to ``voyager_graph``, matching ``FalkorDBBridge`` and the
+                native FalkorDB client.
             read_only: Route queries through ``GRAPH.RO_QUERY``.
         """
         self.sync_bridge = FalkorDBBridge(connection, graph_name=graph_name, read_only=read_only)

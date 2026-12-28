@@ -93,7 +93,8 @@ def configure(
     """Configures global Voyager OGM lifecycle settings.
 
     Args:
-        default_dialect: Default dialect ('cypher', 'iso_gql', 'sql_pgq').
+        default_dialect: Default dialect ('cypher', 'cypher_25', 'falkordb', 'age',
+            'iso_gql', 'sql_pgq', 'duck_pgq').
         optimize: Enable/disable AST optimization, or specify level ('standard', 'aggressive', 'none', True, False).
         optimization_level: Explicit optimization level ('standard', 'aggressive', 'none').
         enable_identity_map: Enable/disable the global identity-map default (True by

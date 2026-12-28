@@ -8,7 +8,7 @@ relational databases (PostgreSQL, SQLite, DuckDB via SQLAlchemy) and graph engin
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import polars as pl
 
@@ -30,19 +30,35 @@ class HybridQuery:
             HybridQuery()
             .relational(select(UserModel).where(UserModel.is_active == True), key="user_id")
             .join_graph(
-                Query.match(u).to(follows).node(friend).return_(friend_name=friend.name),
+                lambda keys: (
+                    Query.match(u)
+                    .to(follows)
+                    .node(friend)
+                    .where(u.user_id.in_(keys))
+                    .return_(user_id=u.user_id, friend_name=friend.name)
+                ),
                 on=u.user_id,
             )
         )
         df = hybrid_session.execute_to_polars(hq)
         ```
+
+    Only a callable graph query, or a raw statement string in
+    ``relational_first`` mode, receives the relational keys. A prebuilt
+    ``Query`` or ``CompiledQuery`` is executed as written and must include its
+    own filter. The graph result must project the join key column: the
+    ``graph_first`` path reads it to look up relational rows, and the
+    ``relational_first`` path reads it to join the graph result back to the
+    relational rows (without it the graph result is not joined).
     """
 
     def __init__(self) -> None:
         """Initializes an empty HybridQuery."""
         self._relational_select: Any = None
         self._relational_key: str | Any = None
-        self._graph_query: Query | CompiledQuery | str | None = None
+        self._graph_query: (
+            Query | CompiledQuery | str | Callable[[list[Any]], Query | CompiledQuery | str] | None
+        ) = None
         self._graph_join_key: str | Any = None
         self._direction: str = "relational_first"
 
@@ -62,13 +78,22 @@ class HybridQuery:
 
     def join_graph(
         self,
-        query: Query | CompiledQuery | str,
+        query: Query | CompiledQuery | str | Callable[[list[Any]], Query | CompiledQuery | str],
         on: str | Any,
     ) -> HybridQuery:
         """Specifies the Voyager graph query and the join property on the graph entity.
 
+        A callable is invoked with the list of relational key values in
+        ``relational_first`` mode and should build a graph query filtered to
+        those keys. A raw statement string receives the keys as the ``$keys``
+        parameter in ``relational_first`` mode. A prebuilt ``Query`` or
+        ``CompiledQuery`` is executed unchanged, so it must include its own
+        filter. The graph result must project the join key column.
+
         Args:
-            query: Voyager Query builder instance or compiled query.
+            query: Voyager Query builder, CompiledQuery, raw statement string, or
+                callable receiving the relational key list and returning one of
+                those forms.
             on: Property name or BoundField on the graph node to match against the relational key.
 
         Returns:
@@ -116,14 +141,20 @@ class HybridSession:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Context manager exit with transaction coordination."""
+        """Context manager exit: rolls back on an exception, otherwise commits."""
         if exc_type is not None:
             self.rollback()
         else:
             self.commit()
 
     def commit(self) -> None:
-        """Commits both relational and graph transactions if commit methods are available."""
+        """Commits the relational session when it exposes ``commit()``.
+
+        The graph side is also committed only when the supplied
+        ``graph_session`` object itself exposes a callable ``commit()``. Voyager
+        ``Session`` has no ``commit`` or ``rollback`` methods; database
+        transactions manage their own lifecycle.
+        """
         commit_sa = getattr(self.sa, "commit", None)
         if callable(commit_sa):
             commit_sa()
@@ -132,7 +163,13 @@ class HybridSession:
             commit_graph()
 
     def rollback(self) -> None:
-        """Rolls back both relational and graph transactions if rollback methods are available."""
+        """Rolls back the relational session when it exposes ``rollback()``.
+
+        The graph side is also rolled back only when the supplied
+        ``graph_session`` object itself exposes a callable ``rollback()``.
+        Voyager ``Session`` has no ``commit`` or ``rollback`` methods; database
+        transactions manage their own lifecycle.
+        """
         rollback_sa = getattr(self.sa, "rollback", None)
         if callable(rollback_sa):
             rollback_sa()
@@ -251,6 +288,18 @@ class HybridSession:
     def execute_to_polars(self, hybrid_query: HybridQuery) -> pl.DataFrame:
         """Executes a unified HybridQuery combining relational and graph sources into a Polars DataFrame.
 
+        Graph query forms and the relational keys:
+
+        - ``graph_first`` executes the graph query as written. A callable is not
+          invoked and a raw statement receives no keys. The graph result must
+          project the join key column, or it is returned without relational
+          enrichment.
+        - ``relational_first`` invokes a callable with the list of relational key
+          values, and passes raw statement strings ``{"keys": keys}``. A
+          prebuilt ``Query`` or ``CompiledQuery`` is executed unchanged. The
+          graph result must project the join key column, or the graph columns are
+          dropped and only the relational rows are returned.
+
         Args:
             hybrid_query: Configured HybridQuery instance.
 
@@ -280,7 +329,7 @@ class HybridSession:
         else:
             if hybrid_query._graph_query is None:
                 return pl.DataFrame()
-            graph_df = self.graph.execute_to_polars(hybrid_query._graph_query)
+            graph_df = self.graph.execute_to_polars(cast(Any, hybrid_query._graph_query))
             if graph_df.is_empty():
                 return pl.DataFrame()
 
@@ -450,7 +499,12 @@ class HybridSession:
         graph_join_key: Any,
         keys: list[Any],
     ) -> pl.DataFrame:
-        """Executes a graph query filtering on the supplied key list."""
+        """Executes a graph query, passing relational keys only where supported.
+
+        Callables receive the key list and build the query; raw statement
+        strings receive ``{"keys": keys}`` as parameters; prebuilt ``Query`` and
+        ``CompiledQuery`` objects execute unchanged.
+        """
         if query is None:
             return pl.DataFrame()
 
@@ -486,14 +540,21 @@ class AsyncHybridSession:
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Async context manager exit with transaction coordination."""
+        """Async context manager exit: awaits rollback on an exception, otherwise awaits commit."""
         if exc_type is not None:
             await self.rollback()
         else:
             await self.commit()
 
     async def commit(self) -> None:
-        """Asynchronously commits both relational and graph transactions."""
+        """Awaits the relational session's ``commit()`` when it is callable.
+
+        The graph side is also committed only when the supplied
+        ``graph_async_session`` object itself exposes a callable ``commit()``
+        (awaiting its result if awaitable). Voyager ``AsyncSession`` has no
+        ``commit`` or ``rollback`` methods; database transactions manage their
+        own lifecycle.
+        """
         import inspect
 
         commit_sa = getattr(self.sa, "commit", None)
@@ -508,7 +569,14 @@ class AsyncHybridSession:
                 await res
 
     async def rollback(self) -> None:
-        """Asynchronously rolls back both relational and graph transactions."""
+        """Awaits the relational session's ``rollback()`` when it is callable.
+
+        The graph side is also rolled back only when the supplied
+        ``graph_async_session`` object itself exposes a callable ``rollback()``
+        (awaiting its result if awaitable). Voyager ``AsyncSession`` has no
+        ``commit`` or ``rollback`` methods; database transactions manage their
+        own lifecycle.
+        """
         import inspect
 
         rollback_sa = getattr(self.sa, "rollback", None)

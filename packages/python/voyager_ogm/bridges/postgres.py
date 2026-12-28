@@ -464,11 +464,11 @@ def _postgres_agtype_oid(conn: Any) -> int | None:
 def setup_postgres_age(conn: Any, force: bool = False, *, read_only: bool = False) -> None:
     """Configures a PostgreSQL connection for Apache AGE if required or installed.
 
-    Executes `LOAD 'age'; SET search_path = ag_catalog, "$user", public;`.
-    If `force` is True (e.g. for `age://` schemes), the setup runs unconditionally and raises on failure.
-    If `force` is False (e.g. for `postgresql://` schemes or user-supplied connections), it first verifies
-    whether the 'age' extension is installed via `SELECT 1 FROM pg_extension WHERE extname = 'age'`;
-    if the extension is absent, plain PostgreSQL remains untouched. When `read_only`
+    Executes ``LOAD 'age'; SET search_path = ag_catalog, "$user", public;``.
+    If ``force`` is True (e.g. for ``age://`` schemes), the setup runs unconditionally and raises on failure.
+    If ``force`` is False (e.g. for ``postgresql://`` schemes or user-supplied connections), it first verifies
+    whether the ``'age'`` extension is installed via ``SELECT 1 FROM pg_extension WHERE extname = 'age'``;
+    if the extension is absent, plain PostgreSQL remains untouched. When ``read_only``
     is true the setup runs inside an explicit read-only transaction and leaves no
     open transaction behind.
     """

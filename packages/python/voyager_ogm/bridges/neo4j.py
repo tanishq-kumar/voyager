@@ -850,7 +850,7 @@ class Neo4jBoltBridge:
                 recognized mutating statements are refused client-side with
                 ``READ_ONLY_VIOLATION`` using the same lexical classifier as the
                 native driver; identifiers spelled like mutation keywords (for
-                example ``n.create`` or ````Set````, including backticked
+                example ``n.create`` or ``:Set``, including backticked
                 spellings) are also refused. Reads still run. Memgraph uses an
                 explicit read-only transaction for auto-commit statements and
                 streams; recognised Neo4j and Memgraph bridge sessions rely on
@@ -1827,7 +1827,7 @@ class AsyncNeo4jBoltBridge:
                 transaction, recognized mutating statements are refused
                 client-side with ``READ_ONLY_VIOLATION`` using the same lexical
                 classifier as the native driver; identifiers spelled like mutation
-                keywords (for example ``n.create`` or ````Set````, including
+                keywords (for example ``n.create`` or ``:Set``, including
                 backticked spellings) are also refused. Reads still run. Memgraph
                 uses an explicit read-only transaction for auto-commit statements
                 and streams; recognised Neo4j and Memgraph bridge sessions rely on

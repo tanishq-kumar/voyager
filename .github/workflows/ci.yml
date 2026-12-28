@@ -494,6 +494,9 @@ jobs:
       - name: Run Pytest Suite (Unit & Functional Tests)
         run: uv run --all-extras --no-extra cli --python ${{ matrix.python-version }} pytest -m "not live"
 
+      - name: Run Python Docstring Examples
+        run: uvx --from rust-just==1.59.0 just doctest-python "--all-extras --no-extra cli --python ${{ matrix.python-version }}"
+
       # just comes from PyPI via uvx: taiki-e/install-action fails to start
       # bash on some Windows runner images.
       - name: Run Embedded DuckDB/DuckPGQ Lexical Parity Tests

@@ -164,6 +164,10 @@ test-snapshot:
 test-python:
     uv run --no-sync pytest -m "not live"
 
+# Run the package docstring examples offline (examples needing a live database are skipped)
+doctest-python uv_args="--no-sync":
+    uv run {{uv_args}} pytest packages/python/tests/test_docstring_examples.py -v
+
 # Validate the Query Spec v1 JSON Schema and its reference vectors
 spec-check:
     uv run --no-sync pytest packages/python/tests/test_spec_vectors.py -v

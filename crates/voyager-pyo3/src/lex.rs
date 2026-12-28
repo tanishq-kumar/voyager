@@ -311,20 +311,28 @@ fn pg_has_multiple_statements(statement: &str, standard_conforming_strings: bool
 #[pyclass(name = "DuckDbStatementInfo", frozen, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyDuckDbStatementInfo {
+    /// Whether the statement contains more than one top-level command.
     #[pyo3(get)]
     has_multiple_statements: bool,
+    /// Whether the statement uses DuckPGQ property-graph constructs.
     #[pyo3(get)]
     needs_duckpgq: bool,
+    /// Whether the statement creates or drops a property graph.
     #[pyo3(get)]
     property_graph_ddl: bool,
+    /// Whether the statement contains a ``GRAPH_TABLE`` clause.
     #[pyo3(get)]
     has_graph_table: bool,
+    /// Whether the statement needs a registered DuckDB relation or multi-statement execution.
     #[pyo3(get)]
     needs_relation: bool,
+    /// Whether the statement is a read that can be replayed safely.
     #[pyo3(get)]
     is_replayable_read: bool,
+    /// Names of parameters that must be bound as JSON text.
     #[pyo3(get)]
     json_param_names: Vec<String>,
+    /// Placeholder spans as ``(start, end, param_start, param_end, name, kind)`` offsets.
     #[pyo3(get)]
     param_spans: Vec<(usize, usize, usize, usize, String, String)>,
 }

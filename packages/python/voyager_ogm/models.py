@@ -490,9 +490,11 @@ class Mapped(Generic[_T]):
     Example:
         >>> class Person(Node):
         ...     name: Mapped[str] = Field(min_length=1, max_length=200)
-        ...     email: Mapped[str] = Field(unique=True, pattern=r"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
+        ...     email: Mapped[str] = Field(unique=True, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
         ...     age: Mapped[int] = Field(ge=0, le=150)
         ...     status: Mapped[str] = Field(choices=["active", "inactive"])
+        >>> Person(name="Ada", email="ada@example.com", age=36, status="active").email
+        'ada@example.com'
     """
 
     def __init__(
@@ -2568,7 +2570,7 @@ class Node:
           or ``default_factory``; graph properties may otherwise be absent.
         - ``default`` is emitted only for a plain JSON-representable default; a
           ``default_factory`` is never called.
-        - ``Field`` value constraints come from ``Field.to_json_schema_constraints``
+        - ``Field`` value constraints come from ``Mapped.to_json_schema_constraints``
           and a ``VectorProperty`` fixes ``minItems``/``maxItems`` to its dimensions.
         - ``additionalProperties`` is ``False``: the document describes the
           declared properties only.

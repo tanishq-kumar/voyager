@@ -283,8 +283,9 @@ def introspect_schema(source: Any, *, sample_size: int = DEFAULT_SAMPLE_SIZE) ->
             ``UNSUPPORTED_FEATURE`` for Apache AGE and DuckDB.
 
     Example:
-        >>> live = introspect_schema("bolt://neo4j:secret@localhost:7687")
-        >>> [node["name"] for node in live["nodes"]]
+        # Requires a live Bolt database with the Movie and Person labels.
+        >>> live = introspect_schema("bolt://neo4j:secret@localhost:7687")  # doctest: +SKIP
+        >>> [node["name"] for node in live["nodes"]]  # doctest: +SKIP
         ['Movie', 'Person']
     """
     if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size < 0:
