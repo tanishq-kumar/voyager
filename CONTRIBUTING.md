@@ -239,7 +239,7 @@ Following the cleanup in `#131`, Voyager maintains a strict policy regarding API
    - `feat(drivers): Cargo features per protocol, slimmer Arrow, README example links (#218)`
 6. Push your branch and open a pull request. Fill in the repository PR template (`.github/pull_request_template.md`): a summary, the type checkbox, related issues, and the verification checklist. The workflow `.github/workflows/pr-description.yml` keeps the commit list in the description up to date.
 7. Add the labels that change CI:
-   - `full-ci` expands the Rust and Python matrices to macOS and Windows (and Python 3.11-3.14).
+   - `full-ci` expands the Rust and Python matrices to Windows and Python 3.11-3.14. Pull requests never run macOS; a maintainer can run the macOS legs on a branch by dispatching the CI workflow manually with the `macos` input set to true.
    - `skip-changelog` exempts the PR from the `[Unreleased]` changelog gate.
    Labels are read when a CI run starts, not when the PR is opened. Add them when you open the PR (or before a manual re-run); a label added later needs a CI re-run to take effect.
 8. CI runs once per opened or reopened pull request and once per push; label-only changes do not start a new run.
