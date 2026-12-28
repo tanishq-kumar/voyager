@@ -25,7 +25,7 @@ use super::cypher::{
 };
 use super::dialect::{MAX_GOVERNANCE_DEPTH, decode_cypher_unicode_escapes, lex_statement_tokens};
 use super::legacy::{
-    GovernanceSyntax, StatementMutationInfo, classify_statement_governance_for_syntax,
+    GovernanceSyntax, StatementMutationInfo, classify_statement_governance_for_syntax_with_params,
 };
 use super::safety_net::{
     DESTRUCTIVE_CLAUSE_KEYWORDS, has_suspicious_dollar_adjacency, span_is_ignored,
@@ -33,9 +33,12 @@ use super::safety_net::{
 };
 use super::sql::{
     SQL_EXPRESSION_PREFIXES, SQL_MUTATION_KEYWORDS, SQL_RECOGNIZED_CLAUSE_KEYWORDS,
-    classify_tokens_mutations, sql_insert_on_conflict_do_update,
+    classify_tokens_mutations_with_params, sql_insert_on_conflict_do_update,
 };
-use super::{CopyStreamingKind, GovernanceTarget, StatementClass, StatementVerdict, VerdictReason};
+use super::{
+    BoundParamSafety, CopyStreamingKind, GovernanceTarget, ParamSafetyLookup, StatementClass,
+    StatementVerdict, VerdictReason,
+};
 
 const SCHEMA_LEADING_KEYWORDS: &[&str] = &[
     "ALTER",
@@ -136,6 +139,51 @@ const DUCKDB_ALLOWED_CALLS: &[&str] = &[
     "pragma_functions",
     "pragma_platform",
     "pragma_user_agent",
+];
+
+const DUCKDB_ALLOWED_FROM_TABLE_FUNCTIONS: &[&str] = &[
+    "read_csv",
+    "read_csv_auto",
+    "read_parquet",
+    "parquet_scan",
+    "read_json",
+    "read_json_auto",
+    "read_ndjson",
+    "read_ndjson_auto",
+    "range",
+    "generate_series",
+];
+
+const DUCKDB_ALLOWED_PIVOT_AGGREGATES: &[&str] = &[
+    "any_value",
+    "arg_max",
+    "arg_min",
+    "array_agg",
+    "avg",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bool_and",
+    "bool_or",
+    "count",
+    "first",
+    "group_concat",
+    "last",
+    "list",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "mode",
+    "product",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "string_agg",
+    "sum",
+    "var_pop",
+    "var_samp",
+    "variance",
 ];
 
 const DUCKDB_HEAD_STATEMENT_KEYWORDS: &[&str] = &[
@@ -497,8 +545,17 @@ fn base_mutation_info(
     dialect: DialectConfig,
     allow_entity_replace: bool,
     ignored_spans: &[Span],
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementMutationInfo {
-    classify_tokens_mutations(tokens, src, dialect, allow_entity_replace, ignored_spans).0
+    classify_tokens_mutations_with_params(
+        tokens,
+        src,
+        dialect,
+        allow_entity_replace,
+        ignored_spans,
+        params,
+    )
+    .0
 }
 
 fn apply_mutation_info(verdict: &mut StatementVerdict, info: &StatementMutationInfo) {
@@ -827,6 +884,7 @@ fn classify_cypher_tokens(
     depth: usize,
     is_sql_family: bool,
     allowlist: ProcedureReadAllowlist,
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementVerdict {
     if depth > MAX_GOVERNANCE_DEPTH {
         return StatementVerdict::new(
@@ -837,7 +895,7 @@ fn classify_cypher_tokens(
     let line_comments: Vec<Span> = Vec::new();
     let ignored_spans = ignored_spans_for(tokens, src, dialect, &line_comments);
     let anomaly = has_anomaly(tokens, src, dialect, &ignored_spans);
-    let info = base_mutation_info(tokens, src, dialect, true, &ignored_spans);
+    let info = base_mutation_info(tokens, src, dialect, true, &ignored_spans, params);
 
     let prefix = unwrap_cypher_prefix(tokens, src);
     if prefix.malformed_options {
@@ -879,6 +937,7 @@ fn classify_cypher_tokens(
                 depth,
                 is_sql_family,
                 allowlist,
+                params,
             );
         }
     }
@@ -1028,7 +1087,11 @@ fn classify_cypher_tokens(
     verdict
 }
 
-fn classify_cypher_statement(statement: &str, target: GovernanceTarget) -> StatementVerdict {
+fn classify_cypher_statement(
+    statement: &str,
+    target: GovernanceTarget,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> StatementVerdict {
     let (dialect, _is_iso) = match target {
         GovernanceTarget::CypherNeo4j => (DialectConfig::CYPHER_NEO4J, false),
         GovernanceTarget::CypherMemgraph => (DialectConfig::CYPHER_MEMGRAPH, false),
@@ -1044,6 +1107,7 @@ fn classify_cypher_statement(statement: &str, target: GovernanceTarget) -> State
             target,
             GovernanceTarget::CypherFalkorDb
         )),
+        params,
     )
 }
 
@@ -1051,34 +1115,57 @@ fn classify_cypher_statement_with_dialect(
     statement: &str,
     dialect: DialectConfig,
     allowlist: ProcedureReadAllowlist,
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementVerdict {
     let lexed = lex_with(statement, dialect, true);
     if lexed.saw_error {
         let (kind, offset) = lexed.error.unwrap_or((LexErrorKind::UnterminatedString, 0));
         return lexical_error_verdict(kind, offset);
     }
-    let mut verdict =
-        classify_cypher_tokens(&lexed.tokens, statement, dialect, 0, false, allowlist);
+    let mut verdict = classify_cypher_tokens(
+        &lexed.tokens,
+        statement,
+        dialect,
+        0,
+        false,
+        allowlist,
+        params,
+    );
     if !dialect.dollar_quotes
         && let Some(decoded) = decode_cypher_unicode_escapes(statement)
     {
         let decoded_lex = lex_with(&decoded, dialect, true);
         if !decoded_lex.saw_error {
-            let extra =
-                classify_cypher_tokens(&decoded_lex.tokens, &decoded, dialect, 0, false, allowlist);
+            let extra = classify_cypher_tokens(
+                &decoded_lex.tokens,
+                &decoded,
+                dialect,
+                0,
+                false,
+                allowlist,
+                params,
+            );
             merge_cypher_extra_reading(&mut verdict, &extra);
         }
     }
     verdict
 }
 
-fn classify_falkor_flag_reading(statement: &str) -> StatementVerdict {
+fn classify_falkor_flag_reading(
+    statement: &str,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> StatementVerdict {
     // The secondary flag-only reading keeps FalkorDB's line-comment and backtick
     // rules without splitting Neo4j-valid Unicode identifiers into keyword
     // prefixes.
     let mut dialect = DialectConfig::CYPHER_FALKORDB;
     dialect.high_bytes_in_ident = true;
-    classify_cypher_statement_with_dialect(statement, dialect, ProcedureReadAllowlist::Cypher)
+    classify_cypher_statement_with_dialect(
+        statement,
+        dialect,
+        ProcedureReadAllowlist::Cypher,
+        params,
+    )
 }
 
 fn merge_cypher_extra_reading(primary: &mut StatementVerdict, extra: &StatementVerdict) {
@@ -1618,10 +1705,32 @@ fn sql_type_tokens_are_valid(tokens: &[Token], src: &str) -> bool {
     true
 }
 
-fn sql_non_null_literal(tokens: &[Token], src: &str, allow_casts: bool) -> bool {
+fn sql_non_null_literal(
+    tokens: &[Token],
+    src: &str,
+    allow_casts: bool,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> bool {
     let tokens = strip_outer_parens(tokens);
     if tokens.is_empty() {
         return false;
+    }
+    if tokens.len() == 1
+        && matches!(
+            tokens[0].kind,
+            TokenKind::NamedParam | TokenKind::PositionalParam
+        )
+    {
+        let Some(lookup) = params else {
+            return false;
+        };
+        let Some(name) = tokens[0].text(src).strip_prefix('$') else {
+            return false;
+        };
+        return matches!(
+            lookup.lookup(name),
+            BoundParamSafety::NonNullScalarOrList | BoundParamSafety::NonNullMap
+        );
     }
     if let Some(first) = tokens.first() {
         if first.kind == TokenKind::Ident {
@@ -1641,11 +1750,11 @@ fn sql_non_null_literal(tokens: &[Token], src: &str, allow_casts: bool) -> bool 
             if word.eq_ignore_ascii_case("ARRAY")
                 && tokens.get(1).map(|t| t.kind) == Some(TokenKind::LBracket)
             {
-                return sql_list_literal(&tokens[1..], src, allow_casts);
+                return sql_list_literal(&tokens[1..], src, allow_casts, params);
             }
         }
         if first.kind == TokenKind::LBracket || first.kind == TokenKind::LBrace {
-            return sql_list_literal(tokens, src, allow_casts);
+            return sql_list_literal(tokens, src, allow_casts, params);
         }
     }
     // Explicit `literal::type` casts on PostgreSQL/AGE only.
@@ -1663,7 +1772,7 @@ fn sql_non_null_literal(tokens: &[Token], src: &str, allow_casts: bool) -> bool 
         if cc == 0 || cc + 1 >= tokens.len() {
             return false;
         }
-        if !sql_non_null_literal(&tokens[..cc], src, false) {
+        if !sql_non_null_literal(&tokens[..cc], src, false, None) {
             return false;
         }
         return sql_type_tokens_are_valid(&tokens[cc + 1..], src);
@@ -1689,7 +1798,12 @@ fn basic_sql_literal(tokens: &[Token], src: &str) -> bool {
         && matches!(tokens[1].kind, TokenKind::IntLit | TokenKind::FloatLit)
 }
 
-fn sql_list_literal(tokens: &[Token], src: &str, allow_casts: bool) -> bool {
+fn sql_list_literal(
+    tokens: &[Token],
+    src: &str,
+    allow_casts: bool,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> bool {
     if tokens.len() < 2 {
         return false;
     }
@@ -1738,13 +1852,13 @@ fn sql_list_literal(tokens: &[Token], src: &str, allow_casts: bool) -> bool {
                 if !basic_sql_literal(&part[..c], src) {
                     return false;
                 }
-                if !sql_non_null_literal(&part[c + 1..], src, allow_casts) {
+                if !sql_non_null_literal(&part[c + 1..], src, allow_casts, params) {
                     return false;
                 }
                 continue;
             }
         }
-        if !sql_non_null_literal(part, src, allow_casts) {
+        if !sql_non_null_literal(part, src, allow_casts, params) {
             return false;
         }
     }
@@ -1798,11 +1912,16 @@ fn sql_cast_call_literal(tokens: &[Token], src: &str) -> bool {
     if pos == 0 || pos + 1 >= inner.len() {
         return false;
     }
-    sql_non_null_literal(&inner[..pos], src, false)
+    sql_non_null_literal(&inner[..pos], src, false, None)
         && sql_type_tokens_are_valid(&inner[pos + 1..], src)
 }
 
-fn sql_update_set_item_destructive(item: &[Token], src: &str, allow_casts: bool) -> bool {
+fn sql_update_set_item_destructive(
+    item: &[Token],
+    src: &str,
+    allow_casts: bool,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> bool {
     let item = strip_outer_parens(item);
     if item.is_empty() {
         return false;
@@ -1858,9 +1977,9 @@ fn sql_update_set_item_destructive(item: &[Token], src: &str, allow_casts: bool)
         }
         split_top_level_tokens(inner, TokenKind::Comma)
             .into_iter()
-            .any(|part| !sql_non_null_literal(part, src, allow_casts))
+            .any(|part| !sql_non_null_literal(part, src, allow_casts, params))
     } else {
-        !sql_non_null_literal(rhs, src, allow_casts)
+        !sql_non_null_literal(rhs, src, allow_casts, params)
     }
 }
 
@@ -1870,6 +1989,7 @@ fn sql_set_clause_destructive(
     src: &str,
     allow_casts: bool,
     is_merge: bool,
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> bool {
     let mut index = set_index + 1;
     let mut item_start = index;
@@ -1911,7 +2031,12 @@ fn sql_set_clause_destructive(
             }
             TokenKind::Comma if paren == 0 && bracket == 0 && brace == 0 => {
                 saw_item = true;
-                if sql_update_set_item_destructive(&tokens[item_start..index], src, allow_casts) {
+                if sql_update_set_item_destructive(
+                    &tokens[item_start..index],
+                    src,
+                    allow_casts,
+                    params,
+                ) {
                     destructive = true;
                 }
                 index += 1;
@@ -1930,7 +2055,7 @@ fn sql_set_clause_destructive(
         }
     }
     if (index > item_start || !saw_item)
-        && sql_update_set_item_destructive(&tokens[item_start..index], src, allow_casts)
+        && sql_update_set_item_destructive(&tokens[item_start..index], src, allow_casts, params)
     {
         destructive = true;
     }
@@ -1949,6 +2074,7 @@ fn sql_update_statement_destructive(
     src: &str,
     allow_casts: bool,
     is_merge: bool,
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> bool {
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -1969,7 +2095,7 @@ fn sql_update_statement_destructive(
                 if is_merge && word.eq_ignore_ascii_case("UPDATE") {
                     saw_update = true;
                 } else if word.eq_ignore_ascii_case("SET") && saw_update {
-                    if sql_set_clause_destructive(tokens, i, src, allow_casts, is_merge) {
+                    if sql_set_clause_destructive(tokens, i, src, allow_casts, is_merge, params) {
                         return true;
                     }
                     if is_merge {
@@ -2125,6 +2251,7 @@ fn duckdb_ident_part_end(tokens: &[Token], index: usize, src: &str) -> Option<us
         TokenKind::Ident => {
             let word = tok.text(src);
             if duckdb_head_disallowed_unquoted_name(word)
+                || is_listed_catalog_function(&word.to_ascii_lowercase())
                 || SQL_TYPE_LITERAL_WORDS
                     .iter()
                     .any(|lit| word.eq_ignore_ascii_case(lit))
@@ -2240,6 +2367,15 @@ fn duckdb_allowed_read_head(tokens: &[Token], src: &str) -> Option<StatementVerd
         }
         return None;
     }
+    if upper == "FROM" {
+        return duckdb_allowed_from_head(tokens, src);
+    }
+    if upper == "PIVOT" {
+        return duckdb_allowed_pivot_head(tokens, src);
+    }
+    if upper == "UNPIVOT" {
+        return duckdb_allowed_unpivot_head(tokens, src);
+    }
     if upper == "PRAGMA" {
         return duckdb_allowed_pragma_head(tokens, src);
     }
@@ -2296,6 +2432,459 @@ fn duckdb_read_verb_head_end(tokens: &[Token], src: &str) -> Option<usize> {
         TokenKind::Ident | TokenKind::QuotedIdent => duckdb_column_ref_end(tokens, 1, src),
         _ => None,
     }
+}
+
+fn duckdb_literal_end(tokens: &[Token], i: usize, src: &str) -> Option<usize> {
+    let tok = *tokens.get(i)?;
+    if matches!(tok.kind, TokenKind::Plus | TokenKind::Minus) {
+        let next = tokens.get(i + 1)?;
+        return if matches!(next.kind, TokenKind::IntLit | TokenKind::FloatLit) {
+            Some(i + 2)
+        } else {
+            None
+        };
+    }
+    if is_string_literal_kind(tok.kind)
+        || matches!(tok.kind, TokenKind::IntLit | TokenKind::FloatLit)
+    {
+        return Some(i + 1);
+    }
+    if tok.kind == TokenKind::Ident
+        && SQL_TYPE_LITERAL_WORDS
+            .iter()
+            .any(|lit| tok.text(src).eq_ignore_ascii_case(lit))
+    {
+        return Some(i + 1);
+    }
+    if tok.kind == TokenKind::LBracket {
+        let after =
+            skip_balanced_token_delimiters(tokens, i, TokenKind::LBracket, TokenKind::RBracket)?;
+        let inner = &tokens[i + 1..after - 1];
+        if !inner.is_empty()
+            && !split_top_level_tokens(inner, TokenKind::Comma)
+                .into_iter()
+                .all(|part| duckdb_literal_end(part, 0, src) == Some(part.len()))
+        {
+            return None;
+        }
+        return Some(after);
+    }
+    None
+}
+
+fn duckdb_from_table_func_args_ok(inner: &[Token], src: &str) -> bool {
+    if inner.is_empty() {
+        return true;
+    }
+    for part in split_top_level_tokens(inner, TokenKind::Comma) {
+        if part.is_empty() {
+            return false;
+        }
+        if duckdb_literal_end(part, 0, src) == Some(part.len()) {
+            continue;
+        }
+        if duckdb_ident_part_end(part, 0, src) == Some(1)
+            && part
+                .get(1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Eq | TokenKind::ColonEq))
+            && duckdb_literal_end(part, 2, src) == Some(part.len())
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn duckdb_from_select_list_end(tokens: &[Token], mut i: usize, src: &str) -> Option<usize> {
+    if !token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    i += 1;
+    loop {
+        if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Star) {
+            i += 1;
+        } else if let Some(next) = duckdb_column_ref_end(tokens, i, src) {
+            if tokens.get(next).is_some_and(|t| t.kind == TokenKind::Dot)
+                && tokens
+                    .get(next + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Star)
+            {
+                i = next + 2;
+            } else {
+                i = next;
+            }
+        } else {
+            i = duckdb_literal_end(tokens, i, src)?;
+        }
+        if token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+            i = duckdb_ident_part_end(tokens, i + 1, src)?;
+        }
+        if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
+fn duckdb_from_where_operand_end(tokens: &[Token], i: usize, src: &str) -> Option<usize> {
+    duckdb_literal_end(tokens, i, src).or_else(|| duckdb_column_ref_end(tokens, i, src))
+}
+
+fn duckdb_from_where_end(tokens: &[Token], mut i: usize, src: &str) -> Option<usize> {
+    if !token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("WHERE")) {
+        return None;
+    }
+    i += 1;
+    loop {
+        let next = duckdb_from_where_operand_end(tokens, i, src)?;
+        if tokens.get(next).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Eq
+                    | TokenKind::BangEq
+                    | TokenKind::LtGt
+                    | TokenKind::Lt
+                    | TokenKind::LtEq
+                    | TokenKind::Gt
+                    | TokenKind::GtEq
+            )
+        }) {
+            i = duckdb_from_where_operand_end(tokens, next + 1, src)?;
+        } else if token_word(tokens, next, src).is_some_and(|w| w.eq_ignore_ascii_case("IS")) {
+            let mut cursor = next + 1;
+            if token_word(tokens, cursor, src).is_some_and(|w| w.eq_ignore_ascii_case("NOT")) {
+                cursor += 1;
+            }
+            if !token_word(tokens, cursor, src).is_some_and(|w| {
+                SQL_TYPE_LITERAL_WORDS
+                    .iter()
+                    .any(|lit| w.eq_ignore_ascii_case(lit))
+            }) {
+                return None;
+            }
+            i = cursor + 1;
+        } else if token_word(tokens, next, src).is_some_and(|w| w.eq_ignore_ascii_case("IN"))
+            && tokens
+                .get(next + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
+        {
+            let after = skip_balanced_token_delimiters(
+                tokens,
+                next + 1,
+                TokenKind::LParen,
+                TokenKind::RParen,
+            )?;
+            let inner = &tokens[next + 2..after - 1];
+            if inner.is_empty() || !duckdb_head_group_content_is_plain(inner, src) {
+                return None;
+            }
+            i = after;
+        } else if token_word(tokens, next, src).is_some_and(|w| w.eq_ignore_ascii_case("NOT"))
+            && token_word(tokens, next + 1, src).is_some_and(|w| w.eq_ignore_ascii_case("IN"))
+            && tokens
+                .get(next + 2)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
+        {
+            let after = skip_balanced_token_delimiters(
+                tokens,
+                next + 2,
+                TokenKind::LParen,
+                TokenKind::RParen,
+            )?;
+            let inner = &tokens[next + 3..after - 1];
+            if inner.is_empty() || !duckdb_head_group_content_is_plain(inner, src) {
+                return None;
+            }
+            i = after;
+        } else {
+            i = next;
+        }
+        if token_word(tokens, i, src)
+            .is_some_and(|w| w.eq_ignore_ascii_case("AND") || w.eq_ignore_ascii_case("OR"))
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
+fn tokens_contain_u_escape(tokens: &[Token], src: &str) -> bool {
+    tokens.iter().any(|tok| {
+        (tok.kind == TokenKind::QuotedIdent && {
+            let text = tok.text(src);
+            text.starts_with("U&") || text.starts_with("u&")
+        }) || (tok.kind == TokenKind::Ident && tok.text(src).eq_ignore_ascii_case("UESCAPE"))
+    })
+}
+
+fn duckdb_plain_ident_part_end(tokens: &[Token], index: usize, src: &str) -> Option<usize> {
+    let tok = tokens.get(index)?;
+    match tok.kind {
+        TokenKind::Ident => {
+            let word = tok.text(src);
+            if duckdb_head_disallowed_unquoted_name(word)
+                || is_listed_catalog_function(&word.to_ascii_lowercase())
+                || SQL_TYPE_LITERAL_WORDS
+                    .iter()
+                    .any(|lit| word.eq_ignore_ascii_case(lit))
+            {
+                return None;
+            }
+            Some(index + 1)
+        }
+        TokenKind::QuotedIdent => {
+            let raw = tok.text(src);
+            let unquoted = raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .map(|s| s.replace("\"\"", "\""))
+                .or_else(|| unquote_backtick_ident(raw))?;
+            if is_listed_catalog_function(&unquoted.to_ascii_lowercase()) {
+                return None;
+            }
+            Some(index + 1)
+        }
+        _ => None,
+    }
+}
+
+fn duckdb_source_table_ref_end(tokens: &[Token], start: usize, src: &str) -> Option<usize> {
+    let mut i = duckdb_plain_ident_part_end(tokens, start, src)?;
+    let mut parts = 1usize;
+    while parts < 3 && tokens.get(i).is_some_and(|t| t.kind == TokenKind::Dot) {
+        i += 1;
+        i = duckdb_plain_ident_part_end(tokens, i, src)?;
+        parts += 1;
+    }
+    if tokens
+        .get(i)
+        .is_some_and(|t| matches!(t.kind, TokenKind::Dot | TokenKind::LParen))
+    {
+        return None;
+    }
+    Some(i)
+}
+
+fn duckdb_allowed_source_end(tokens: &[Token], start: usize, src: &str) -> Option<usize> {
+    if let Some(tok) = tokens.get(start)
+        && tok.kind == TokenKind::Ident
+        && tokens
+            .get(start + 1)
+            .is_some_and(|t| t.kind == TokenKind::LParen)
+    {
+        let name = tok.text(src);
+        if !DUCKDB_ALLOWED_FROM_TABLE_FUNCTIONS
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        {
+            return None;
+        }
+        let after = skip_balanced_token_delimiters(
+            tokens,
+            start + 1,
+            TokenKind::LParen,
+            TokenKind::RParen,
+        )?;
+        if !duckdb_from_table_func_args_ok(&tokens[start + 2..after - 1], src) {
+            return None;
+        }
+        return Some(after);
+    }
+    duckdb_source_table_ref_end(tokens, start, src)
+}
+
+fn duckdb_allowed_from_head(tokens: &[Token], src: &str) -> Option<StatementVerdict> {
+    if tokens_contain_u_escape(tokens, src) {
+        return None;
+    }
+    let mut i = duckdb_allowed_source_end(tokens, 1, src)?;
+    let mut saw_where = false;
+    let mut saw_select = false;
+    while i < tokens.len() {
+        if !saw_where && token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("WHERE"))
+        {
+            saw_where = true;
+            i = duckdb_from_where_end(tokens, i, src)?;
+        } else if !saw_select
+            && token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+        {
+            saw_select = true;
+            i = duckdb_from_select_list_end(tokens, i, src)?;
+        } else {
+            return None;
+        }
+    }
+    if i != tokens.len() {
+        return None;
+    }
+    let mut verdict = StatementVerdict::new(
+        StatementClass::Read,
+        VerdictReason::DuckDbAllowedStatement("FROM"),
+    );
+    verdict.decision_class = StatementClass::Read;
+    verdict.recognized = false;
+    Some(verdict)
+}
+
+fn duckdb_allowed_pivot_head(tokens: &[Token], src: &str) -> Option<StatementVerdict> {
+    if tokens_contain_u_escape(tokens, src) {
+        return None;
+    }
+    let mut i = duckdb_allowed_source_end(tokens, 1, src)?;
+    if !token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("ON")) {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = duckdb_column_ref_end(tokens, i, src)?;
+        if token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("IN"))
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == TokenKind::LParen)
+        {
+            let after = skip_balanced_token_delimiters(
+                tokens,
+                i + 1,
+                TokenKind::LParen,
+                TokenKind::RParen,
+            )?;
+            let inner = &tokens[i + 2..after - 1];
+            if inner.is_empty() || !duckdb_head_group_content_is_plain(inner, src) {
+                return None;
+            }
+            i = after;
+        }
+        if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("USING")) {
+        i += 1;
+        loop {
+            let fn_tok = tokens.get(i)?;
+            if fn_tok.kind != TokenKind::Ident
+                || !DUCKDB_ALLOWED_PIVOT_AGGREGATES
+                    .iter()
+                    .any(|agg| fn_tok.text(src).eq_ignore_ascii_case(agg))
+            {
+                return None;
+            }
+            i += 1;
+            if tokens.get(i).map(|t| t.kind) != Some(TokenKind::LParen) {
+                return None;
+            }
+            let after =
+                skip_balanced_token_delimiters(tokens, i, TokenKind::LParen, TokenKind::RParen)?;
+            let args = &tokens[i + 1..after - 1];
+            let star_arg = args.len() == 1 && args[0].kind == TokenKind::Star;
+            if !star_arg && (args.is_empty() || !duckdb_head_group_content_is_plain(args, src)) {
+                return None;
+            }
+            i = after;
+            if token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+                i = duckdb_plain_ident_part_end(tokens, i + 1, src)?;
+            }
+            if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    if token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("GROUP"))
+        && token_word(tokens, i + 1, src).is_some_and(|w| w.eq_ignore_ascii_case("BY"))
+    {
+        i += 2;
+        loop {
+            i = duckdb_column_ref_end(tokens, i, src)?;
+            if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    if i != tokens.len() {
+        return None;
+    }
+    let mut verdict = StatementVerdict::new(
+        StatementClass::Read,
+        VerdictReason::DuckDbAllowedStatement("PIVOT"),
+    );
+    verdict.decision_class = StatementClass::Read;
+    verdict.recognized = false;
+    Some(verdict)
+}
+
+fn duckdb_allowed_unpivot_head(tokens: &[Token], src: &str) -> Option<StatementVerdict> {
+    if tokens_contain_u_escape(tokens, src) {
+        return None;
+    }
+    let mut i = duckdb_allowed_source_end(tokens, 1, src)?;
+    if !token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("ON")) {
+        return None;
+    }
+    i += 1;
+    loop {
+        if tokens.get(i).is_some_and(|t| t.kind == TokenKind::LParen) {
+            let after =
+                skip_balanced_token_delimiters(tokens, i, TokenKind::LParen, TokenKind::RParen)?;
+            let inner = &tokens[i + 1..after - 1];
+            if inner.is_empty()
+                || !split_top_level_tokens(inner, TokenKind::Comma)
+                    .into_iter()
+                    .all(|part| duckdb_column_ref_end(part, 0, src) == Some(part.len()))
+            {
+                return None;
+            }
+            i = after;
+        } else {
+            i = duckdb_column_ref_end(tokens, i, src)?;
+        }
+        if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("INTO")) {
+        i += 1;
+        if !token_word(tokens, i, src).is_some_and(|w| w.eq_ignore_ascii_case("NAME")) {
+            return None;
+        }
+        i = duckdb_ident_part_end(tokens, i + 1, src)?;
+        if !token_word(tokens, i, src)
+            .is_some_and(|w| w.eq_ignore_ascii_case("VALUE") || w.eq_ignore_ascii_case("VALUES"))
+        {
+            return None;
+        }
+        i += 1;
+        loop {
+            i = duckdb_ident_part_end(tokens, i, src)?;
+            if tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    if i != tokens.len() {
+        return None;
+    }
+    let mut verdict = StatementVerdict::new(
+        StatementClass::Read,
+        VerdictReason::DuckDbAllowedStatement("UNPIVOT"),
+    );
+    verdict.decision_class = StatementClass::Read;
+    verdict.recognized = false;
+    Some(verdict)
 }
 
 fn duckdb_scalar_literal_value_end(tokens: &[Token], i: usize, src: &str) -> Option<usize> {
@@ -2536,6 +3125,7 @@ fn classify_duckdb_segment(
     src: &str,
     depth: usize,
     ignored_spans: &[Span],
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementVerdict {
     let prefix = unwrap_sql_explain(tokens, src);
     if prefix.malformed_options {
@@ -2553,7 +3143,7 @@ fn classify_duckdb_segment(
             VerdictReason::UnrecognizedLeadingToken,
         );
     }
-    let mut verdict = classify_duckdb_segment_inner(inner, src, depth, ignored_spans);
+    let mut verdict = classify_duckdb_segment_inner(inner, src, depth, ignored_spans, params);
     if prefix.had_explain && !prefix.has_analyze {
         if verdict.class == StatementClass::Read {
             verdict.reason = VerdictReason::PlanOnlyExplain;
@@ -2581,6 +3171,7 @@ fn classify_duckdb_segment_inner(
     src: &str,
     depth: usize,
     ignored_spans: &[Span],
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementVerdict {
     if !has_anomaly(tokens, src, DialectConfig::SQL_DUCKDB, ignored_spans)
         && let Some(allowed) = duckdb_allowed_read_head(tokens, src)
@@ -2595,10 +3186,11 @@ fn classify_duckdb_segment_inner(
             allow_casts: false,
             inspect_age: false,
             ignored_spans,
+            params,
         };
         return classify_sql_with(tokens, src, ctx, depth);
     }
-    if let Some(verdict) = sql_generic_allowed_select(tokens, src, depth, ignored_spans) {
+    if let Some(verdict) = sql_generic_allowed_select(tokens, src, depth, ignored_spans, params) {
         return verdict;
     }
     let ctx = SqlClassContext {
@@ -2607,6 +3199,7 @@ fn classify_duckdb_segment_inner(
         allow_casts: false,
         inspect_age: false,
         ignored_spans,
+        params,
     };
     let mut verdict = classify_sql_generic(tokens, src, ctx, depth);
     if verdict.read_only_disallowed.is_none() {
@@ -2625,6 +3218,7 @@ fn sql_generic_allowed_select(
     src: &str,
     depth: usize,
     ignored_spans: &[Span],
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> Option<StatementVerdict> {
     let tokens = strip_trailing_semicolons(tokens);
     let word = first_word(tokens, src)?;
@@ -2640,6 +3234,7 @@ fn sql_generic_allowed_select(
         allow_casts: false,
         inspect_age: false,
         ignored_spans,
+        params,
     };
     let verdict = if word.eq_ignore_ascii_case("WITH") {
         classify_sql_with(tokens, src, ctx, depth)
@@ -2749,7 +3344,11 @@ fn classify_pg_segment(
     verdict
 }
 
-fn classify_sql_statement(statement: &str, target: GovernanceTarget) -> StatementVerdict {
+fn classify_sql_statement(
+    statement: &str,
+    target: GovernanceTarget,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> StatementVerdict {
     classify_sql_statement_with_age(
         statement,
         target,
@@ -2757,6 +3356,7 @@ fn classify_sql_statement(statement: &str, target: GovernanceTarget) -> Statemen
             target,
             GovernanceTarget::Age { .. } | GovernanceTarget::PostgresPgq { .. }
         ),
+        params,
     )
 }
 
@@ -2764,6 +3364,7 @@ fn classify_sql_statement_with_age(
     statement: &str,
     target: GovernanceTarget,
     inspect_age: bool,
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementVerdict {
     let (dialect, allow_casts) = match target {
         GovernanceTarget::PostgresPgq {
@@ -2793,12 +3394,13 @@ fn classify_sql_statement_with_age(
         allow_casts,
         inspect_age,
         ignored_spans: &ignored_spans,
+        params,
     };
     let segments = sql_top_level_segments(&lexed.tokens);
     let mut merged: Option<StatementVerdict> = None;
     for segment in segments {
         let verdict = if target == GovernanceTarget::DuckPgq {
-            classify_duckdb_segment(segment, statement, 0, &ignored_spans)
+            classify_duckdb_segment(segment, statement, 0, &ignored_spans, params)
         } else {
             classify_pg_segment(segment, statement, ctx, 0)
         };
@@ -2822,6 +3424,7 @@ struct SqlClassContext<'a> {
     allow_casts: bool,
     inspect_age: bool,
     ignored_spans: &'a [Span],
+    params: Option<&'a dyn ParamSafetyLookup>,
 }
 
 fn classify_sql_inner(
@@ -2833,6 +3436,7 @@ fn classify_sql_inner(
     let SqlClassContext {
         target,
         ignored_spans,
+        params,
         ..
     } = ctx;
     if depth > MAX_GOVERNANCE_DEPTH {
@@ -2851,7 +3455,7 @@ fn classify_sql_inner(
     let mut verdict = if first_word(tokens, src).is_some_and(|w| w.eq_ignore_ascii_case("WITH")) {
         classify_sql_with(tokens, src, ctx, depth)
     } else if target == GovernanceTarget::DuckPgq {
-        classify_duckdb_segment(tokens, src, depth, ignored_spans)
+        classify_duckdb_segment(tokens, src, depth, ignored_spans, params)
     } else {
         classify_sql_generic(tokens, src, ctx, depth)
     };
@@ -3362,6 +3966,12 @@ fn select_into_clause(tokens: &[Token], src: &str) -> bool {
     false
 }
 
+fn sql_insert_or_replace(tokens: &[Token], src: &str) -> bool {
+    token_word(tokens, 0, src).is_some_and(|w| w.eq_ignore_ascii_case("INSERT"))
+        && token_word(tokens, 1, src).is_some_and(|w| w.eq_ignore_ascii_case("OR"))
+        && token_word(tokens, 2, src).is_some_and(|w| w.eq_ignore_ascii_case("REPLACE"))
+}
+
 fn classify_sql_generic(
     tokens: &[Token],
     src: &str,
@@ -3373,10 +3983,11 @@ fn classify_sql_generic(
         allow_casts,
         inspect_age,
         ignored_spans,
+        params,
         ..
     } = ctx;
     let tokens = strip_trailing_semicolons(tokens);
-    let base = base_mutation_info(tokens, src, dialect, false, ignored_spans);
+    let base = base_mutation_info(tokens, src, dialect, false, ignored_spans, params);
     let anomaly = has_anomaly(tokens, src, dialect, ignored_spans);
 
     let mut verdict = StatementVerdict::new(
@@ -3388,6 +3999,9 @@ fn classify_sql_generic(
     let leading = first_word(tokens, src);
     let leading_upper = leading.map(str::to_ascii_uppercase);
     let leading_is = |word: &str| leading_upper.as_deref() == Some(word);
+    if leading_is("COPY") {
+        verdict.read_only_disallowed = Some("COPY");
+    }
     let select_into = select_into_clause(tokens, src);
     if select_into {
         verdict.contains_mutation = true;
@@ -3446,6 +4060,7 @@ fn classify_sql_generic(
                         depth + 1,
                         false,
                         ProcedureReadAllowlist::None,
+                        params,
                     );
                     if body_verdict.contains_destructive {
                         verdict.contains_mutation = true;
@@ -3498,12 +4113,22 @@ fn classify_sql_generic(
         }
     }
 
+    // DuckDB INSERT OR REPLACE is treated as destructive outside the internal bulk fallback.
+    if ctx.target == GovernanceTarget::DuckPgq && sql_insert_or_replace(tokens, src) {
+        verdict.contains_mutation = true;
+        verdict.contains_destructive = true;
+        verdict.mutation_clause.get_or_insert("INSERT");
+        verdict.destructive_clause.get_or_insert("REPLACE");
+    }
+
     // SQL UPDATE / MERGE SET literal checks.
     let mut sql_set_destructive = false;
     if leading_is("UPDATE") {
-        sql_set_destructive = sql_update_statement_destructive(tokens, src, allow_casts, false);
+        sql_set_destructive =
+            sql_update_statement_destructive(tokens, src, allow_casts, false, params);
     } else if leading_is("MERGE") {
-        sql_set_destructive = sql_update_statement_destructive(tokens, src, allow_casts, true);
+        sql_set_destructive =
+            sql_update_statement_destructive(tokens, src, allow_casts, true, params);
     }
     if sql_set_destructive {
         verdict.contains_mutation = true;
@@ -3836,18 +4461,27 @@ pub(crate) fn classify_statement_verdict(
     statement: &str,
     target: GovernanceTarget,
 ) -> StatementVerdict {
+    classify_statement_verdict_with_params(statement, target, None)
+}
+
+pub(crate) fn classify_statement_verdict_with_params(
+    statement: &str,
+    target: GovernanceTarget,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> StatementVerdict {
     let mut verdict = match target {
         GovernanceTarget::CypherNeo4j
         | GovernanceTarget::CypherMemgraph
         | GovernanceTarget::CypherFalkorDb
         | GovernanceTarget::CypherRelate
-        | GovernanceTarget::IsoGql => classify_cypher_statement(statement, target),
+        | GovernanceTarget::IsoGql => classify_cypher_statement(statement, target, params),
         GovernanceTarget::PostgresPgq { .. }
         | GovernanceTarget::Age { .. }
-        | GovernanceTarget::DuckPgq => classify_sql_statement(statement, target),
+        | GovernanceTarget::DuckPgq => classify_sql_statement(statement, target, params),
         GovernanceTarget::CypherBoltAmbiguous => {
-            let mut primary = classify_cypher_statement(statement, GovernanceTarget::CypherNeo4j);
-            let secondary = classify_falkor_flag_reading(statement);
+            let mut primary =
+                classify_cypher_statement(statement, GovernanceTarget::CypherNeo4j, params);
+            let secondary = classify_falkor_flag_reading(statement, params);
             apply_flag_only_secondary(&mut primary, &secondary);
             primary
         }
@@ -3865,16 +4499,19 @@ pub(crate) fn classify_statement_verdict(
                     standard_conforming_strings: true,
                 },
                 true,
+                params,
             );
             let secondary = secondary_source.as_deref().unwrap_or(statement);
-            let cypher = classify_cypher_statement(secondary, GovernanceTarget::CypherNeo4j);
-            let legacy = classify_statement_governance_for_syntax(
+            let cypher =
+                classify_cypher_statement(secondary, GovernanceTarget::CypherNeo4j, params);
+            let legacy = classify_statement_governance_for_syntax_with_params(
                 legacy_source.as_deref().unwrap_or(statement),
                 GovernanceSyntax::Unknown,
+                params,
             );
             let mut merged = merge_dual_readings(&sql, &cypher, &legacy);
             apply_unknown_backtick_catalog_scan(&mut merged, statement, secondary);
-            let falkor = classify_falkor_flag_reading(secondary);
+            let falkor = classify_falkor_flag_reading(secondary, params);
             apply_flag_only_secondary(&mut merged, &falkor);
             merged
         }

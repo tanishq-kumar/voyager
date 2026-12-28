@@ -21,6 +21,7 @@ from conftest import (
 )
 from voyager_ogm import (
     AsyncSession,
+    CompiledQuery,
     Query,
     ReadOnlyViolation,
     Session,
@@ -73,10 +74,11 @@ def _compile(query: Query, dialect: str) -> tuple[str, dict[str, object]]:
 def _count(session: Session, label: str, dialect: str) -> int:
     query = Query.match_node("n", labels=[label]).return_(total=fn.count(col("n")))
     statement, parameters = _compile(query, dialect)
+    compiled = CompiledQuery(statement=statement, parameters=parameters, dialect=dialect)
     last_error: Exception | None = None
     for attempt in range(4):
         try:
-            records = session.execute(statement, parameters).records
+            records = session.execute(compiled).records
             return int(records[0]["total"])
         except Exception as exc:
             last_error = exc
@@ -89,10 +91,11 @@ def _count(session: Session, label: str, dialect: str) -> int:
 async def _async_count(session: AsyncSession, label: str, dialect: str) -> int:
     query = Query.match_node("n", labels=[label]).return_(total=fn.count(col("n")))
     statement, parameters = _compile(query, dialect)
+    compiled = CompiledQuery(statement=statement, parameters=parameters, dialect=dialect)
     last_error: Exception | None = None
     for attempt in range(4):
         try:
-            result = await session.execute(statement, parameters)
+            result = await session.execute(compiled)
             return int(result.records[0]["total"])
         except Exception as exc:
             last_error = exc
@@ -153,7 +156,9 @@ def test_live_sync_direct_transaction_read_only_rejects_writes(
             if transaction.is_active:
                 transaction.rollback()
     finally:
-        writable.execute(delete_statement, delete_parameters)
+        writable.execute(
+            CompiledQuery(statement=delete_statement, parameters=delete_parameters, dialect=dialect)
+        )
         writable.close()
         driver.close()
 
@@ -229,7 +234,9 @@ async def test_live_async_direct_transaction_read_only_rejects_writes(
                 await transaction.rollback()
     finally:
         await writable_async.close()
-        writable_sync.execute(delete_statement, delete_parameters)
+        writable_sync.execute(
+            CompiledQuery(statement=delete_statement, parameters=delete_parameters, dialect=dialect)
+        )
         writable_sync.close()
         await driver.close()
 
@@ -248,8 +255,12 @@ def test_live_voyager_opened_read_only_sessions_keep_server_side_mode(
     label = f"zz_b630_AliasRead_{uuid.uuid4().hex[:8]}"
     query = Query().return_(create=lit(1), set=lit(2))
     statement, parameters = _compile(query, dialect)
+    compiled_read = CompiledQuery(statement=statement, parameters=parameters, dialect=dialect)
     delete = Query.match("n", labels=[label]).delete("n")
     delete_statement, delete_parameters = _compile(delete, dialect)
+    compiled_delete = CompiledQuery(
+        statement=delete_statement, parameters=delete_parameters, dialect=dialect
+    )
     cleanup = Session(uri, dialect=dialect, backend="bridge", pool_size=1)
     try:
         for backend in ("native", "bridge"):
@@ -261,13 +272,13 @@ def test_live_voyager_opened_read_only_sessions_keep_server_side_mode(
                 pool_size=1,
             )
             try:
-                records = readonly.execute(statement, parameters).records
+                records = readonly.execute(compiled_read).records
                 assert records == [{"create": 1, "set": 2}], f"{name} {backend}"
                 with readonly.transaction() as tx:
-                    tx_result = tx.execute(statement, parameters)
+                    tx_result = tx.execute(compiled_read)
                     assert tx_result.records == [{"create": 1, "set": 2}], f"{name} {backend}"
             finally:
                 readonly.close()
     finally:
-        cleanup.execute(delete_statement, delete_parameters)
+        cleanup.execute(compiled_delete)
         cleanup.close()

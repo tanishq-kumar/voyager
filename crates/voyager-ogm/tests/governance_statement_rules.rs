@@ -433,9 +433,6 @@ fn duckdb_read_only_allowlist_and_denylist() {
         "DROP TABLE zz_t",
         "EXECUTE q",
         "CALL custom_proc()",
-        "FROM zz_t",
-        "PIVOT zz_t ON k USING sum(v)",
-        "UNPIVOT zz_t ON a, b",
         "SELECT * FROM GRAPH_TABLE (zz_g MATCH (n) COLUMNS (n)); ATTACH ':memory:' AS zz_rw",
     ] {
         let verdict = classify_statement(statement, DUCK);
@@ -2586,6 +2583,9 @@ fn duckdb_allowlist_head_is_read_and_tail_is_classified() {
         "DESCRIBE zz_t",
         "SUMMARIZE zz_t",
         "LOAD duckpgq",
+        "FROM zz_t",
+        "PIVOT zz_t ON k USING sum(v)",
+        "UNPIVOT zz_t ON a, b",
     ] {
         let verdict = classify_statement(statement, DUCK);
         assert_eq!(verdict.class, StatementClass::Read, "{statement}");
@@ -2604,28 +2604,6 @@ fn duckdb_allowlist_head_is_read_and_tail_is_classified() {
             "{statement}"
         );
     }
-    for statement in [
-        "FROM zz_t",
-        "PIVOT zz_t ON k USING sum(v)",
-        "UNPIVOT zz_t ON a, b",
-    ] {
-        let verdict = classify_statement(statement, DUCK);
-        assert_eq!(verdict.class, StatementClass::Unknown, "{statement}");
-        assert!(
-            evaluate_policy(&verdict, Strictness::ProtectedRaw).is_err(),
-            "{statement}"
-        );
-        assert!(
-            evaluate_policy(
-                &verdict,
-                Strictness::ReadOnly {
-                    server_enforced: false
-                }
-            )
-            .is_err(),
-            "{statement}"
-        );
-    }
 }
 
 #[test]
@@ -2634,10 +2612,6 @@ fn duckdb_allowlist_head_group_contents_are_classified_or_refused() {
         "PIVOT t ON (DELETE FROM u) USING sum(v)",
         "PIVOT t ON fn((DELETE FROM u)) USING sum(v)",
         "PIVOT t ON a USING sum((DELETE FROM u))",
-        "PIVOT t ON b USING sum(v)",
-        "PIVOT t ON a USING count(*)",
-        "FROM t",
-        "UNPIVOT t ON a, b",
         "CALL duckdb_tables((DROP TABLE t))",
         "CALL duckdb_tables((DELETE FROM t))",
         "CALL duckdb_tables(drop_graph('g'))",
@@ -3051,6 +3025,322 @@ fn duckdb_whole_statement_shape_and_structural_group_rules() {
                     }
                 )
                 .is_err()
+            );
+        }
+    }
+}
+
+struct MapParamSafety(std::collections::HashMap<String, voyager_ogm::governance::BoundParamSafety>);
+
+impl voyager_ogm::governance::ParamSafetyLookup for MapParamSafety {
+    fn lookup(&self, name: &str) -> voyager_ogm::governance::BoundParamSafety {
+        self.0
+            .get(name)
+            .copied()
+            .unwrap_or(voyager_ogm::governance::BoundParamSafety::NullableOrUnknown)
+    }
+}
+
+#[test]
+fn classify_compiled_resolves_bound_parameters_across_targets() {
+    use std::collections::HashMap;
+    use voyager_ogm::governance::{BoundParamSafety, CompiledMetadata, classify_compiled};
+
+    let mut map = HashMap::new();
+    map.insert("v".to_string(), BoundParamSafety::NonNullScalarOrList);
+    map.insert("m".to_string(), BoundParamSafety::NonNullMap);
+    map.insert("nil".to_string(), BoundParamSafety::NullableOrUnknown);
+    let lookup = MapParamSafety(map);
+
+    let mut non_dest_meta = CompiledMetadata::new();
+    non_dest_meta.contains_mutation = Some(true);
+    non_dest_meta.contains_destructive_mutation = Some(false);
+
+    let safe_set = classify_compiled(
+        "MATCH (n:Person) SET n.name = $v RETURN n",
+        NEO4J,
+        &lookup,
+        non_dest_meta,
+    );
+    assert_eq!(safe_set.class, StatementClass::ReadPrefixedWrite);
+    assert!(!safe_set.contains_destructive);
+    assert!(
+        evaluate_policy(
+            &safe_set,
+            Strictness::ProtectedCompiled {
+                require_known_metadata: true
+            }
+        )
+        .is_ok()
+    );
+
+    let safe_merge = classify_compiled(
+        "MATCH (n:Person) SET n += $m RETURN n",
+        NEO4J,
+        &lookup,
+        non_dest_meta,
+    );
+    assert_eq!(safe_merge.class, StatementClass::ReadPrefixedWrite);
+    assert!(!safe_merge.contains_destructive);
+
+    let scalar_merge = classify_compiled(
+        "MATCH (n:Person) SET n += $v RETURN n",
+        NEO4J,
+        &lookup,
+        non_dest_meta,
+    );
+    assert_eq!(scalar_merge.class, StatementClass::Destructive);
+
+    for stmt in [
+        "MATCH (n:Person) SET n.name = $nil RETURN n",
+        "MATCH (n:Person) SET n.name = $missing RETURN n",
+        "MATCH (n:Person) SET n = $m RETURN n",
+    ] {
+        let verdict = classify_compiled(stmt, NEO4J, &lookup, non_dest_meta);
+        assert_eq!(verdict.class, StatementClass::Destructive, "{stmt}");
+        assert!(
+            evaluate_policy(
+                &verdict,
+                Strictness::ProtectedCompiled {
+                    require_known_metadata: false
+                }
+            )
+            .is_err(),
+            "{stmt}"
+        );
+    }
+
+    let sql_non_null = classify_compiled(
+        "UPDATE zz_t SET name = $v WHERE id = 1",
+        PG,
+        &lookup,
+        non_dest_meta,
+    );
+    assert_eq!(sql_non_null.class, StatementClass::StandaloneWrite);
+    assert!(!sql_non_null.contains_destructive);
+
+    let sql_null = classify_compiled(
+        "UPDATE zz_t SET name = $nil WHERE id = 1",
+        PG,
+        &lookup,
+        non_dest_meta,
+    );
+    assert_eq!(sql_null.class, StatementClass::Destructive);
+
+    let age_non_null = classify_compiled(
+        "SELECT * FROM cypher('zz_g', $$ MATCH (n:Person) SET n.name = $__v0 RETURN n $$) AS (n agtype)",
+        AGE,
+        &MapParamSafety(HashMap::from([(
+            "__v0".to_string(),
+            BoundParamSafety::NonNullScalarOrList,
+        )])),
+        CompiledMetadata::new(),
+    );
+    assert_eq!(age_non_null.class, StatementClass::ReadPrefixedWrite);
+    assert!(!age_non_null.contains_destructive);
+
+    let age_null = classify_compiled(
+        "SELECT * FROM cypher('zz_g', $$ MATCH (n:Person) SET n.name = $__v0 RETURN n $$) AS (n agtype)",
+        AGE,
+        &MapParamSafety(HashMap::from([(
+            "__v0".to_string(),
+            BoundParamSafety::NullableOrUnknown,
+        )])),
+        non_dest_meta,
+    );
+    assert_eq!(age_null.class, StatementClass::Destructive);
+
+    let unknown_safe = classify_compiled(
+        "MATCH (n:Person) SET n.name = $__v0 RETURN n",
+        GovernanceTarget::Unknown,
+        &MapParamSafety(HashMap::from([(
+            "__v0".to_string(),
+            BoundParamSafety::NonNullScalarOrList,
+        )])),
+        CompiledMetadata::new(),
+    );
+    assert_eq!(unknown_safe.class, StatementClass::ReadPrefixedWrite);
+    assert!(!unknown_safe.contains_destructive);
+
+    let mutated_read = classify_compiled("MATCH (n) RETURN n", NEO4J, &lookup, non_dest_meta);
+    assert_eq!(mutated_read.class, StatementClass::ReadPrefixedWrite);
+    assert!(mutated_read.contains_mutation);
+}
+
+#[test]
+fn postgres_copy_and_duckdb_insert_or_replace_rules() {
+    let pg_copy = classify_statement("COPY zz_t TO '/dev/null'", PG);
+    assert_eq!(pg_copy.read_only_disallowed, Some("COPY"));
+    assert!(
+        evaluate_policy(
+            &pg_copy,
+            Strictness::ReadOnly {
+                server_enforced: true
+            }
+        )
+        .is_err()
+    );
+
+    let duck_replace = classify_statement("INSERT OR REPLACE INTO zz_t VALUES (1, 'a')", DUCK);
+    assert_eq!(duck_replace.class, StatementClass::Destructive);
+    assert!(evaluate_policy(&duck_replace, Strictness::ProtectedRaw).is_err());
+    assert!(
+        evaluate_policy(
+            &duck_replace,
+            Strictness::ReadOnly {
+                server_enforced: false
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn duckdb_from_pivot_unpivot_allowed_and_refused_shapes() {
+    for allowed in [
+        "FROM zz_t",
+        "FROM s.zz_t",
+        "FROM cat.s.zz_t",
+        "FROM \"My Table\"",
+        "FROM `My Table`",
+        "FROM zz_t SELECT a, b",
+        "FROM zz_t SELECT * WHERE a = 1 AND b = 'x'",
+        "FROM read_csv('data.csv') SELECT a WHERE a IS NOT NULL",
+        "FROM read_csv('a.csv', header := true)",
+        "FROM read_csv('a.csv', names = ['a', 'b'])",
+        "FROM read_csv_auto('a.csv')",
+        "FROM read_parquet('x.parquet')",
+        "FROM parquet_scan('x.parquet')",
+        "FROM read_json('x.json')",
+        "FROM read_json_auto('x.json')",
+        "FROM read_ndjson('x.ndjson')",
+        "FROM read_ndjson_auto('x.ndjson')",
+        "FROM range(10)",
+        "FROM generate_series(1, 10, 2)",
+        "PIVOT zz_t ON k USING sum(v)",
+        "PIVOT zz_t ON a USING count(*)",
+        "PIVOT zz_t ON k IN ('x', 'y') USING sum(v) GROUP BY g",
+        "PIVOT read_parquet('x.parquet') ON k USING sum(v)",
+        "UNPIVOT zz_t ON a, b",
+        "UNPIVOT zz_t ON (a, b) INTO NAME k VALUE v",
+        "UNPIVOT read_csv('a.csv') ON a, b",
+    ] {
+        let verdict = classify_statement(allowed, DUCK);
+        assert_eq!(verdict.class, StatementClass::Read, "{allowed} on {DUCK}");
+        assert!(
+            evaluate_policy(&verdict, Strictness::ProtectedRaw).is_ok(),
+            "{allowed} on {DUCK}"
+        );
+        assert!(
+            evaluate_policy(
+                &verdict,
+                Strictness::ReadOnly {
+                    server_enforced: false
+                }
+            )
+            .is_ok(),
+            "{allowed} on {DUCK}"
+        );
+    }
+
+    for refused in [
+        "FROM query('DROP TABLE t')",
+        "FROM query('SELECT 1')",
+        "FROM query_table('zz_t')",
+        "FROM `query`('SELECT 1')",
+        "FROM main.query('SELECT 1')",
+        "FROM \"read_parquet\"('x')",
+        "FROM `read_parquet`('x')",
+        "FROM main.read_parquet('x')",
+        "FROM read_parquet(query('DROP TABLE t'))",
+        "FROM read_csv('a.csv', header := [x])",
+        "FROM U&\"t\"",
+        "FROM t UESCAPE '!'",
+        "FROM U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE t')",
+        "FROM main.U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE t')",
+        "FROM U&\"qu!0065ry_table\" UESCAPE '!' ('t')",
+        "EXPLAIN FROM U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE t')",
+        "FROM zz_t WHERE U&\"x\" = 1",
+        "FROM zz_t SELECT U&\"x\"",
+        "FROM a.b.c.d",
+        "FROM checkpoint()",
+        "FROM \"checkpoint\"()",
+        "FROM `checkpoint`()",
+        "FROM force_checkpoint()",
+        "FROM truncate_duckdb_logs()",
+        "FROM enable_logging('QueryLog')",
+        "FROM disable_logging()",
+        "FROM create_external_resource('x')",
+        "FROM json_execute_serialized_sql('{\"statements\":[]}')",
+        "FROM custom_execute('SELECT 1')",
+        "FROM drop_graph('g')",
+        "FROM (SELECT 1)",
+        "(FROM zz_t)",
+        "(FROM zz_t; SELECT 1 INTO zz_u)",
+        "(PIVOT zz_t ON a USING sum(v); SELECT 1 INTO zz_u)",
+        "(UNPIVOT zz_t ON a; SELECT 1 INTO zz_u)",
+        "FROM zz_t; DROP TABLE zz_t",
+        "FROM zz_t DELETE FROM zz_t",
+        "FROM zz_t JOIN zz_u ON true",
+        "FROM zz_t SELECT * INTO zz_u",
+        "FROM DROP",
+        "FROM DROP TABLE zz_t",
+        "FROM DELETE FROM zz_t",
+        "FROM TRUNCATE TABLE zz_t",
+        "FROM REMOVE",
+        "PIVOT DROP ON a USING sum(v)",
+        "PIVOT zz_t ON a USING `drop_graph`('g')",
+        "PIVOT zz_t ON a USING drop_graph('g')",
+        "PIVOT zz_t ON a USING `lo_unlink`(1)",
+        "PIVOT zz_t ON a USING ag_catalog.`drop_graph`('g')",
+        "PIVOT zz_t ON a USING sum(`drop_graph`('g'))",
+        "PIVOT zz_t ON a USING json_execute_serialized_sql('{}')",
+        "PIVOT zz_t ON a USING checkpoint()",
+        "PIVOT zz_t ON a USING \"sum\"(v)",
+        "PIVOT zz_t ON a USING main.sum(v)",
+        "PIVOT U&\"zz_t\" ON a USING sum(v)",
+        "PIVOT zz_t ON `drop_graph`('g') USING sum(v)",
+        "PIVOT zz_t ON (DELETE FROM zz_u) USING sum(v)",
+        "PIVOT zz_t ON a USING sum((DELETE FROM zz_u))",
+        "PIVOT (DELETE FROM zz_t) ON a USING sum(v)",
+        "UNPIVOT DROP ON DELETE FROM zz_t",
+        "UNPIVOT zz_t ON DROP TABLE zz_u",
+        "UNPIVOT (DELETE FROM zz_t) ON a",
+        "UNPIVOT U&\"zz_t\" ON a, b",
+        "UNPIVOT zz_t UESCAPE '!' ON a, b",
+        "DESCRIBE DROP TABLE zz_t",
+        "SUMMARIZE DELETE FROM zz_t",
+        "EXPLAIN FROM DROP TABLE zz_t",
+        "EXPLAIN ANALYZE FROM DROP TABLE zz_t",
+        "(DESCRIBE zz_t; SELECT 1 INTO zz_u)",
+        "(CALL duckdb_tables(); SELECT 1 INTO zz_u)",
+        "(PRAGMA version; SELECT 1 INTO zz_u)",
+        "(SET threads = 4; SELECT 1 INTO zz_u)",
+        "DESCRIBE REMOVE",
+        "EXPLAIN DESCRIBE REMOVE",
+        "CALL duckdb_tables(REMOVE)",
+        "SET threads = [REMOVE]",
+    ] {
+        for target in [DUCK, GovernanceTarget::Unknown] {
+            let verdict = classify_statement(refused, target);
+            assert_ne!(
+                verdict.class,
+                StatementClass::Read,
+                "{refused} on {target} must stay refused"
+            );
+            assert!(
+                evaluate_policy(&verdict, Strictness::ProtectedRaw).is_err(),
+                "{refused} on {target}"
+            );
+            assert!(
+                evaluate_policy(
+                    &verdict,
+                    Strictness::ReadOnly {
+                        server_enforced: false
+                    }
+                )
+                .is_err(),
+                "{refused} on {target}"
             );
         }
     }

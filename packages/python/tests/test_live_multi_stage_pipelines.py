@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from voyager_ogm import (
+    CompiledQuery,
     Field,
     Node,
     Query,
@@ -344,8 +345,14 @@ def test_live_with_where_order_limit_from_query_spec(engine: str) -> None:
             session.dialect,
             graph_name=age_graph,
         )
-        parameters = {**compiled["parameters"], "values": list(range(1, 11))}
-        rows = session.execute(compiled["statement"], parameters).all()
+        rows = session.execute(
+            CompiledQuery(
+                statement=compiled["statement"],
+                parameters=dict(compiled["parameters"]),
+                dialect=session.dialect,
+            ),
+            {"values": list(range(1, 11))},
+        ).all()
         assert rows == [{"value": [6, 7]}], f"{engine}: {compiled['statement']} -> {rows!r}"
 
 

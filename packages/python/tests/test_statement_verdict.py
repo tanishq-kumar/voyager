@@ -825,6 +825,9 @@ def test_duckdb_allowlist_head_is_read_and_tail_is_classified() -> None:
         "SUMMARIZE zz_t",
         "SHOW TABLES",
         "LOAD duckpgq",
+        "FROM zz_t",
+        "PIVOT zz_t ON k USING sum(v)",
+        "UNPIVOT zz_t ON a, b",
     ):
         verdict = classify_statement_verdict(statement, "duck_pgq")
         assert verdict["class"] == "Read", statement
@@ -839,12 +842,44 @@ def test_duckdb_allowlist_head_is_read_and_tail_is_classified() -> None:
         "FROM zz_t",
         "PIVOT zz_t ON k USING sum(v)",
         "UNPIVOT zz_t ON a, b",
+    ):
+        verdict = classify_statement_verdict(statement, "unknown")
+        assert verdict["class"] != "Read", (statement, "unknown")
+        with pytest.raises(VoyagerError):
+            enforce_statement_policy(statement, "unknown", protected=True)
+        with pytest.raises(VoyagerError):
+            enforce_statement_policy(
+                statement,
+                "unknown",
+                read_only=True,
+                server_enforced_ro=False,
+            )
+    for statement in (
         "DESCRIBE DROP TABLE zz_t",
         "DESC DROP TABLE zz_t",
         "SUMMARIZE DELETE FROM zz_t",
         "SHOW DROP",
         "RESET DROP",
         "SELECT `drop_graph`('g')",
+        "FROM U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE t')",
+        "FROM main.U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE t')",
+        "FROM U&\"qu!0065ry_table\" UESCAPE '!' ('t')",
+        "EXPLAIN FROM U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE t')",
+        'FROM "checkpoint"()',
+        "FROM `checkpoint`()",
+        "FROM checkpoint()",
+        "FROM force_checkpoint()",
+        "FROM truncate_duckdb_logs()",
+        "FROM enable_logging('QueryLog')",
+        "FROM disable_logging()",
+        "FROM create_external_resource('x')",
+        "FROM json_execute_serialized_sql('{\"statements\":[]}')",
+        "PIVOT zz_t ON k USING json_execute_serialized_sql('{}')",
+        "FROM \"read_parquet\"('x')",
+        "FROM main.read_parquet('x')",
+        'FROM U&"t"',
+        "FROM t UESCAPE '!'",
+        "FROM query('DROP TABLE t')",
     ):
         for target in ("duck_pgq", "unknown"):
             verdict = classify_statement_verdict(statement, target)
@@ -858,3 +893,75 @@ def test_duckdb_allowlist_head_is_read_and_tail_is_classified() -> None:
                     read_only=True,
                     server_enforced_ro=False,
                 )
+
+    for allowed_from in (
+        "FROM t",
+        "FROM s.t",
+        'FROM "My Table"',
+        "FROM read_parquet('x.parquet')",
+        "FROM read_csv('a.csv', header := true)",
+        "FROM range(10)",
+    ):
+        assert classify_statement_verdict(allowed_from, "duck_pgq")["class"] == "Read", allowed_from
+        enforce_statement_policy(allowed_from, "duck_pgq", protected=True)
+        enforce_statement_policy(
+            allowed_from,
+            "duck_pgq",
+            read_only=True,
+            server_enforced_ro=False,
+        )
+
+
+def test_compiled_mapping_and_sequence_param_safety() -> None:
+    from collections import UserList
+    from types import MappingProxyType
+
+    from voyager_ogm._voyager_rs import enforce_compiled_policy
+
+    enforce_compiled_policy(
+        "MATCH (n) SET n += $m",
+        {"m": MappingProxyType({"k": "ok"})},
+        "cypher_neo4j",
+        contains_mutation=True,
+        contains_destructive_mutation=False,
+        protected=True,
+    )
+    enforce_compiled_policy(
+        "MATCH (n) SET n.p = $xs",
+        {"xs": UserList([1, 2])},
+        "cypher_neo4j",
+        contains_mutation=True,
+        contains_destructive_mutation=False,
+        protected=True,
+    )
+    for bad_params in (
+        {"m": MappingProxyType({"k": None})},
+        {"m": MappingProxyType({"nested": UserList([1, None])})},
+    ):
+        with pytest.raises(VoyagerError):
+            enforce_compiled_policy(
+                "MATCH (n) SET n.p = $m",
+                bad_params,
+                "cypher_neo4j",
+                contains_mutation=True,
+                contains_destructive_mutation=False,
+                protected=True,
+            )
+        with pytest.raises(VoyagerError):
+            enforce_compiled_policy(
+                "MATCH (n) SET n += $m",
+                bad_params,
+                "cypher_neo4j",
+                contains_mutation=True,
+                contains_destructive_mutation=False,
+                protected=True,
+            )
+    with pytest.raises(VoyagerError):
+        enforce_compiled_policy(
+            "MATCH (n) SET n.p = $xs",
+            {"xs": UserList([1, None])},
+            "cypher_neo4j",
+            contains_mutation=True,
+            contains_destructive_mutation=False,
+            protected=True,
+        )

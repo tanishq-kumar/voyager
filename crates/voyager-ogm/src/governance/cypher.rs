@@ -1,6 +1,7 @@
 //! Cypher and GQL statement clause, procedure, and `SET` scanning helpers.
 
 use super::safety_net::{ascii_ident_subwords, is_destructive_clause_word};
+use super::{BoundParamSafety, ParamSafetyLookup};
 use voyager_lex::{Token, TokenKind};
 
 /// Procedure-name prefixes known to write to the graph or schema.
@@ -433,7 +434,36 @@ pub(crate) fn is_string_literal_kind(kind: TokenKind) -> bool {
     )
 }
 
-fn is_non_null_literal(tokens: &[Token], src: &str) -> bool {
+pub(crate) fn named_param_safety(
+    tok: Token,
+    src: &str,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> BoundParamSafety {
+    let Some(lookup) = params else {
+        return BoundParamSafety::NullableOrUnknown;
+    };
+    let Some(raw) = tok.text(src).strip_prefix('$') else {
+        return BoundParamSafety::NullableOrUnknown;
+    };
+    let name = if raw.starts_with('`') {
+        let Some(unquoted) = unquote_backtick_ident(raw) else {
+            return BoundParamSafety::NullableOrUnknown;
+        };
+        unquoted
+    } else {
+        raw.to_string()
+    };
+    if name.is_empty() {
+        return BoundParamSafety::NullableOrUnknown;
+    }
+    lookup.lookup(&name)
+}
+
+fn is_non_null_literal(
+    tokens: &[Token],
+    src: &str,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> bool {
     if tokens.is_empty() {
         return false;
     }
@@ -443,6 +473,12 @@ fn is_non_null_literal(tokens: &[Token], src: &str) -> bool {
             || matches!(tok.kind, TokenKind::IntLit | TokenKind::FloatLit)
         {
             return true;
+        }
+        if tok.kind == TokenKind::NamedParam {
+            return matches!(
+                named_param_safety(tok, src, params),
+                BoundParamSafety::NonNullScalarOrList | BoundParamSafety::NonNullMap
+            );
         }
         if tok.kind == TokenKind::Ident {
             let word = tok.text(src);
@@ -464,7 +500,7 @@ fn is_non_null_literal(tokens: &[Token], src: &str) -> bool {
         }
         return split_top_level_tokens(inner, TokenKind::Comma)
             .into_iter()
-            .all(|part| is_non_null_literal(part, src));
+            .all(|part| is_non_null_literal(part, src, params));
     }
     if tokens[0].kind == TokenKind::LBrace && tokens[tokens.len() - 1].kind == TokenKind::RBrace {
         let inner = &tokens[1..tokens.len() - 1];
@@ -477,23 +513,38 @@ fn is_non_null_literal(tokens: &[Token], src: &str) -> bool {
                 let Some(colon) = find_top_level_colon(entry) else {
                     return false;
                 };
-                is_non_null_literal(&entry[colon + 1..], src)
+                is_non_null_literal(&entry[colon + 1..], src, params)
             });
     }
     false
 }
 
-fn set_map_merge_is_destructive(rhs: &[Token], src: &str) -> bool {
+fn set_map_merge_is_destructive(
+    rhs: &[Token],
+    src: &str,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> bool {
+    if rhs.len() == 1 && rhs[0].kind == TokenKind::NamedParam {
+        return !matches!(
+            named_param_safety(rhs[0], src, params),
+            BoundParamSafety::NonNullMap
+        );
+    }
     let value = strip_outer_parens(rhs);
     if value.first().map(|t| t.kind) != Some(TokenKind::LBrace)
         || value.last().map(|t| t.kind) != Some(TokenKind::RBrace)
     {
         return true;
     }
-    !is_non_null_literal(value, src)
+    !is_non_null_literal(value, src, params)
 }
 
-fn set_item_is_destructive(item: &[Token], src: &str, allow_entity_replace: bool) -> bool {
+fn set_item_is_destructive(
+    item: &[Token],
+    src: &str,
+    allow_entity_replace: bool,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> bool {
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
@@ -536,19 +587,20 @@ fn set_item_is_destructive(item: &[Token], src: &str, allow_entity_replace: bool
         if has_property_target {
             return true;
         }
-        return set_map_merge_is_destructive(rhs, src);
+        return set_map_merge_is_destructive(rhs, src, params);
     }
     if has_property_target {
-        return !is_non_null_literal(rhs, src);
+        return !is_non_null_literal(rhs, src, params);
     }
     allow_entity_replace
 }
 
-pub(crate) fn scan_set_clause_destructive(
+pub(crate) fn scan_set_clause_destructive_with_params(
     tokens: &[Token],
     start: usize,
     src: &str,
     allow_entity_replace: bool,
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> (bool, usize) {
     let mut index = start;
     let mut item_start = start;
@@ -569,6 +621,7 @@ pub(crate) fn scan_set_clause_destructive(
                         &tokens[item_start..index],
                         src,
                         allow_entity_replace,
+                        params,
                     ) {
                         destructive = true;
                     }
@@ -595,6 +648,7 @@ pub(crate) fn scan_set_clause_destructive(
                         &tokens[item_start..index],
                         src,
                         allow_entity_replace,
+                        params,
                     ) {
                         destructive = true;
                     }
@@ -604,13 +658,23 @@ pub(crate) fn scan_set_clause_destructive(
                 index += 1;
             }
             TokenKind::Semicolon if paren == 0 && bracket == 0 && brace == 0 => {
-                if set_item_is_destructive(&tokens[item_start..index], src, allow_entity_replace) {
+                if set_item_is_destructive(
+                    &tokens[item_start..index],
+                    src,
+                    allow_entity_replace,
+                    params,
+                ) {
                     destructive = true;
                 }
                 return (destructive, index);
             }
             TokenKind::Comma if paren == 0 && bracket == 0 && brace == 0 => {
-                if set_item_is_destructive(&tokens[item_start..index], src, allow_entity_replace) {
+                if set_item_is_destructive(
+                    &tokens[item_start..index],
+                    src,
+                    allow_entity_replace,
+                    params,
+                ) {
                     destructive = true;
                 }
                 index += 1;
@@ -635,7 +699,12 @@ pub(crate) fn scan_set_clause_destructive(
                     && is_set_clause_terminator(tokens[index].text(src))
                     && !set_terminator_is_part_of_item(tokens, index, item_start) =>
             {
-                if set_item_is_destructive(&tokens[item_start..index], src, allow_entity_replace) {
+                if set_item_is_destructive(
+                    &tokens[item_start..index],
+                    src,
+                    allow_entity_replace,
+                    params,
+                ) {
                     destructive = true;
                 }
                 return (destructive, index);
@@ -646,7 +715,7 @@ pub(crate) fn scan_set_clause_destructive(
         }
     }
 
-    if set_item_is_destructive(&tokens[item_start..], src, allow_entity_replace) {
+    if set_item_is_destructive(&tokens[item_start..], src, allow_entity_replace, params) {
         destructive = true;
     }
     (destructive, tokens.len())

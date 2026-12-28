@@ -14,6 +14,7 @@ import pytest
 from conftest import get_test_host
 from conftest import is_port_open as _is_port_open
 from voyager_ogm import (
+    CompiledQuery,
     Field,
     Node,
     Query,
@@ -183,7 +184,10 @@ class TestPostgres19StringPredicates:
         statement, parameters = _compile("sql_pgq", method, value)
         expected = _expected(method, value)
         assert _names(bridge.execute(statement, parameters)) == expected, statement
-        assert _names(native.execute(statement, parameters)) == expected, statement
+        assert (
+            _names(native.execute(CompiledQuery(statement=statement, parameters=parameters)))
+            == expected
+        ), statement
 
     @pytest.mark.parametrize("method", METHODS)
     def test_null_search_value_excludes_every_row(self, pg19, method: str) -> None:

@@ -1333,11 +1333,22 @@ fn live_analyze_write_is_rejected_by_the_server_read_only_mode() {
         assert!(!output.status.success(), "Neo4j accepted a PROFILE write");
         let payload = json_stderr(&output);
         assert_eq!(payload["code"], "READ_ONLY_VIOLATION", "{payload}");
-        assert_eq!(
-            payload["statement"],
-            format!("PROFILE {statement}"),
-            "{payload}"
+        assert_eq!(payload["context"]["clause"], "CREATE", "{payload}");
+        assert!(payload["statement"].is_null(), "{payload}");
+        let verify = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &uri,
+                "--format",
+                "json",
+                &format!("MATCH (n:{label}) RETURN count(n) AS count"),
+            ],
+            &[],
         );
+        assert!(verify.status.success(), "verify: {}", stderr(&verify));
+        assert_eq!(json_stdout(&verify)["rows"][0]["count"], json!(0));
         run_cli(
             dir,
             &[
@@ -1401,11 +1412,22 @@ fn live_analyze_write_is_rejected_by_the_server_read_only_mode() {
         );
         let payload = json_stderr(&output);
         assert_eq!(payload["code"], "READ_ONLY_VIOLATION", "{payload}");
-        assert_eq!(
-            payload["statement"],
-            format!("EXPLAIN (ANALYZE, FORMAT JSON) {statement}"),
-            "{payload}"
+        assert_eq!(payload["context"]["clause"], "INSERT", "{payload}");
+        assert!(payload["statement"].is_null(), "{payload}");
+        let verify = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &uri,
+                "--format",
+                "json",
+                &format!("SELECT count(*) AS count FROM {table}"),
+            ],
+            &[],
         );
+        assert!(verify.status.success(), "verify: {}", stderr(&verify));
+        assert_eq!(json_stdout(&verify)["rows"][0]["count"], json!(0));
         run_cli(
             dir,
             &[

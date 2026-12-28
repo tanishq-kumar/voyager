@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import Query, Session, col, fn
+from voyager_ogm import CompiledQuery, Query, Session, col, fn
 
 pytestmark = pytest.mark.live
 
@@ -43,15 +43,13 @@ def _require_memgraph() -> None:
         pytest.skip(message)
 
 
-def _compile(query: Query) -> tuple[str, dict[str, object]]:
-    compiled = query.compile("cypher")
-    return compiled.statement, compiled.parameters
+def _compile(query: Query) -> CompiledQuery:
+    return query.compile("cypher")
 
 
 def _count(session: Session, label: str) -> int:
     count_query = Query.match_node("n", labels=[label]).return_(total=fn.count(col("n")))
-    statement, parameters = _compile(count_query)
-    records = session.execute(statement, parameters).records
+    records = session.execute(_compile(count_query)).records
     return int(records[0]["total"])
 
 
@@ -85,10 +83,10 @@ def test_live_memgraph_over_bolt_read_only_rejects_mutations(backend: str, diale
     try:
         assert _count(writable, label) == 0
         for what, query in mutations:
-            statement, parameters = _compile(query)
+            compiled = _compile(query)
             before = _count(writable, label)
             with pytest.raises(Exception) as exc_info:
-                readonly.execute(statement, parameters)
+                readonly.execute(compiled)
             error = exc_info.value
             assert (
                 getattr(error, "code", None) == "READ_ONLY_VIOLATION"
@@ -96,10 +94,10 @@ def test_live_memgraph_over_bolt_read_only_rejects_mutations(backend: str, diale
             ), f"{backend} {what}: {error}"
             assert (before, _count(writable, label)) == (0, 0), f"{backend} {what}"
 
-        create_statement, create_parameters = _compile(create)
+        compiled_create = _compile(create)
         before = _count(writable, label)
         with pytest.raises(Exception) as exc_info:
-            stream = readonly.stream(create_statement, create_parameters, fetch_size=1)
+            stream = readonly.stream(compiled_create, fetch_size=1)
             try:
                 list(stream)
             finally:
@@ -111,11 +109,9 @@ def test_live_memgraph_over_bolt_read_only_rejects_mutations(backend: str, diale
         ), f"{backend} stream: {error}"
         assert (before, _count(writable, label)) == (0, 0), f"{backend} stream"
 
-        read_statement, read_parameters = _compile(read)
-        assert readonly.execute(read_statement, read_parameters).records == []
+        assert readonly.execute(_compile(read)).records == []
         assert _count(writable, label) == 0
     finally:
         readonly.close()
-        delete_statement, _ = _compile(delete)
-        writable.execute(delete_statement)
+        writable.execute(_compile(delete))
         writable.close()

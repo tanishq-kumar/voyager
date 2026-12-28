@@ -22,6 +22,7 @@ from voyager_ogm._voyager_rs import (
     rewrite_pg_placeholders,
 )
 from voyager_ogm.agtype import decode_agtype
+from voyager_ogm.bridges._governance import enforce_postgres_read_only
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BridgeStreamChunk,
@@ -400,6 +401,13 @@ def _execute_read_only_statement(
     that disabled statement preparation use a one-command pipeline, whose
     commands always go through ``PQsendQueryParams``.
     """
+    standard_conforming_strings = _pg_standard_conforming_strings(conn)
+    ensure_pg_statement_terminated(stmt, standard_conforming_strings, engine=engine)
+    enforce_postgres_read_only(
+        stmt,
+        engine=engine,
+        standard_conforming_strings=standard_conforming_strings,
+    )
     if hasattr(conn, "pgconn"):
         if getattr(conn, "prepare_threshold", 0) is None:
             with conn.pipeline():
@@ -408,11 +416,7 @@ def _execute_read_only_statement(
             cursor.execute(stmt, params or None, prepare=True)
         return
     # psycopg2 only speaks the simple protocol, so a top-level semicolon is the
-    # only way to run several statements in one call. An unterminated statement
-    # cannot be classified at all; report the native lexical error instead of a
-    # misleading multi-statement violation.
-    standard_conforming_strings = _pg_standard_conforming_strings(conn)
-    ensure_pg_statement_terminated(stmt, standard_conforming_strings, engine=engine)
+    # only way to run several statements in one call.
     if _pg_has_multiple_statements(stmt, standard_conforming_strings):
         raise ReadOnlyViolation(
             "multiple statements are not allowed in read-only mode",
@@ -1317,6 +1321,15 @@ class PostgresBridge:
         """Executes a formatted statement on a psycopg cursor and returns a Polars DataFrame."""
         return records_to_polars(self._execute_cursor(cursor, stmt, params, timeout=timeout))
 
+    def _enforce_read_only(self, statement: str) -> None:
+        """Applies PostgreSQL/AGE read-only statement policy before connection calls."""
+        if self.read_only:
+            enforce_postgres_read_only(
+                statement,
+                engine=self._pg_engine_name(),
+                standard_conforming_strings=_pg_standard_conforming_strings(self.conn),
+            )
+
     def execute_to_arrow(
         self,
         statement: str,
@@ -1331,6 +1344,7 @@ class PostgresBridge:
         to = self._validate_pg_options(
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
+        self._enforce_read_only(statement)
         stmt, params = self._format_pgq_statement(statement, parameters or {})
         with self._read_only_scope(), self.conn.cursor() as cur:
             return self._execute_cursor_arrow(cur, stmt, params, timeout=to)
@@ -1349,6 +1363,7 @@ class PostgresBridge:
         to = self._validate_pg_options(
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
+        self._enforce_read_only(statement)
         stmt, params = self._format_pgq_statement(statement, parameters or {})
         with self._read_only_scope(), self.conn.cursor() as cur:
             return self._execute_cursor(cur, stmt, params, timeout=to)
@@ -1363,7 +1378,9 @@ class PostgresBridge:
         timeout: float | None = None,
     ) -> GeneratorBridgeStream:
         """Opens a server-side named cursor and returns a chunk-pulling stream."""
+        self._enforce_read_only(statement)
         stmt, params = self._format_pgq_statement(statement, parameters)
+        self._enforce_read_only(stmt)
         cursor = connection.cursor(name=f"voyager_cur_{next(_STREAM_CURSOR_IDS)}", scrollable=False)
         cursor.itersize = fetch_size
         notices: list[QueryNotification] = []
@@ -1473,6 +1490,7 @@ class PostgresBridge:
         to = self._validate_pg_options(
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
+        self._enforce_read_only(statement)
         stmt, params = self._format_pgq_statement(statement, parameters or {})
         with self._read_only_scope(), self.conn.cursor() as cur:
             return self._execute_cursor_polars(cur, stmt, params, timeout=to)
@@ -1751,6 +1769,7 @@ class PostgresBridgeTransaction:
             bookmarks=bookmarks,
             in_transaction=True,
         )
+        self._bridge._enforce_read_only(statement)
         stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
         try:
             with self._bridge.conn.cursor() as cur:
@@ -1779,6 +1798,7 @@ class PostgresBridgeTransaction:
             bookmarks=bookmarks,
             in_transaction=True,
         )
+        self._bridge._enforce_read_only(statement)
         stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
         try:
             with self._bridge.conn.cursor() as cur:

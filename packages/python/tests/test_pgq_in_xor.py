@@ -15,6 +15,7 @@ import pytest
 from conftest import get_test_host
 from conftest import is_port_open as _is_port_open
 from voyager_ogm import (
+    CompiledQuery,
     Field,
     Node,
     Query,
@@ -378,7 +379,9 @@ class TestPostgres19InXor:
         statement, parameters = build("sql_pgq", GRAPH)
 
         bridge_names = _names(bridge.execute(statement, parameters))
-        native_names = _names(native.execute(statement, parameters))
+        native_names = _names(
+            native.execute(CompiledQuery(statement=statement, parameters=parameters))
+        )
         assert bridge_names == expected, (case_name, statement, bridge_names)
         assert native_names == expected, (case_name, statement, native_names)
 

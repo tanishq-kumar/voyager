@@ -40,6 +40,12 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
+from voyager_ogm.bridges._governance import (
+    enforce_compiled_session_policy,
+    enforce_statement_policy,
+    governance_target_for_dialect,
+    validate_runtime_parameter_keys,
+)
 from voyager_ogm.bridges.base import (
     QuerySummary,
     ServerInfo,
@@ -1209,6 +1215,7 @@ def _merge_runtime_parameters(
     so a direct psycopg caller gets the same values and the same override rule as
     ``Session.execute(compiled, parameters)``.
     """
+    validate_runtime_parameter_keys(runtime_params)
     if not runtime_params:
         # The compiled parameter dict is never mutated by execution, so reuse
         # it instead of copying on every query of a CompiledQuery.
@@ -1289,6 +1296,7 @@ class _SessionBase:
             else None
         )
         self._dialect = dialect or uri_dialect or cfg.default_dialect
+        self._dialect_explicit = dialect is not None
         self._install_duckpgq = install_duckpgq
         self._enable_identity_map = (
             cfg.enable_identity_map if enable_identity_map is None else enable_identity_map
@@ -2461,46 +2469,242 @@ class _SessionBase:
                 context={"operation": operation, "layer": "client"},
             )
 
-    def _check_query_governance(
+    def _governance_context(
+        self,
+        *,
+        compiled_dialect: str | None = None,
+        dialect_override: str | None = None,
+        is_compiled_or_query: bool = False,
+    ) -> tuple[str, bool, bool, str | None]:
+        """Returns ``(target, server_enforced_ro, standard_conforming_strings, engine)``."""
+        from voyager_ogm.bridges.falkordb import AsyncFalkorDBBridge, FalkorDBBridge
+        from voyager_ogm.bridges.postgres import (
+            AsyncPostgresBridge,
+            PostgresBridge,
+            _pg_standard_conforming_strings,
+        )
+
+        bridge = self._bridge
+        effective_dialect = dialect_override or compiled_dialect or self._dialect
+        resolved_target = governance_target_for_dialect(effective_dialect)
+
+        if isinstance(bridge, (PostgresBridge, AsyncPostgresBridge)):
+            sync_pg = bridge.sync_bridge if isinstance(bridge, AsyncPostgresBridge) else bridge
+            engine = sync_pg._pg_engine_name()
+            pg_target = "age" if engine == "age" or resolved_target == "age" else "postgres_pgq"
+            scs = _pg_standard_conforming_strings(getattr(sync_pg, "conn", None))
+            return pg_target, True, scs, engine
+
+        if isinstance(bridge, (DuckDbBridge, AsyncDuckDbBridge)):
+            return "duck_pgq", False, True, "duckdb"
+
+        if isinstance(bridge, (FalkorDBBridge, AsyncFalkorDBBridge)):
+            return "cypher_falkordb", False, True, "falkordb"
+
+        if isinstance(bridge, (RelateBridge, AsyncRelateBridge)):
+            return "cypher_relate", False, True, "relate"
+
+        if isinstance(bridge, (Neo4jBoltBridge, AsyncNeo4jBoltBridge)):
+            sync_bolt = getattr(bridge, "sync_bridge", bridge)
+            cached = getattr(sync_bolt, "_read_only_policy_cache", None)
+            if isinstance(cached, tuple) and len(cached) >= 3:
+                bolt_engine, client_check, product = cached[:3]
+                prod_lower = product.strip().lower() if isinstance(product, str) else ""
+                if prod_lower == "falkordb" or bolt_engine == "falkordb":
+                    return "cypher_falkordb", not bool(client_check), True, "falkordb"
+                if prod_lower == "memgraph" or bolt_engine == "memgraph":
+                    return "cypher_memgraph", not bool(client_check), True, "memgraph"
+                if prod_lower == "neo4j":
+                    return "cypher_neo4j", not bool(client_check), True, "neo4j"
+                return "cypher_bolt_ambiguous", not bool(client_check), True, bolt_engine
+            prod_lower = (
+                self._server_product.strip().lower()
+                if isinstance(self._server_product, str)
+                else ""
+            )
+            if prod_lower == "falkordb":
+                return "cypher_falkordb", False, True, "falkordb"
+            if prod_lower == "memgraph":
+                return "cypher_memgraph", True, True, "memgraph"
+            if prod_lower == "neo4j":
+                return "cypher_neo4j", True, True, "neo4j"
+            return "cypher_bolt_ambiguous", False, True, sync_bolt._engine_name()
+
+        native = self._native_client
+        if native is not None and not isinstance(bridge, (MockBridge, AsyncMockBridge)):
+            product = self._server_product
+            prod_lower = product.strip().lower() if isinstance(product, str) else ""
+            if prod_lower == "falkordb":
+                return "cypher_falkordb", False, True, "falkordb"
+            if prod_lower == "memgraph":
+                return "cypher_memgraph", True, True, "memgraph"
+            if prod_lower == "neo4j":
+                return "cypher_neo4j", True, True, "neo4j"
+            if self._native_client_is_rs:
+                if resolved_target in ("postgres_pgq", "age"):
+                    scs = True
+                    fn = getattr(native, "standard_conforming_strings", None)
+                    if callable(fn):
+                        try:
+                            scs = bool(fn())
+                        except Exception:
+                            scs = True
+                    engine_name = "age" if resolved_target == "age" else "postgres"
+                    return resolved_target, True, scs, engine_name
+                if self._targets_falkordb():
+                    return "cypher_falkordb", False, True, "falkordb"
+                if resolved_target == "cypher_neo4j" and getattr(self, "_uri_scheme", None) in (
+                    "bolt",
+                    "bolt+s",
+                    "bolt+ssc",
+                    "neo4j",
+                    "neo4j+s",
+                    "neo4j+ssc",
+                ):
+                    return "cypher_bolt_ambiguous", False, True, None
+            if resolved_target is not None:
+                return resolved_target, False, True, effective_dialect
+
+        if isinstance(bridge, (MockBridge, AsyncMockBridge)):
+            if (
+                not is_compiled_or_query
+                and dialect_override is None
+                and compiled_dialect is None
+                and not self._dialect_explicit
+            ):
+                return "unknown", False, True, None
+            return resolved_target or "unknown", False, True, None
+
+        return resolved_target or "unknown", False, True, effective_dialect
+
+    def _should_probe_bolt_ro_product(
         self,
         query_or_statement: Query | CompiledQuery | str,
+        statement: str,
+    ) -> bool:
+        """Whether an ambiguous Bolt read-only check should probe server product first."""
+        if isinstance(query_or_statement, Query) and query_or_statement.has_mutations():
+            return False
+        if (
+            isinstance(query_or_statement, CompiledQuery)
+            and query_or_statement.contains_mutation is True
+        ):
+            return False
+        from voyager_ogm._voyager_rs import classify_statement_verdict
+
+        verdict = classify_statement_verdict(statement, "cypher_bolt_ambiguous")
+        return verdict.get("class") in ("ReadPrefixedWrite", "Procedure", "Unknown")
+
+    def _enforce_prepared_governance(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        statement: str,
+        parameters: Mapping[str, Any],
         *,
+        compiled: CompiledQuery | None = None,
         read_only: bool | None = None,
+        dialect_override: str | None = None,
+        dry_run: bool = False,
     ) -> None:
+        """Evaluates post-merge read-only and protected statement governance."""
         effective_read_only = self._read_only or read_only is True
         protected_block = self._protected and not self._allow_destructive
         if not effective_read_only and not protected_block:
             return
+
+        compiled_dialect = (
+            compiled.dialect
+            if compiled is not None and isinstance(compiled.dialect, str) and compiled.dialect
+            else None
+        )
+        is_compiled_or_query = isinstance(query_or_statement, (Query, CompiledQuery))
+        target, server_enforced_ro, scs, engine = self._governance_context(
+            compiled_dialect=compiled_dialect,
+            dialect_override=dialect_override,
+            is_compiled_or_query=is_compiled_or_query,
+        )
+        if (
+            effective_read_only
+            and not dry_run
+            and target == "cypher_bolt_ambiguous"
+            and not server_enforced_ro
+            and not self._server_product_probed
+            and not self._is_async
+            and not isinstance(self._bridge, (MockBridge, AsyncMockBridge))
+            and self._should_probe_bolt_ro_product(query_or_statement, statement)
+        ):
+            self._probe_server_product_sync()
+            if self._server_product_probed:
+                target, server_enforced_ro, scs, engine = self._governance_context(
+                    compiled_dialect=compiled_dialect,
+                    dialect_override=dialect_override,
+                    is_compiled_or_query=is_compiled_or_query,
+                )
+
         if isinstance(query_or_statement, Query):
-            has_mut: bool | None = query_or_statement.has_mutations()
-            has_dest: bool | None = query_or_statement.has_destructive_mutations()
-            mut_clause = query_or_statement._first_mutation_clause() or "mutation"
-            dest_clause = query_or_statement._first_destructive_clause() or "destructive clause"
-        elif isinstance(query_or_statement, CompiledQuery):
-            # ``None`` means the mutation metadata is unknown (hand-built or
-            # deserialized without an AST). Unknown is treated like a raw
-            # statement: only wire-level enforcement applies.
-            has_mut = query_or_statement.contains_mutation
-            has_dest = query_or_statement.contains_destructive_mutation
-            mut_clause = query_or_statement.mutation_clause or "mutation"
-            dest_clause = query_or_statement.destructive_clause or "destructive clause"
-        else:
-            # Raw SQL/Cypher strings are not keyword-scanned client-side;
-            # wire-level read-only enforcement handles raw write rejections.
+            meta = compiled
+            dest_clause = (
+                None
+                if (meta and meta.destructive_clause == "SET")
+                else (meta.destructive_clause if meta else None)
+            )
+            has_dest = (
+                False
+                if (meta and meta.destructive_clause == "SET")
+                else (meta.contains_destructive_mutation if meta else None)
+            )
+            enforce_compiled_session_policy(
+                statement,
+                parameters,
+                target=target,
+                contains_mutation=meta.contains_mutation if meta else None,
+                contains_destructive_mutation=has_dest,
+                mutation_clause=meta.mutation_clause if meta else None,
+                destructive_clause=dest_clause,
+                read_only=effective_read_only,
+                protected=self._protected,
+                allow_destructive=self._allow_destructive,
+                server_enforced_ro=server_enforced_ro,
+                standard_conforming_strings=scs,
+                engine=engine,
+            )
             return
 
-        if effective_read_only and has_mut:
-            raise ReadOnlyViolation(
-                f"Cannot execute mutating query ({mut_clause}) on a read-only session",
-                code="READ_ONLY_VIOLATION",
-                context={"clause": mut_clause, "layer": "client"},
+        if isinstance(query_or_statement, CompiledQuery):
+            enforce_compiled_session_policy(
+                statement,
+                parameters,
+                target=target,
+                contains_mutation=query_or_statement.contains_mutation,
+                contains_destructive_mutation=query_or_statement.contains_destructive_mutation,
+                mutation_clause=query_or_statement.mutation_clause,
+                destructive_clause=query_or_statement.destructive_clause,
+                read_only=effective_read_only,
+                protected=self._protected,
+                allow_destructive=self._allow_destructive,
+                server_enforced_ro=server_enforced_ro,
+                standard_conforming_strings=scs,
+                engine=engine,
             )
-        if protected_block and has_dest:
-            raise VoyagerError(
-                f"Destructive clause ({dest_clause}) is blocked on a protected session; pass allow_destructive=True to permit it",
-                code="DESTRUCTIVE_OPERATION_BLOCKED",
-                context={"clause": dest_clause, "layer": "client"},
-            )
+            return
+
+        enforce_statement_policy(
+            statement,
+            target,
+            read_only=effective_read_only,
+            protected=self._protected,
+            allow_destructive=self._allow_destructive,
+            server_enforced_ro=server_enforced_ro,
+            standard_conforming_strings=scs,
+            engine=engine,
+            layer="client",
+        )
+
+    @staticmethod
+    def _validate_bulk_runtime_parameters(plan: Any) -> None:
+        """Refuses reserved ``__v`` parameter keys in every bulk batch item."""
+        for batch_item in plan:
+            validate_runtime_parameter_keys(getattr(batch_item, "parameters", None))
 
     def _input_validated(self, query_or_statement: Query | CompiledQuery | str) -> bool:
         """Whether governance parsed this input for a dry run."""
@@ -3953,6 +4157,36 @@ class _SessionBase:
         self, query_or_statement: Query | CompiledQuery | str, *, dry_run: bool = False
     ) -> None:
         """Probes or refreshes the server product/module version when a guard applies."""
+        if (
+            self._read_only
+            and not dry_run
+            and not self._server_product_probed
+            and self._compiles_as_cypher(self._dialect)
+            and not isinstance(self._bridge, (MockBridge, AsyncMockBridge))
+        ):
+            self._adopt_known_server_product()
+            if not self._server_product_probed:
+                probe_stmt = (
+                    query_or_statement.statement
+                    if isinstance(query_or_statement, CompiledQuery)
+                    else (query_or_statement if isinstance(query_or_statement, str) else "")
+                )
+                target, server_enforced_ro, _, _ = self._governance_context()
+                if (
+                    target == "cypher_bolt_ambiguous"
+                    and not server_enforced_ro
+                    and (
+                        (
+                            isinstance(query_or_statement, Query)
+                            and not query_or_statement.has_mutations()
+                        )
+                        or (
+                            bool(probe_stmt)
+                            and self._should_probe_bolt_ro_product(query_or_statement, probe_stmt)
+                        )
+                    )
+                ):
+                    await self._probe_server_product_async()
         if not isinstance(query_or_statement, Query) or not self._compiles_as_cypher(self._dialect):
             return
         self._adopt_known_server_product()
@@ -4007,22 +4241,42 @@ class _SessionBase:
         dry_run: bool = False,
         dialect_override: str | None = None,
     ) -> tuple[str, dict[str, Any], Query | CompiledQuery | None, tuple[str, ...] | None]:
-        if enforce_governance:
-            self._check_query_governance(query_or_statement, read_only=read_only)
-        if type(query_or_statement) is str and not parameters:
+        validate_runtime_parameter_keys(parameters)
+        if not enforce_governance and type(query_or_statement) is str and not parameters:
             return query_or_statement, {}, None, None
         stmt = ""
         params = parameters or {}
         q_obj: Query | CompiledQuery | None = None
         compiled_cols: tuple[str, ...] | None = None
+        compiled_for_gov: CompiledQuery | None = None
 
         if isinstance(query_or_statement, CompiledQuery):
             stmt = query_or_statement.statement
             params = self._merge_parameters(query_or_statement.parameters, parameters)
             q_obj = query_or_statement
+            compiled_for_gov = query_or_statement
             if query_or_statement.columns:
                 compiled_cols = tuple(c.alias or c.name for c in query_or_statement.columns)
         elif isinstance(query_or_statement, Query):
+            if enforce_governance:
+                effective_read_only = self._read_only or read_only is True
+                protected_block = self._protected and not self._allow_destructive
+                if effective_read_only and query_or_statement.has_mutations():
+                    mut_clause = query_or_statement._first_mutation_clause() or "mutation"
+                    raise ReadOnlyViolation(
+                        f"Cannot execute mutating query ({mut_clause}) on a read-only session",
+                        code="READ_ONLY_VIOLATION",
+                        context={"clause": mut_clause, "layer": "client"},
+                    )
+                if protected_block and query_or_statement.has_destructive_mutations():
+                    dest_clause = query_or_statement._first_destructive_clause()
+                    if dest_clause != "SET":
+                        clause_label = dest_clause or "destructive clause"
+                        raise VoyagerError(
+                            f"Destructive clause ({clause_label}) is blocked on a protected session; pass allow_destructive=True to permit it",
+                            code="DESTRUCTIVE_OPERATION_BLOCKED",
+                            context={"clause": clause_label, "layer": "client"},
+                        )
             opt = (
                 query_or_statement._optimize
                 if query_or_statement._optimize is not None
@@ -4050,10 +4304,22 @@ class _SessionBase:
             stmt = compiled.statement
             params = self._merge_parameters(compiled.parameters, parameters)
             q_obj = query_or_statement
+            compiled_for_gov = compiled
             if compiled.columns:
                 compiled_cols = tuple(c.alias or c.name for c in compiled.columns)
         else:
             stmt = str(query_or_statement)
+
+        if enforce_governance:
+            self._enforce_prepared_governance(
+                query_or_statement,
+                stmt,
+                params,
+                compiled=compiled_for_gov,
+                read_only=read_only,
+                dialect_override=dialect_override,
+                dry_run=dry_run,
+            )
 
         validation_dialect = dialect_override or self._dialect or "cypher"
         if isinstance(q_obj, CompiledQuery) and q_obj.dialect:
@@ -5091,34 +5357,34 @@ class Session(_SessionBase):
             read_only: Reject mutating queries client-side and enforce read-only access at
                 the wire level (Bolt ``mode: "r"`` with an explicit read-only transaction
                 for Memgraph auto-commit statements and streams, PostgreSQL read-only
-                transactions, FalkorDB ``GRAPH.RO_QUERY`` over Redis). ``read_only`` is a
-                guardrail, not an authorization
-                boundary: database-role permissions are the authorization boundary. Raw statement
-                strings are not keyword-scanned client-side except on read-only Bolt
-                connections where the server product is not positively recognised as Neo4j
-                or Memgraph (including FalkorDB over Bolt and unrecognised or missing
-                products), on a native transaction opened with ``read_only=True`` on a
-                writable client, and on directly constructed read-only transactions, where
-                recognized mutations are refused with ``READ_ONLY_VIOLATION`` using the
-                same mutation classifier as the native driver; because that classifier is
-                lexical, unquoted identifiers spelled like mutation keywords (for example
-                ``n.create`` or `:Set`) are also refused, while backticked identifiers are quoted
-                names. Raw statement strings are lexed with the target engine's rules on these
-                client-side checks.
+                transactions, FalkorDB ``GRAPH.RO_QUERY`` over Redis, DuckDB read-only
+                statement classification with ``autoinstall_known_extensions=false``).
+                ``read_only`` is a guardrail, not an authorization
+                boundary: database-role permissions are the authorization boundary. For
+                PostgreSQL and Apache AGE bridges, ``standard_conforming_strings`` is read
+                from the connection and ``DO`` / ``COPY`` / lexical errors are refused before
+                sending to the server. On client-side read-only paths (DuckDB, FalkorDB,
+                Relate, and Bolt where the server product is not positively recognised as
+                Neo4j or Memgraph), statements and compiled queries are classified with the
+                target engine's rules and refused with ``READ_ONLY_VIOLATION`` unless
+                proven read-only; backticked names are treated as quoted identifiers.
+                Runtime parameters may not use the reserved ``__v`` prefix in any mode.
                 A backend that cannot enforce read-only raises ``READ_ONLY_UNSUPPORTED`` at
                 construction instead of running writes.
-            protected: Block destructive ``Query`` and ``CompiledQuery`` operations, known
-                destructive procedures, schema drops and destructive or unclassifiable bulk-plan
-                statements unless ``allow_destructive=True`` is also set. Raw statement strings
-                passed directly to a Python session are not keyword-scanned client-side; protected
-                profiles and ``enforce_statement_policy(..., protected=True)`` lex raw statements
-                with the target engine's rules and refuse destructive clauses, schema and admin
-                statements, lexical errors, unknown statement kinds and any procedure call in a
+            protected: Block destructive ``Query``, ``CompiledQuery``, raw statement string,
+                schema drops and destructive or unclassifiable bulk-plan statements unless
+                ``allow_destructive=True`` is also set. ``Query`` and ``CompiledQuery`` run
+                parameter-aware classification over the merged runtime parameters (rejecting
+                keys with the reserved ``__v`` prefix in every mode); ``CompiledQuery`` without
+                destructive metadata and raw statement strings are lexed with the target
+                engine's rules and refuse destructive clauses, schema and admin statements,
+                lexical errors, unknown statement kinds and any procedure call in a
                 Cypher statement that is not on its Cypher target's read-only allowlist (including
                 calls after ``YIELD``, after another ``CALL``, or inside subqueries; PostgreSQL,
                 PostgreSQL SQL/PGQ, Apache AGE outer SQL and ``cypher()`` bodies and DuckDB have
                 no known read procedures, so SQL ``CALL`` is refused there and on target
-                ``unknown``; DuckDB keeps its own SQL read-statement allowlist), classify SQL
+                ``unknown``; DuckDB keeps its own SQL read-statement allowlist including
+                plain ``FROM``-first, ``PIVOT`` and ``UNPIVOT`` forms), classify SQL
                 ``SELECT ... INTO`` as a schema-creating write when a statement whose main verb is
                 ``SELECT`` (including after ``WITH``/CTEs and inside ``EXPLAIN``) has any top-level
                 ``INTO`` keyword not directly preceded by ``AS`` or ``.`` and not part of
@@ -6585,6 +6851,7 @@ class Session(_SessionBase):
         Returns:
             Execution metrics summary including total batches, records, and elapsed time.
         """
+        self._validate_bulk_runtime_parameters(plan)
         self._check_bulk_governance(plan)
         if dry_run:
             return self._simulate_bulk_plan(plan)
@@ -7345,34 +7612,34 @@ class AsyncSession(_SessionBase):
             read_only: Reject mutating queries client-side and enforce read-only access at
                 the wire level (Bolt ``mode: "r"`` with an explicit read-only transaction
                 for Memgraph auto-commit statements and streams, PostgreSQL read-only
-                transactions, FalkorDB ``GRAPH.RO_QUERY`` over Redis). ``read_only`` is a
-                guardrail, not an authorization
-                boundary: database-role permissions are the authorization boundary. Raw statement
-                strings are not keyword-scanned client-side except on read-only Bolt
-                connections where the server product is not positively recognised as Neo4j
-                or Memgraph (including FalkorDB over Bolt and unrecognised or missing
-                products), on a native transaction opened with ``read_only=True`` on a
-                writable client, and on directly constructed read-only transactions, where
-                recognized mutations are refused with ``READ_ONLY_VIOLATION`` using the
-                same mutation classifier as the native driver; because that classifier is
-                lexical, unquoted identifiers spelled like mutation keywords (for example
-                ``n.create`` or `:Set`) are also refused, while backticked identifiers are quoted
-                names. Raw statement strings are lexed with the target engine's rules on these
-                client-side checks.
+                transactions, FalkorDB ``GRAPH.RO_QUERY`` over Redis, DuckDB read-only
+                statement classification with ``autoinstall_known_extensions=false``).
+                ``read_only`` is a guardrail, not an authorization
+                boundary: database-role permissions are the authorization boundary. For
+                PostgreSQL and Apache AGE bridges, ``standard_conforming_strings`` is read
+                from the connection and ``DO`` / ``COPY`` / lexical errors are refused before
+                sending to the server. On client-side read-only paths (DuckDB, FalkorDB,
+                Relate, and Bolt where the server product is not positively recognised as
+                Neo4j or Memgraph), statements and compiled queries are classified with the
+                target engine's rules and refused with ``READ_ONLY_VIOLATION`` unless
+                proven read-only; backticked names are treated as quoted identifiers.
+                Runtime parameters may not use the reserved ``__v`` prefix in any mode.
                 A backend that cannot enforce read-only raises ``READ_ONLY_UNSUPPORTED`` at
                 construction instead of running writes.
-            protected: Block destructive ``Query`` and ``CompiledQuery`` operations, known
-                destructive procedures, schema drops and destructive or unclassifiable bulk-plan
-                statements unless ``allow_destructive=True`` is also set. Raw statement strings
-                passed directly to a Python session are not keyword-scanned client-side; protected
-                profiles and ``enforce_statement_policy(..., protected=True)`` lex raw statements
-                with the target engine's rules and refuse destructive clauses, schema and admin
-                statements, lexical errors, unknown statement kinds and any procedure call in a
+            protected: Block destructive ``Query``, ``CompiledQuery``, raw statement string,
+                schema drops and destructive or unclassifiable bulk-plan statements unless
+                ``allow_destructive=True`` is also set. ``Query`` and ``CompiledQuery`` run
+                parameter-aware classification over the merged runtime parameters (rejecting
+                keys with the reserved ``__v`` prefix in every mode); ``CompiledQuery`` without
+                destructive metadata and raw statement strings are lexed with the target
+                engine's rules and refuse destructive clauses, schema and admin statements,
+                lexical errors, unknown statement kinds and any procedure call in a
                 Cypher statement that is not on its Cypher target's read-only allowlist (including
                 calls after ``YIELD``, after another ``CALL``, or inside subqueries; PostgreSQL,
                 PostgreSQL SQL/PGQ, Apache AGE outer SQL and ``cypher()`` bodies and DuckDB have
                 no known read procedures, so SQL ``CALL`` is refused there and on target
-                ``unknown``; DuckDB keeps its own SQL read-statement allowlist), classify SQL
+                ``unknown``; DuckDB keeps its own SQL read-statement allowlist including
+                plain ``FROM``-first, ``PIVOT`` and ``UNPIVOT`` forms), classify SQL
                 ``SELECT ... INTO`` as a schema-creating write when a statement whose main verb is
                 ``SELECT`` (including after ``WITH``/CTEs and inside ``EXPLAIN``) has any top-level
                 ``INTO`` keyword not directly preceded by ``AS`` or ``.`` and not part of
@@ -8969,6 +9236,7 @@ class AsyncSession(_SessionBase):
         Returns:
             Execution metrics summary including total batches, records, and elapsed time.
         """
+        self._validate_bulk_runtime_parameters(plan)
         self._check_bulk_governance(plan)
         if dry_run:
             return await self._simulate_bulk_plan_async(plan)
