@@ -89,7 +89,7 @@ class SavepointContext:
 
     Example:
         >>> with uow.savepoint("sp1"):
-        ...     # changes here are isolated to sp1
+        ...     pass  # changes here are isolated to sp1
     """
 
     def __init__(self, tx: UnitOfWork, name: str) -> None:

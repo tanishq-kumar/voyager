@@ -1003,7 +1003,7 @@ class Query:
             ...     .create_relationship(a, Knows(since=2024), b)
             ... )
             >>> query.compile("cypher").statement
-            'MATCH (a:Person) WHERE a.id = $__v0 MATCH (b:Person) WHERE b.id = $__v1 CREATE (a)-[:KNOWS {since: $__v2}]->(b)'
+            'MATCH (a:Person {id: $__v0}) MATCH (b:Person {id: $__v1}) CREATE (a)-[:KNOWS {since: $__v2}]->(b)'
         """
         if isinstance(self, type):
             q = self()
@@ -1466,8 +1466,9 @@ class Query:
             The Query instance for fluent chaining.
 
         Example:
-            >>> query.node("p", labels=["Person", "Actor"])
-            >>> query.node("p", labels=label("Person") | label("Company"))
+            >>> query = Query.match(Person.alias("p"))
+            >>> query = query.node("p", labels=["Person", "Actor"])
+            >>> query = query.node("p", labels=label("Person") | label("Company"))
         """
         if variable is not None and node_or_var is None:
             node_or_var = variable
@@ -2324,7 +2325,7 @@ class Query:
         Example:
             >>> query = (
             ...     Query.match(p)
-            ...     .with_(p.name, p.age)
+            ...     .with_(p, age=p.age)
             ...     .where(p.age > 21)
             ...     .return_(p.name)
             ... )
@@ -2360,8 +2361,9 @@ class Query:
                 openCypher lowering would duplicate an output column.
 
         Example:
-            >>> query.let_(fullName=p.firstName + " " + p.lastName)
-            >>> query.let_("total", p.salary * 1.1)
+            >>> query = Query.match(p)
+            >>> query = query.let_(fullName=p.first_name + " " + p.last_name)
+            >>> query = query.let_("total", p.salary * 1.1)
         """
         if not args and not kwargs:
             raise ValueError(
@@ -2415,7 +2417,8 @@ class Query:
             ValueError: If called with no predicates.
 
         Example:
-            >>> query.linear_filter(p.age > 21)
+            >>> query = Query.match(p)
+            >>> query = query.linear_filter(p.age > 21)
         """
         if not predicates:
             raise ValueError("linear_filter() requires at least one predicate expression")
@@ -2464,8 +2467,9 @@ class Query:
                 tuple is not the 4-element aggregate shape.
 
         Example:
-            >>> query.return_(p.name, p.age, distinct=True, user_city=p.city)
-            >>> query.return_(fn.to_lower(p.name).as_("lower_name"), p.age + 5)
+            >>> query = Query.match(p)
+            >>> query = query.return_(p.name, p.age, distinct=True, user_city=p.city)
+            >>> query = query.return_(fn.to_lower(p.name).as_("lower_name"), p.age + 5)
         """
         self._native.return_()
         _set_query_hidden_columns(self, ())
@@ -2680,8 +2684,9 @@ class Query:
             The Query instance for fluent chaining.
 
         Example:
-            >>> query = Query.match(p).where(p.city == "NY").optimize()
-            >>> compiled = query.compile("cypher")
+            >>> query = Query.match(p).where(p.city == "NY").optimize().return_(p.name)
+            >>> query.compile("cypher").statement
+            'MATCH (p:Person {city: $__v0}) RETURN p.name'
         """
         self._optimize = True
         self._optimization_level = level
@@ -2803,6 +2808,7 @@ class Query:
         Example:
             >>> topo = query.extract_topology()
             >>> print(topo["version"], len(topo["nodes"]), len(topo["edges"]))
+            1 1 0
         """
         return self._native.extract_topology()
 
@@ -2850,9 +2856,10 @@ class Query:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
 
         Example:
-            >>> result = query.execute(session)
-            >>> rows = result.mappings().all()
-            >>> viewer = result.show()
+            # Requires a live database session; ``result.show()`` also needs a notebook/UI.
+            >>> result = query.execute(session)  # doctest: +SKIP
+            >>> rows = result.mappings().all()  # doctest: +SKIP
+            >>> viewer = result.show()  # doctest: +SKIP
         """
         return session.execute(self, parameters=parameters)
 

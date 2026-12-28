@@ -1,8 +1,11 @@
-"""Voyager OGM Geospatial Types & Spatial Distance Engine.
+"""Temporal, JSON, and geospatial value types for Voyager OGM.
 
-Provides spatial Point data types (2D and 3D geographic WGS-84 and Cartesian)
-with coordinate validation, in-memory distance calculations (Haversine and Euclidean),
-AST expression builder integration, and PyArrow/Polars conversions.
+Provides :class:`Point` (2D and 3D geographic WGS-84 and Cartesian coordinates
+with coordinate validation, distance calculations, AST expression builder
+integration, and PyArrow/Polars conversions), :class:`Duration` (calendar and
+nanosecond-resolution durations with ISO-8601 and PostgreSQL interval parsing),
+and :class:`Json` for explicit JSON parameter binding, together with the shared
+hydration and serialization helpers used by native and bridge decoders.
 """
 
 from __future__ import annotations
@@ -925,7 +928,8 @@ class Json:
     engines pass the wrapped value through unchanged, so the wrapper is portable.
 
     Example:
-        >>> session.execute("SELECT $v::jsonb AS v", {"v": Json([1, 2, 3])})
+        # Requires a live PostgreSQL session to bind a JSONB parameter.
+        >>> session.execute("SELECT $v::jsonb AS v", {"v": Json([1, 2, 3])})  # doctest: +SKIP
     """
 
     value: Any

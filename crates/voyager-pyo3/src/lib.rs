@@ -955,6 +955,7 @@ pub struct PyAstExpr {
 
 #[pymethods]
 impl PyAstExpr {
+    /// Creates a property access expression for ``var.prop``.
     #[staticmethod]
     fn prop(
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -968,6 +969,7 @@ impl PyAstExpr {
         }
     }
 
+    /// Creates an identifier expression for ``name``.
     #[staticmethod]
     fn ident(#[pyo3(from_py_with = extract_query_string)] name: String) -> Self {
         let mut b = QueryBuilder::new();
@@ -978,6 +980,7 @@ impl PyAstExpr {
         }
     }
 
+    /// Creates a label predicate for ``variable`` with the given ``labels``.
     #[staticmethod]
     fn label(
         #[pyo3(from_py_with = extract_query_string)] variable: String,
@@ -991,6 +994,7 @@ impl PyAstExpr {
         }
     }
 
+    /// Creates a literal expression from a Python value.
     #[staticmethod]
     fn literal(val: &Bound<'_, PyAny>) -> PyResult<Self> {
         let lit = py_to_literal(val)?;
@@ -1037,16 +1041,19 @@ impl PyAstExpr {
         })
     }
 
+    /// Creates a date literal expression from an ISO-8601 date string.
     #[staticmethod]
     fn lit_date(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_date(value))
     }
 
+    /// Creates a zoned datetime literal expression from an ISO-8601 string.
     #[staticmethod]
     fn lit_datetime(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_datetime(value))
     }
 
+    /// Creates a local datetime literal expression from an ISO-8601 string.
     #[staticmethod]
     fn lit_localdatetime(
         #[pyo3(from_py_with = extract_query_string)] value: String,
@@ -1054,33 +1061,39 @@ impl PyAstExpr {
         typed_expr(|builder| builder.lit_localdatetime(value))
     }
 
+    /// Creates a zoned time literal expression from an ISO-8601 string.
     #[staticmethod]
     fn lit_time(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_time(value))
     }
 
+    /// Creates a local time literal expression from an ISO-8601 string.
     #[staticmethod]
     fn lit_localtime(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_localtime(value))
     }
 
+    /// Creates a duration literal expression from an ISO-8601 duration string.
     #[staticmethod]
     fn lit_duration(#[pyo3(from_py_with = extract_query_string)] value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_duration(value))
     }
 
+    /// Creates a 2D point literal expression with the given SRID and coordinates.
     #[staticmethod]
     fn lit_point_2d(srid: i64, x: f64, y: f64) -> PyResult<Self> {
         let srid = point_srid(srid)?;
         typed_expr(|builder| builder.lit_point_2d(srid, x, y))
     }
 
+    /// Creates a 3D point literal expression with the given SRID and coordinates.
     #[staticmethod]
     fn lit_point_3d(srid: i64, x: f64, y: f64, z: f64) -> PyResult<Self> {
         let srid = point_srid(srid)?;
         typed_expr(|builder| builder.lit_point_3d(srid, x, y, z))
     }
 
+    /// Creates a binary operation expression from ``left``, operator ``op``, and ``right``.
     #[staticmethod]
     fn binary(
         left: &Bound<'_, PyAny>,
@@ -1098,6 +1111,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Creates a unary operation expression from operator ``op`` and ``operand``.
     #[staticmethod]
     fn unary(
         #[pyo3(from_py_with = extract_query_string)] op: String,
@@ -1113,6 +1127,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Creates a function call expression for ``name`` with the given arguments.
     #[staticmethod]
     fn function(
         #[pyo3(from_py_with = extract_query_string)] name: String,
@@ -1135,6 +1150,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Builds an ``IN`` membership predicate against ``other``.
     fn in_(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut b = QueryBuilder::new();
         let left_h = b.import_subarena(self.arena.clone(), self.handle);
@@ -1146,6 +1162,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Builds a ``NOT IN`` membership predicate against ``other``.
     fn not_in(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut b = QueryBuilder::new();
         let left_h = b.import_subarena(self.arena.clone(), self.handle);
@@ -1157,6 +1174,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Builds a ``CONTAINS`` string predicate against ``other``.
     fn contains(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut b = QueryBuilder::new();
         let left_h = b.import_subarena(self.arena.clone(), self.handle);
@@ -1168,6 +1186,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Builds a ``STARTS WITH`` string predicate against ``other``.
     fn startswith(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut b = QueryBuilder::new();
         let left_h = b.import_subarena(self.arena.clone(), self.handle);
@@ -1179,6 +1198,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Builds an ``ENDS WITH`` string predicate against ``other``.
     fn endswith(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut b = QueryBuilder::new();
         let left_h = b.import_subarena(self.arena.clone(), self.handle);
@@ -1190,6 +1210,7 @@ impl PyAstExpr {
         })
     }
 
+    /// Builds an ``IS NULL`` unary predicate.
     fn is_null(&self) -> Self {
         let mut b = QueryBuilder::new();
         let op_h = b.import_subarena(self.arena.clone(), self.handle);
@@ -1200,6 +1221,7 @@ impl PyAstExpr {
         }
     }
 
+    /// Builds an ``IS NOT NULL`` unary predicate.
     fn is_not_null(&self) -> Self {
         let mut b = QueryBuilder::new();
         let op_h = b.import_subarena(self.arena.clone(), self.handle);
@@ -3287,56 +3309,69 @@ impl PyQueryBuilder {
         }
     }
 
+    /// Appends a MATCH clause to the query.
     fn r#match(&mut self) -> PyResult<()> {
         self.inner.r#match();
         self.take_builder_error()
     }
 
+    /// Appends an OPTIONAL MATCH clause to the query.
     fn optional_match(&mut self) -> PyResult<()> {
         self.inner.optional_match();
         self.take_builder_error()
     }
 
+    /// Separates multiple graph patterns within the current MATCH or CREATE clause.
     fn pattern(&mut self) {
         self.inner.pattern();
     }
 
+    /// Returns whether the builder contains any mutating clause.
     fn has_mutations(&self) -> bool {
         self.inner.has_mutations()
     }
 
+    /// Returns whether the builder contains a destructive clause.
     fn has_destructive_mutations(&self) -> bool {
         self.inner.has_destructive_mutations()
     }
 
+    /// Returns the first mutating clause keyword, if any.
     fn first_mutation_clause(&self) -> Option<&'static str> {
         self.inner.first_mutation_clause()
     }
 
+    /// Returns the first destructive clause keyword, if any.
     fn first_destructive_clause(&self) -> Option<&'static str> {
         self.inner.first_destructive_clause()
     }
 
+    /// Sets the query execution mode to explain.
     fn explain(&mut self) {
         self.inner.explain();
     }
 
+    /// Sets the query execution mode to profile.
     fn profile(&mut self) {
         self.inner.profile();
     }
 
+    /// Returns the current execution mode name.
     fn execution_mode(&self) -> &'static str {
         self.inner.execution_mode().as_str()
     }
 
+    /// Returns the current clause mode, if one has been started.
     fn clause_mode(&self) -> Option<&'static str> {
         self.inner.clause_mode()
     }
 
+    /// Returns the variable bound by the most recent MERGE clause, if any.
     fn last_merged_variable(&self) -> Option<String> {
         self.inner.last_merged_variable()
     }
 
+    /// Returns whether ``var`` is already declared in the query scope.
     fn is_variable_declared(
         &self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3344,10 +3379,12 @@ impl PyQueryBuilder {
         self.inner.is_variable_declared(&var)
     }
 
+    /// Returns whether this builder contains a UNION or UNION ALL branch.
     fn has_union(&self) -> bool {
         self.inner.has_union()
     }
 
+    /// Returns variables bound to nodes carrying all of ``labels``.
     fn find_variables_by_labels(
         &self,
         #[pyo3(from_py_with = extract_query_string_list)] labels: Vec<String>,
@@ -3355,6 +3392,7 @@ impl PyQueryBuilder {
         self.inner.find_variables_by_labels(&labels)
     }
 
+    /// Returns an independent copy of this builder.
     fn clone_builder(&self) -> Self {
         self.clone()
     }
@@ -3381,6 +3419,7 @@ impl PyQueryBuilder {
         self.take_builder_error()
     }
 
+    /// Imports MATCH patterns from ``other``, returning the variables declared.
     #[pyo3(signature = (other, seen_vars=None))]
     fn import_match_patterns(
         &mut self,
@@ -3396,6 +3435,7 @@ impl PyQueryBuilder {
         Ok(vars_set.into_iter().collect())
     }
 
+    /// Appends a node pattern with optional variable, labels and properties.
     #[pyo3(signature = (variable=None, labels=vec![], properties=None))]
     fn node(
         &mut self,
@@ -3433,6 +3473,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends an outgoing relationship traversal.
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn to(
         &mut self,
@@ -3471,6 +3512,7 @@ impl PyQueryBuilder {
     }
 
     #[allow(clippy::wrong_self_convention)]
+    /// Appends an incoming relationship traversal.
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn from_edge(
         &mut self,
@@ -3508,6 +3550,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends an undirected relationship traversal.
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn edge(
         &mut self,
@@ -3545,6 +3588,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Sets the variable-length relationship hop bounds.
     #[pyo3(signature = (min=None, max=None))]
     fn hops(&mut self, min: Option<u32>, max: Option<u32>) {
         let min = if min.is_none() && max.is_some() {
@@ -3555,6 +3599,7 @@ impl PyQueryBuilder {
         self.inner.hops_opt(min, max);
     }
 
+    /// Appends a TRAIL path mode, optionally naming the path variable.
     #[pyo3(signature = (variable=None))]
     fn trail(
         &mut self,
@@ -3566,6 +3611,7 @@ impl PyQueryBuilder {
         }
     }
 
+    /// Appends a SIMPLE path mode, optionally naming the path variable.
     #[pyo3(signature = (variable=None))]
     fn simple(
         &mut self,
@@ -3577,6 +3623,7 @@ impl PyQueryBuilder {
         }
     }
 
+    /// Appends an ACYCLIC path mode, optionally naming the path variable.
     #[pyo3(signature = (variable=None))]
     fn acyclic(
         &mut self,
@@ -3588,6 +3635,7 @@ impl PyQueryBuilder {
         }
     }
 
+    /// Appends a WALK path mode, optionally naming the path variable.
     #[pyo3(signature = (variable=None))]
     fn walk(
         &mut self,
@@ -3599,10 +3647,12 @@ impl PyQueryBuilder {
         }
     }
 
+    /// Sets the explicit path variable name.
     fn path_variable(&mut self, #[pyo3(from_py_with = extract_query_string)] variable: String) {
         self.inner.path_variable(variable);
     }
 
+    /// Sets the path search mode (``trail``, ``simple``, ``acyclic``, ``walk`` or ``none``).
     fn path_mode(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] mode: String,
@@ -3623,16 +3673,19 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Returns the configured path search mode, if any.
     fn get_path_mode(&self) -> Option<String> {
         self.inner.get_path_mode()
     }
 
+    /// Appends an arbitrary expression predicate to the WHERE clause.
     fn where_expr(&mut self, expr: &Bound<'_, PyAny>) -> PyResult<()> {
         let h = py_to_node_handle(&mut self.inner, expr)?;
         self.inner.where_expr(h);
         Ok(())
     }
 
+    /// Appends an expression projection to the current WITH or RETURN clause.
     #[pyo3(signature = (expr, alias=None))]
     fn select_expr(
         &mut self,
@@ -3673,6 +3726,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Alias for ``select_expr`` for callers projecting custom expressions.
     #[pyo3(signature = (expr, alias=None))]
     fn custom_expr(
         &mut self,
@@ -3687,6 +3741,7 @@ impl PyQueryBuilder {
         self.inner.select_wildcard();
     }
 
+    /// Appends ``var.prop <op> val`` to the WHERE clause.
     fn where_property(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3700,6 +3755,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop = val`` to the WHERE clause.
     fn where_eq(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3711,6 +3767,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop > val`` to the WHERE clause.
     fn where_gt(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3722,6 +3779,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop >= val`` to the WHERE clause.
     fn where_gte(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3733,6 +3791,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop < val`` to the WHERE clause.
     fn where_lt(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3744,6 +3803,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop <= val`` to the WHERE clause.
     fn where_lte(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3755,6 +3815,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop <> val`` to the WHERE clause.
     fn where_ne(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3766,6 +3827,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop IN val`` to the WHERE clause.
     fn where_in(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3777,6 +3839,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends ``var.prop NOT IN val`` to the WHERE clause.
     fn where_not_in(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3788,6 +3851,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends a CONTAINS string predicate to the WHERE clause.
     fn where_contains(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3797,6 +3861,7 @@ impl PyQueryBuilder {
         self.inner.where_contains(var, prop, val);
     }
 
+    /// Appends a STARTS WITH string predicate to the WHERE clause.
     fn where_starts_with(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3807,6 +3872,7 @@ impl PyQueryBuilder {
             .where_property(var, prop, BinaryOp::StartsWith, LiteralValue::String(val));
     }
 
+    /// Appends an ENDS WITH string predicate to the WHERE clause.
     fn where_ends_with(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -3817,34 +3883,28 @@ impl PyQueryBuilder {
             .where_property(var, prop, BinaryOp::EndsWith, LiteralValue::String(val));
     }
 
-    fn r#with(&mut self) -> PyResult<()> {
+    /// Starts or appends a WITH clause.
+    fn with_(&mut self) -> PyResult<()> {
         self.inner.r#with();
         self.take_builder_error()
     }
 
-    #[pyo3(name = "with_")]
-    fn with_py(&mut self) -> PyResult<()> {
-        self.inner.r#with();
-        self.take_builder_error()
-    }
-
-    fn r#return(&mut self) {
+    /// Starts or appends a RETURN clause.
+    fn return_(&mut self) {
         self.inner.r#return();
     }
 
-    #[pyo3(name = "return_")]
-    fn return_py(&mut self) {
-        self.inner.r#return();
-    }
-
+    /// Starts a CREATE clause.
     fn create(&mut self) {
         self.inner.create();
     }
 
+    /// Starts a MERGE clause.
     fn merge(&mut self) {
         self.inner.merge();
     }
 
+    /// Appends a CREATE relationship between two bound variables.
     #[pyo3(signature = (source, rel_type, target, direction="outgoing".to_string(), variable=None, properties=None))]
     fn create_relationship(
         &mut self,
@@ -3865,6 +3925,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends a MERGE relationship between two bound variables.
     #[pyo3(signature = (source, rel_type, target, direction="outgoing".to_string(), variable=None, properties=None))]
     fn merge_relationship(
         &mut self,
@@ -3901,6 +3962,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends a relationship navigation pattern described by ``spec``.
     fn navigate_relationship(&mut self, spec: &Bound<'_, PyDict>) -> PyResult<()> {
         let source = relationship_spec_endpoint(spec, "source", true)?;
         let target = relationship_spec_endpoint(spec, "target", false)?;
@@ -3917,6 +3979,7 @@ impl PyQueryBuilder {
         self.take_builder_error()
     }
 
+    /// Appends a relationship connect mutation described by ``spec``.
     fn connect_relationship(&mut self, spec: &Bound<'_, PyDict>) -> PyResult<()> {
         let source = relationship_spec_endpoint(spec, "source", true)?;
         let target = relationship_spec_endpoint(spec, "target", true)?;
@@ -3935,6 +3998,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends a relationship disconnect mutation described by ``spec``.
     fn disconnect_relationship(&mut self, spec: &Bound<'_, PyDict>) -> PyResult<()> {
         let source = relationship_spec_endpoint(spec, "source", true)?;
         let target = relationship_spec_endpoint(spec, "target", true)?;
@@ -3951,6 +4015,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends a batched relationship mutation clause described by ``spec``.
     fn relationship_batch(&mut self, spec: &Bound<'_, PyDict>) -> PyResult<()> {
         let source = relationship_spec_endpoint(spec, "source", true)?;
         let target = relationship_spec_endpoint(spec, "target", false)?;
@@ -3977,6 +4042,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends a select-in loading relationship projection described by ``spec``.
     fn selectin_relationship(&mut self, spec: &Bound<'_, PyDict>) -> PyResult<()> {
         const ALLOWED_KEYS: &[&str] = &[
             "source_variable",
@@ -4041,6 +4107,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds an ON CREATE SET assignment.
     fn on_create_set(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -4052,6 +4119,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds an ON MATCH SET assignment.
     fn on_match_set(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -4063,6 +4131,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds a property assignment for both ON CREATE and ON MATCH.
     fn on_create_and_match_set(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -4074,6 +4143,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Records a MERGE key equality used for predicate folding.
     fn fold_merge_eq(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] variable: String,
@@ -4086,6 +4156,7 @@ impl PyQueryBuilder {
             .map_err(errors::core_err_to_py)
     }
 
+    /// Adds a SET assignment for one property.
     fn set_property(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -4097,6 +4168,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds a MERGE SET assignment for a map of properties.
     fn set_merge(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -4107,10 +4179,12 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds a DELETE clause for the target variables.
     fn delete(&mut self, #[pyo3(from_py_with = extract_query_string_list)] targets: Vec<String>) {
         self.inner.delete(targets);
     }
 
+    /// Adds a DETACH DELETE clause for the target variables.
     fn detach_delete(
         &mut self,
         #[pyo3(from_py_with = extract_query_string_list)] targets: Vec<String>,
@@ -4118,6 +4192,7 @@ impl PyQueryBuilder {
         self.inner.detach_delete(targets);
     }
 
+    /// Adds an UNWIND clause expanding a parameter or value into an alias.
     fn unwind(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] param_name: String,
@@ -4127,6 +4202,7 @@ impl PyQueryBuilder {
         self.take_builder_error()
     }
 
+    /// Adds a LOAD CSV clause for ``url``.
     #[pyo3(signature = (url, with_headers=true, alias="row".to_string()))]
     fn load_csv(
         &mut self,
@@ -4138,6 +4214,7 @@ impl PyQueryBuilder {
         self.take_builder_error()
     }
 
+    /// Removes one property from a variable or entity.
     fn remove_property(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -4146,6 +4223,7 @@ impl PyQueryBuilder {
         self.inner.remove_property(var, prop);
     }
 
+    /// Adds a property projection for one WITH or RETURN item.
     #[pyo3(signature = (var, prop, alias=None))]
     fn field(
         &mut self,
@@ -4156,6 +4234,7 @@ impl PyQueryBuilder {
         self.inner.field(var, prop, alias);
     }
 
+    /// Adds an aggregate projection over one property.
     #[pyo3(signature = (var, prop, func, alias=None))]
     fn aggregate(
         &mut self,
@@ -4174,6 +4253,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds an aggregate projection over an arbitrary expression.
     #[pyo3(signature = (expr, func, alias=None))]
     fn aggregate_expr(
         &mut self,
@@ -4187,6 +4267,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds an ORDER BY item over a property.
     fn order_by(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] var: String,
@@ -4200,20 +4281,24 @@ impl PyQueryBuilder {
         }
     }
 
+    /// Adds an ORDER BY item over an arbitrary expression.
     fn order_by_expr(&mut self, expr: &Bound<'_, PyAny>, ascending: bool) -> PyResult<()> {
         let h = py_to_node_handle(&mut self.inner, expr)?;
         self.inner.order_by(h, ascending);
         Ok(())
     }
 
+    /// Enables DISTINCT on the current projection.
     fn distinct(&mut self) {
         self.inner.distinct(true);
     }
 
+    /// Sets a literal LIMIT row count.
     fn limit(&mut self, limit: u64) {
         self.inner.limit(limit);
     }
 
+    /// Sets LIMIT from a named parameter.
     fn limit_param(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] name: String,
@@ -4228,10 +4313,12 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Sets a literal SKIP row count.
     fn skip(&mut self, skip: u64) {
         self.inner.skip(skip);
     }
 
+    /// Sets SKIP from a named parameter.
     fn skip_param(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] name: String,
@@ -4246,10 +4333,12 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Sets a literal OFFSET row count.
     fn offset(&mut self, offset: u64) {
         self.inner.offset(offset);
     }
 
+    /// Sets OFFSET from a named parameter.
     fn offset_param(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] name: String,
@@ -4264,6 +4353,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Adds a linear LET variable assignment.
     fn let_(
         &mut self,
         #[pyo3(from_py_with = extract_query_string)] variable: String,
@@ -4274,12 +4364,14 @@ impl PyQueryBuilder {
         self.take_builder_error()
     }
 
+    /// Adds a linear FILTER predicate.
     fn filter_(&mut self, predicate: &Bound<'_, PyAny>) -> PyResult<()> {
         let h = py_to_node_handle(&mut self.inner, predicate)?;
         self.inner.filter_(h);
         self.take_builder_error()
     }
 
+    /// Alias for ``filter_`` adding a linear FILTER predicate.
     fn linear_filter(&mut self, predicate: &Bound<'_, PyAny>) -> PyResult<()> {
         self.filter_(predicate)
     }
@@ -4314,6 +4406,7 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Sets the YIELD items for a procedure call.
     fn yield_items(
         &mut self,
         #[pyo3(from_py_with = extract_query_string_list)] items: Vec<String>,
@@ -4378,6 +4471,7 @@ impl PyQueryBuilder {
         self.take_builder_error()
     }
 
+    /// Adds a cross-dialect full-text search procedure call and YIELD clause.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (dialect, is_relationship, target_name, falkordb_target, query_string, properties=vec![], yield_node="node".to_string(), yield_score="score".to_string()))]
     fn fulltext_search(
@@ -4423,6 +4517,7 @@ impl PyQueryBuilder {
         spec_value_to_py(py, &spec)
     }
 
+    /// Compiles this builder and returns a mapping with ``statement`` and ``parameters``.
     #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", engine=None, engine_version=None))]
     fn compile(
         &self,
@@ -4864,12 +4959,6 @@ fn generate_synthetic_stream(count: usize) -> PyResult<PyArrowStream> {
     Ok(PyArrowStream::from_batch(batch))
 }
 
-/// Replaces a Rust `Debug` rendering of an AST node in a compile error message
-/// with the node kind alone.
-///
-/// Emitters report failures such as `Unsupported expression node:
-/// QueryStatement(..)`; a spec author cannot act on the arena indexes and field
-/// values inside that dump, so only the variant name survives.
 /// Compiles a query spec dictionary directly into a target dialect query with parameters in a single FFI call.
 ///
 /// The spec must be a Query Spec v1 object (`spec_version: 1`). Any malformed
@@ -4998,16 +5087,19 @@ impl PyUnitOfWork {
         }
     }
 
+    /// Number of tracked dirty entities.
     #[getter]
     fn len(&self) -> usize {
         self.inner.len()
     }
 
+    /// Whether no entities are tracked as dirty.
     #[getter]
     fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
 
+    /// Clears all tracked dirty entity state.
     fn clear(&mut self) {
         self.inner.clear();
     }
@@ -5031,11 +5123,13 @@ impl PyUnitOfWorkScope {
         Self { inner, uow, arena }
     }
 
+    /// Unique unit-of-work scope identifier.
     #[getter]
     fn id(&self) -> u64 {
         self.inner.id()
     }
 
+    /// Lifecycle state (``ACTIVE``, ``COMMITTED`` or ``ROLLED_BACK``).
     #[getter]
     fn state(&self) -> String {
         match self.inner.state() {
@@ -5045,35 +5139,41 @@ impl PyUnitOfWorkScope {
         }
     }
 
+    /// Whether the unit of work is still active.
     #[getter]
     fn is_active(&self) -> bool {
         self.inner.is_active()
     }
 
+    /// Creates a named savepoint in the scope.
     fn savepoint(&mut self, name: String) -> PyResult<()> {
         self.inner
             .savepoint(name, &self.uow, &self.arena)
             .map_err(errors::core_err_to_py)
     }
 
+    /// Rolls back dirty in-memory state to a named savepoint.
     fn rollback_to_savepoint(&mut self, name: String) -> PyResult<()> {
         self.inner
             .rollback_to_savepoint(&name, &mut self.uow, &mut self.arena)
             .map_err(errors::core_err_to_py)
     }
 
+    /// Releases a named savepoint without rolling back.
     fn release_savepoint(&mut self, name: String) -> PyResult<()> {
         self.inner
             .release_savepoint(&name)
             .map_err(errors::core_err_to_py)
     }
 
+    /// Commits the unit-of-work scope.
     fn commit(&mut self) -> PyResult<()> {
         self.inner
             .commit(&mut self.uow)
             .map_err(errors::core_err_to_py)
     }
 
+    /// Rolls back the unit-of-work scope to its opening state.
     fn rollback(&mut self) -> PyResult<()> {
         self.inner
             .rollback(&mut self.uow, &mut self.arena)
@@ -5525,14 +5625,19 @@ fn fmt_opt_u64(v: Option<u64>) -> String {
 #[pyclass(name = "ServerInfo", frozen, from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyServerInfo {
+    /// Detected server product name (for example ``"Neo4j"`` or ``"PostgreSQL"``).
     #[pyo3(get)]
     product: Option<String>,
+    /// Reported server version string.
     #[pyo3(get)]
     version: Option<String>,
+    /// FalkorDB graph module version when reported separately from the Redis version.
     #[pyo3(get)]
     module_version: Option<String>,
+    /// Negotiated wire protocol version string.
     #[pyo3(get)]
     protocol_version: Option<String>,
+    /// Server agent string reported during the handshake, when available.
     #[pyo3(get)]
     agent: Option<String>,
 }
@@ -5607,10 +5712,13 @@ impl PyServerInfo {
 #[pyclass(name = "NotificationPosition", frozen, from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyNotificationPosition {
+    /// Byte offset of the source position, when reported.
     #[pyo3(get)]
     offset: Option<u64>,
+    /// One-based source line, when reported.
     #[pyo3(get)]
     line: Option<u64>,
+    /// One-based source column, when reported.
     #[pyo3(get)]
     column: Option<u64>,
 }
@@ -5664,18 +5772,25 @@ impl PyNotificationPosition {
 #[pyclass(name = "QueryNotification", frozen, from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PyQueryNotification {
+    /// Notification or status code.
     #[pyo3(get)]
     code: String,
+    /// Human-readable notification title.
     #[pyo3(get)]
     title: String,
+    /// Human-readable notification description.
     #[pyo3(get)]
     description: String,
+    /// Severity label such as ``"WARNING"`` or ``"INFORMATION"``.
     #[pyo3(get)]
     severity: String,
+    /// Source query position, when reported.
     #[pyo3(get)]
     position: Option<PyNotificationPosition>,
+    /// Optional notification category (for example ``"PERFORMANCE"``).
     #[pyo3(get)]
     category: Option<String>,
+    /// Optional GQL status code.
     #[pyo3(get)]
     gql_status: Option<String>,
 }
@@ -10369,6 +10484,7 @@ impl PyNativeSchemaRegistry {
     }
 }
 
+/// Emits Cypher node DDL (labels, indexes and constraints) for one node schema.
 #[pyfunction]
 #[pyo3(signature = (node, include_type_constraints=false))]
 fn emit_cypher_node_ddl(
@@ -10382,6 +10498,7 @@ fn emit_cypher_node_ddl(
     ))
 }
 
+/// Emits Cypher relationship DDL for one relationship schema.
 #[pyfunction]
 #[pyo3(signature = (rel, include_type_constraints=false))]
 fn emit_cypher_rel_ddl(
@@ -10395,6 +10512,7 @@ fn emit_cypher_rel_ddl(
     ))
 }
 
+/// Emits Cypher DROP statements for one node schema's indexes and constraints.
 #[pyfunction]
 #[pyo3(signature = (node, include_type_constraints=false))]
 fn emit_cypher_drop_node_ddl(
@@ -10408,6 +10526,7 @@ fn emit_cypher_drop_node_ddl(
     ))
 }
 
+/// Emits Cypher DROP statements for one relationship schema's indexes and constraints.
 #[pyfunction]
 #[pyo3(signature = (rel, include_type_constraints=false))]
 fn emit_cypher_drop_rel_ddl(
@@ -10421,36 +10540,42 @@ fn emit_cypher_drop_rel_ddl(
     ))
 }
 
+/// Emits Memgraph node DDL for one node schema.
 #[pyfunction]
 fn emit_memgraph_node_ddl(node: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_node_schema(node)?;
     Ok(voyager_ogm::emit_memgraph_node_ddl(&schema))
 }
 
+/// Emits Memgraph relationship DDL for one relationship schema.
 #[pyfunction]
 fn emit_memgraph_rel_ddl(rel: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_rel_schema(rel)?;
     Ok(voyager_ogm::emit_memgraph_rel_ddl(&schema))
 }
 
+/// Emits Memgraph DROP statements for one node schema.
 #[pyfunction]
 fn emit_memgraph_drop_node_ddl(node: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_node_schema(node)?;
     Ok(voyager_ogm::emit_memgraph_drop_node_ddl(&schema))
 }
 
+/// Emits Memgraph DROP statements for one relationship schema.
 #[pyfunction]
 fn emit_memgraph_drop_rel_ddl(rel: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_rel_schema(rel)?;
     Ok(voyager_ogm::emit_memgraph_drop_rel_ddl(&schema))
 }
 
+/// Emits an ISO GQL ALTER GRAPH TYPE node-type DDL statement.
 #[pyfunction]
 fn emit_gql_alter_node_ddl(node: &Bound<'_, PyAny>) -> PyResult<String> {
     let schema = extract_node_schema(node)?;
     Ok(voyager_ogm::emit_gql_alter_node_ddl(&schema))
 }
 
+/// Emits an ISO GQL ALTER GRAPH TYPE relationship-type DDL statement.
 #[pyfunction]
 #[pyo3(signature = (rel, source_label=None, target_label=None))]
 fn emit_gql_alter_rel_ddl(
@@ -10466,6 +10591,7 @@ fn emit_gql_alter_rel_ddl(
     ))
 }
 
+/// Emits an ISO GQL CREATE GRAPH TYPE statement for the supplied schemas.
 #[pyfunction]
 #[pyo3(signature = (graph_type_name, nodes=None, rels=None))]
 fn emit_gql_graph_type_ddl(
@@ -10494,11 +10620,13 @@ fn emit_gql_graph_type_ddl(
     ))
 }
 
+/// Emits an ISO GQL DROP GRAPH TYPE statement.
 #[pyfunction]
 fn emit_gql_drop_graph_type_ddl(graph_type_name: &str) -> PyResult<String> {
     Ok(voyager_ogm::emit_gql_drop_graph_type_ddl(graph_type_name))
 }
 
+/// Emits a SQL:2023 PGQ or DuckPGQ CREATE PROPERTY GRAPH statement.
 #[pyfunction]
 #[pyo3(signature = (graph_name, nodes=None, rels=None, dialect="postgres"))]
 fn emit_pgq_property_graph_ddl(
@@ -10527,6 +10655,7 @@ fn emit_pgq_property_graph_ddl(
     .map_err(to_py_schema_err)
 }
 
+/// Emits relational table DDL for the supplied node and relationship schemas.
 #[pyfunction]
 #[pyo3(signature = (nodes=None, rels=None, dialect="postgres"))]
 fn emit_table_ddl(
@@ -10551,6 +10680,7 @@ fn emit_table_ddl(
     voyager_ogm::emit_table_ddl(&node_refs, &rel_refs, dialect).map_err(to_py_schema_err)
 }
 
+/// Emits table and property-graph DDL together for the supplied schemas.
 #[pyfunction]
 #[pyo3(signature = (graph_name, nodes=None, rels=None, dialect="postgres"))]
 fn emit_pgq_schema_ddl(
@@ -10577,6 +10707,7 @@ fn emit_pgq_schema_ddl(
         .map_err(to_py_schema_err)
 }
 
+/// Emits a SQL:2023 PGQ or DuckPGQ DROP PROPERTY GRAPH statement.
 #[pyfunction]
 #[pyo3(signature = (graph_name, dialect="postgres"))]
 fn emit_pgq_drop_property_graph_ddl(graph_name: &str, dialect: &str) -> PyResult<String> {
@@ -10584,6 +10715,7 @@ fn emit_pgq_drop_property_graph_ddl(graph_name: &str, dialect: &str) -> PyResult
         .map_err(to_py_schema_err)
 }
 
+/// Emits a Cypher 25 ALTER CURRENT GRAPH TYPE SET type-definition statement.
 #[pyfunction]
 #[pyo3(signature = (nodes=None, rels=None))]
 fn emit_cypher25_graph_type_ddl(
@@ -10609,11 +10741,13 @@ fn emit_cypher25_graph_type_ddl(
     ))
 }
 
+/// Emits a Cypher 25 ALTER CURRENT GRAPH TYPE SET {} reset statement.
 #[pyfunction]
 fn emit_cypher25_drop_graph_type_ddl() -> PyResult<String> {
     Ok(voyager_ogm::emit_cypher25_drop_graph_type_ddl())
 }
 
+/// Emits CREATE INDEX DDL for one node schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (node, dialect="cypher", graph_name=None))]
 fn emit_node_index_ddl(
@@ -10626,6 +10760,7 @@ fn emit_node_index_ddl(
         .map_err(to_py_schema_err)
 }
 
+/// Emits CREATE INDEX DDL for one relationship schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (rel, dialect="cypher", graph_name=None))]
 fn emit_rel_index_ddl(
@@ -10638,6 +10773,7 @@ fn emit_rel_index_ddl(
         .map_err(to_py_schema_err)
 }
 
+/// Emits CREATE CONSTRAINT DDL for one node schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (node, dialect="cypher", include_type_constraints=false, graph_name=None))]
 fn emit_node_constraint_ddl(
@@ -10656,6 +10792,7 @@ fn emit_node_constraint_ddl(
     .map_err(to_py_schema_err)
 }
 
+/// Emits CREATE CONSTRAINT DDL for one relationship schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (rel, dialect="cypher", include_type_constraints=false, graph_name=None))]
 fn emit_rel_constraint_ddl(
@@ -10674,6 +10811,7 @@ fn emit_rel_constraint_ddl(
     .map_err(to_py_schema_err)
 }
 
+/// Emits DROP INDEX DDL for one node schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (node, dialect="cypher", graph_name=None))]
 fn emit_node_drop_index_ddl(
@@ -10686,6 +10824,7 @@ fn emit_node_drop_index_ddl(
         .map_err(to_py_schema_err)
 }
 
+/// Emits DROP INDEX DDL for one relationship schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (rel, dialect="cypher", graph_name=None))]
 fn emit_rel_drop_index_ddl(
@@ -10698,6 +10837,7 @@ fn emit_rel_drop_index_ddl(
         .map_err(to_py_schema_err)
 }
 
+/// Emits DROP CONSTRAINT DDL for one node schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (node, dialect="cypher", include_type_constraints=false, graph_name=None))]
 fn emit_node_drop_constraint_ddl(
@@ -10716,6 +10856,7 @@ fn emit_node_drop_constraint_ddl(
     .map_err(to_py_schema_err)
 }
 
+/// Emits DROP CONSTRAINT DDL for one relationship schema in the selected dialect.
 #[pyfunction]
 #[pyo3(signature = (rel, dialect="cypher", include_type_constraints=false, graph_name=None))]
 fn emit_rel_drop_constraint_ddl(
@@ -11745,7 +11886,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add("_VOYAGER_CAUSE_KINDS", cause_kinds)?;
     m.py().run(
-        c"import types as _types\n_cause_kind_map = _types.MappingProxyType(dict(_VOYAGER_CAUSE_KINDS))\ndel _VOYAGER_CAUSE_KINDS\ndel _types\ndef _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\ndef _cause_kind(self, _map=_cause_kind_map):\n    if isinstance(self.code, str):\n        return _map.get(self.code)\n    return None\ndel _cause_kind_map\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\nVoyagerError.statement = None\nVoyagerError.hint = None\nVoyagerError.position = None\nVoyagerError.cause_kind = property(_cause_kind)\ndel _init, _cause_kind\nclass VoyagerTransactionError(VoyagerError, RuntimeError):\n    pass\n",
+        c"import types as _types\n_cause_kind_map = _types.MappingProxyType(dict(_VOYAGER_CAUSE_KINDS))\ndel _VOYAGER_CAUSE_KINDS\ndel _types\ndef _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    \"\"\"Initialize VoyagerError with a message, code, and diagnostic metadata.\"\"\"\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\ndef _cause_kind(self, _map=_cause_kind_map):\n    \"\"\"Returns the cause-kind label for this error code, or None.\"\"\"\n    if isinstance(self.code, str):\n        return _map.get(self.code)\n    return None\ndel _cause_kind_map\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\nVoyagerError.statement = None\nVoyagerError.hint = None\nVoyagerError.position = None\nVoyagerError.cause_kind = property(_cause_kind)\ndel _init, _cause_kind\nclass VoyagerTransactionError(VoyagerError, RuntimeError):\n    \"\"\"Voyager OGM transaction lifecycle or fail-fast error.\"\"\"\n",
         Some(&m.dict()),
         None,
     )?;

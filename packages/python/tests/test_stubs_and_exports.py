@@ -6,7 +6,6 @@ import ast
 import contextlib
 import importlib
 import inspect
-import keyword
 import pkgutil
 import re
 import warnings
@@ -313,9 +312,6 @@ def test_voyager_rs_stub_matches_compiled_module() -> None:
         runtime_members: set[str] = set()
         for member in obj.__dict__:
             if member == "__new__":
-                continue
-            if keyword.iskeyword(member) and f"{member}_" in stub_set:
-                # PyO3 r#return / r#with expose Python keywords alongside return_ / with_.
                 continue
             if not member.startswith("_") or member in TRACKED_DUNDERS or member in stub_set:
                 runtime_members.add(member)

@@ -68,7 +68,7 @@ class NativeQueryBuilder:
     def node(
         self,
         variable: str | None = None,
-        labels: list[str] | None = None,
+        labels: list[str] = ...,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...
     def node_label_expr(
@@ -79,7 +79,7 @@ class NativeQueryBuilder:
     ) -> None: ...
     def to(
         self,
-        edge_types: list[str] | None = None,
+        edge_types: list[str] = ...,
         variable: str | None = None,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...
@@ -91,7 +91,7 @@ class NativeQueryBuilder:
     ) -> None: ...
     def from_edge(
         self,
-        edge_types: list[str] | None = None,
+        edge_types: list[str] = ...,
         variable: str | None = None,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...
@@ -103,7 +103,7 @@ class NativeQueryBuilder:
     ) -> None: ...
     def edge(
         self,
-        edge_types: list[str] | None = None,
+        edge_types: list[str] = ...,
         variable: str | None = None,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...
@@ -1425,7 +1425,7 @@ def migrate_lint_json(
 def migrate_validate_json(
     migrations_dir: str,
     uri: str | None = None,
-    write_sum: bool = ...,
+    write_sum: bool = False,
     graph_name: str | None = None,
     sum_file: str | None = None,
     options_json: str | None = None,
@@ -1465,7 +1465,7 @@ def load_project_config_json(
     start_dir: str | None = None,
     profile: str | None = None,
     env_file: str | None = None,
-    redact: bool = ...,
+    redact: bool = True,
 ) -> str:
     """Discovers and resolves project configuration across all layers as JSON."""
     ...
@@ -1474,7 +1474,7 @@ def resolve_project_connection_json(
     start_dir: str | None = None,
     profile: str | None = None,
     env_file: str | None = None,
-    resolve_credentials: bool = ...,
+    resolve_credentials: bool = True,
 ) -> str:
     """Resolves project configuration and builds a credential-injected connection URI."""
     ...
@@ -1580,7 +1580,7 @@ class VoyagerError(ValueError):
     def cause_kind(self) -> Literal["user", "engine", "voyager", "transient"] | None: ...
     def __init__(
         self,
-        message: str = ...,
+        message: str = "",
         *args: Any,
         code: str | None = None,
         context: dict[str, Any] | None = None,

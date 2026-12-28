@@ -560,8 +560,8 @@ def call(name: str, *args: Any) -> FunctionExpr:
         FunctionExpr representing the function call AST node.
 
     Example:
-        >>> fn.call("apoc.text.clean", p.name)
-        >>> fn.call("vector.similarity.cosine", p.embedding, target_vec)
+        >>> call = fn.call("apoc.text.clean", p.name)
+        >>> call = fn.call("vector.similarity.cosine", p.embedding, target_vec)
     """
     return FunctionExpr(name, [to_expression(a) for a in args])
 
@@ -579,8 +579,8 @@ def __getattr__(name: str) -> Any:
         Callable that constructs a `FunctionExpr` with the given function name.
 
     Example:
-        >>> fn.my_custom_udf(p.age, 42)
-        >>> fn.custom_geo_distance(p.lat, p.lon)
+        >>> call = fn.my_custom_udf(p.age, 42)
+        >>> call = fn.custom_geo_distance(p.lat, p.lon)
     """
 
     def _dynamic_fn(*args: Any) -> FunctionExpr:

@@ -16,7 +16,8 @@ use voyager_ogm::spec::export::SpecExportError;
 pyo3::create_exception!(
     voyager_ogm._voyager_rs,
     VoyagerError,
-    pyo3::exceptions::PyValueError
+    pyo3::exceptions::PyValueError,
+    "Voyager OGM exception carrying a structured diagnostic code."
 );
 
 /// Python exception class selected for a Rust diagnostic failure.
