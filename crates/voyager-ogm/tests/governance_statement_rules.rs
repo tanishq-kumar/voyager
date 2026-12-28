@@ -3348,7 +3348,7 @@ fn duckdb_from_pivot_unpivot_allowed_and_refused_shapes() {
 
 #[test]
 fn duckdb_unquoted_names_refuse_every_word_in_classifier_keyword_union() {
-    let words = voyager_ogm::governance::legacy::duckdb_head_disallowed_keywords();
+    let words = voyager_ogm::governance::duckdb_head_disallowed_keywords();
     assert!(!words.is_empty());
     for word in words {
         for statement in [

@@ -755,13 +755,14 @@ class TestBulkGovernance:
         finally:
             session.close()
 
-    def test_protected_allows_escaped_read_bulk_statement(self) -> None:
-        session = Session(MockBridge(), protected=True)
+    def test_protected_blocks_bare_escape_outside_quotes_in_bulk_statement(self) -> None:
+        session = Session(_ExplodingBridge(), protected=True)
         try:
-            metrics = session.run_bulk(
-                _destructive_bulk_plan(r"MATCH (n:ZzUescOffline) RETURN n \u0041S x")
-            )
-            assert metrics.total_records == 1
+            with pytest.raises(VoyagerError) as exc_info:
+                session.run_bulk(
+                    _destructive_bulk_plan(r"MATCH (n:ZzUescOffline) RETURN n \u0041S x")
+                )
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
         finally:
             session.close()
 

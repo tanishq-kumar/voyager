@@ -1114,12 +1114,22 @@ def diff_verdict_sets(
         b_rank = int(b.get("strictness_rank", 0))
         n_rank = int(n.get("strictness_rank", 0))
 
+        migration_refused_error = (
+            b.get("surface") in ("cli_migrate_plan", "rust_migrate_decl", "rust_migrate_protected")
+            and bool(b.get("allowed"))
+            and not bool(n.get("allowed"))
+            and n_rank == 5
+        )
         looser_reasons: list[str] = []
         if not b.get("allowed") and n.get("allowed"):
             looser_reasons.append("allowed_was_refused")
         if b.get("contains_destructive") and not n.get("contains_destructive"):
             looser_reasons.append("destructive_cleared")
-        if b.get("contains_mutation") and not n.get("contains_mutation"):
+        if (
+            b.get("contains_mutation")
+            and not n.get("contains_mutation")
+            and not migration_refused_error
+        ):
             looser_reasons.append("mutation_cleared")
         if not b.get("recognized") and n.get("recognized") and n.get("allowed"):
             looser_reasons.append("unrecognized_now_allowed")
@@ -2014,6 +2024,10 @@ def print_report(report: dict[str, Any]) -> None:
         print(f"Stale looser keys (never observed): {len(report['stale_looser_keys'])}")
         for key in report["stale_looser_keys"][:20]:
             print(f"  [STALE-LOOSER] {key}")
+    if report.get("stale_stricter_keys"):
+        print(f"Stale stricter keys (never observed): {len(report['stale_stricter_keys'])}")
+        for key in report["stale_stricter_keys"][:20]:
+            print(f"  [STALE-STRICTER] {key}")
     for item in report["unexpected_stricter"][:20]:
         print(f"  [STRICTER] {item['key']}: {item['reasons']}")
     for item in report["non_verdict_diffs"][:20]:

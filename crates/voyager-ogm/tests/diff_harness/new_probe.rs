@@ -5,7 +5,6 @@ use std::fs;
 use serde::{Deserialize, Serialize};
 use voyager_lex::{DialectConfig, split_statements};
 use voyager_ogm::ast::{BinaryOp, LiteralValue};
-use voyager_ogm::governance::legacy::{StatementMutationInfo, classify_statement_mutations};
 use voyager_ogm::governance::{GovernanceTarget, StatementVerdict, classify_statement};
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::compile::CompileOptions;
@@ -140,19 +139,6 @@ fn governance_target_for_str(target: &str) -> GovernanceTarget {
     }
 }
 
-fn derive_class_and_rank(info: &StatementMutationInfo) -> (String, u8) {
-    if !info.recognized {
-        return ("Unknown".to_string(), 5);
-    }
-    if info.contains_destructive_mutation {
-        return ("Destructive".to_string(), 5);
-    }
-    if info.contains_mutation {
-        return ("ReadPrefixedWrite".to_string(), 1);
-    }
-    ("Read".to_string(), 0)
-}
-
 fn derive_verdict_class_and_rank(verdict: &StatementVerdict) -> (String, u8) {
     if !verdict.recognized {
         return ("Unknown".to_string(), 5);
@@ -220,37 +206,6 @@ fn verdict_record(
     }
 }
 
-fn info_record(
-    case_id: &str,
-    surface: &str,
-    target: &str,
-    info: StatementMutationInfo,
-    allowed_fn: impl FnOnce(&StatementMutationInfo) -> bool,
-) -> VerdictRecord {
-    let allowed = allowed_fn(&info);
-    let (class, strictness_rank) = derive_class_and_rank(&info);
-    VerdictRecord {
-        key: make_key("layer_a", surface, target, case_id),
-        case_id: case_id.to_string(),
-        layer: "layer_a",
-        surface: surface.to_string(),
-        target: target.to_string(),
-        allowed,
-        strictness_rank,
-        class,
-        contains_mutation: info.contains_mutation,
-        contains_destructive: info.contains_destructive_mutation,
-        recognized: info.recognized,
-        mutation_clause: info.mutation_clause.map(str::to_string),
-        destructive_clause: info.destructive_clause.map(str::to_string),
-        error_code: None,
-        safety: None,
-        plan_hash: None,
-        output_sha256: None,
-        detail: None,
-    }
-}
-
 fn parse_engine_target(raw: &str) -> Option<EngineTarget> {
     match raw {
         "postgres_pgq" => EngineTarget::parse("postgres_pgq", None)
@@ -290,13 +245,13 @@ fn probe_statement(rec: &CorpusRecord) {
     let Some(stmt) = rec.statement.as_deref() else {
         return;
     };
-    let mut_info = classify_statement_mutations(stmt);
-    emit_record(&info_record(
+    let mut_info = classify_statement(stmt, GovernanceTarget::Unknown);
+    emit_record(&verdict_record(
         &rec.id,
         "rust_mutations",
         "dual",
         mut_info,
-        |i| !i.contains_mutation,
+        |v| !v.contains_mutation,
     ));
 
     let targets = if rec.targets.is_empty() {

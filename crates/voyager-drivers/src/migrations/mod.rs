@@ -21,8 +21,8 @@ use voyager_ogm::migrations::{
     MIGRATION_PG_LOCK_TABLE, MIGRATION_PG_PROGRESS_TABLE, MIGRATION_PG_TABLE,
     MIGRATION_PROGRESS_LABEL, MigrationChain, MigrationDirection, MigrationPlan,
     check_plan_guardrails, compile_plan, compute_plan_hash, load_migrations_dir,
-    load_voyager_sum_at, resolve_sum_path, resolve_target_identity_for_engine, sha256_hex,
-    verify_voyager_sum_at_if_present,
+    load_voyager_sum_at, reclassify_plan_for_scs, resolve_sum_path,
+    resolve_target_identity_for_engine, sha256_hex, verify_voyager_sum_at_if_present,
 };
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::schema_ir::{Confidence, SchemaDocument, SchemaSource};
@@ -141,6 +141,8 @@ pub struct MigrationRunOptions {
     pub protected: bool,
     /// Explicitly allow destructive steps in `protected` mode.
     pub allow_destructive: bool,
+    /// Scoped approvals (`<rev>:<idx>:<digest12>`) allowing specific destructive steps under protected mode.
+    pub allow_destructive_steps: Vec<String>,
     /// Allow skipping engine-unsupported constructs (such as Enterprise-only constraints on Neo4j Community).
     pub allow_unsupported: bool,
     /// Optional graph name override (FalkorDB, PostgreSQL SQL/PGQ, Apache AGE).
@@ -167,6 +169,7 @@ impl Default for MigrationRunOptions {
             read_only: false,
             protected: false,
             allow_destructive: false,
+            allow_destructive_steps: Vec::new(),
             allow_unsupported: false,
             graph_name: None,
             database: None,
@@ -234,6 +237,12 @@ impl MigrationRunOptions {
     /// Configures whether destructive steps are allowed in protected mode.
     pub fn with_allow_destructive(mut self, allow_destructive: bool) -> Self {
         self.allow_destructive = allow_destructive;
+        self
+    }
+
+    /// Approves specific destructive steps formatted as `<rev>:<idx>:<digest12>`.
+    pub fn with_allow_destructive_steps(mut self, steps: Vec<String>) -> Self {
+        self.allow_destructive_steps = steps;
         self
     }
 
@@ -3344,6 +3353,7 @@ pub async fn plan(
         options.dialect.as_deref(),
     )
     .await?;
+    let scs = ctx.conn.standard_conforming_strings();
     let applied = read_applied_migrations(&mut ctx.conn, ctx.backend, &ctx.exec_opts).await?;
     let _ = ctx.conn.close().await;
 
@@ -3363,8 +3373,9 @@ pub async fn plan(
         .with_read_only(options.read_only)
         .with_protected(options.protected)
         .with_allow_destructive(options.allow_destructive)
+        .with_allowed_destructive_steps(options.allow_destructive_steps.clone())
         .with_expected_plan_hash(options.plan_hash.clone());
-    let compiled = compile_plan(
+    let mut compiled = compile_plan(
         &chain,
         direction,
         from_rev.as_deref(),
@@ -3372,6 +3383,7 @@ pub async fn plan(
         ctx.target,
         &compile_opts,
     )?;
+    reclassify_plan_for_scs(&mut compiled, &chain, direction, scs, &compile_opts)?;
     check_plan_guardrails(&compiled, &compile_opts)?;
     Ok(compiled)
 }
@@ -3508,13 +3520,14 @@ async fn check_pre_lock_guardrails_and_noop(
         .with_read_only(options.read_only)
         .with_protected(options.protected)
         .with_allow_destructive(options.allow_destructive)
+        .with_allowed_destructive_steps(options.allow_destructive_steps.clone())
         .with_expected_plan_hash(options.plan_hash.clone());
     let pre_needs_guardrail_check = match pre_effective_progress {
         None => true,
         Some(prog) => !options.resume || prog.status != "bookkeeping_pending",
     };
     if pre_needs_guardrail_check {
-        let pre_plan = compile_plan(
+        let mut pre_plan = compile_plan(
             chain,
             direction,
             pre_from.as_deref(),
@@ -3522,6 +3535,8 @@ async fn check_pre_lock_guardrails_and_noop(
             ctx.target,
             &pre_compile_opts,
         )?;
+        let scs = ctx.conn.standard_conforming_strings();
+        reclassify_plan_for_scs(&mut pre_plan, chain, direction, scs, &pre_compile_opts)?;
         check_plan_guardrails(&pre_plan, &pre_compile_opts)?;
         if pre_progress.is_none()
             && pre_plan.is_empty()
@@ -3610,6 +3625,7 @@ async fn run_migration(
 
     async move {
         if options.dry_run {
+            let scs = ctx.conn.standard_conforming_strings();
             let applied =
                 read_applied_migrations(&mut ctx.conn, ctx.backend, &ctx.exec_opts).await?;
             let _ = ctx.conn.close().await;
@@ -3641,8 +3657,9 @@ async fn run_migration(
                 .with_read_only(false)
                 .with_protected(options.protected)
                 .with_allow_destructive(options.allow_destructive)
+                .with_allowed_destructive_steps(options.allow_destructive_steps.clone())
                 .with_expected_plan_hash(options.plan_hash.clone());
-            let compiled_plan = compile_plan(
+            let mut compiled_plan = compile_plan(
                 &chain,
                 direction,
                 from_rev.as_deref(),
@@ -3650,6 +3667,7 @@ async fn run_migration(
                 ctx.target,
                 &compile_opts,
             )?;
+            reclassify_plan_for_scs(&mut compiled_plan, &chain, direction, scs, &compile_opts)?;
             check_plan_guardrails(&compiled_plan, &compile_opts)?;
             return Ok(MigrationApplyResult {
                 direction,
@@ -3896,8 +3914,9 @@ async fn execute_under_lock(
             .with_read_only(options.read_only)
             .with_protected(options.protected)
             .with_allow_destructive(options.allow_destructive)
+            .with_allowed_destructive_steps(options.allow_destructive_steps.clone())
             .with_expected_plan_hash(options.plan_hash.clone());
-        let prog_plan = compile_plan(
+        let mut prog_plan = compile_plan(
             chain,
             direction,
             from_rev_now.as_deref(),
@@ -3905,6 +3924,8 @@ async fn execute_under_lock(
             ctx.target,
             &prog_compile_opts,
         )?;
+        let scs = ctx.conn.standard_conforming_strings();
+        reclassify_plan_for_scs(&mut prog_plan, chain, direction, scs, &prog_compile_opts)?;
         if prog_plan.plan_hash != prog.plan_hash {
             return Err(NetError::CoreError(Error::MigrationError(format!(
                 "Cannot resume revision '{}': compiled plan hash '{}' differs from recorded plan hash '{}'",
@@ -4031,8 +4052,9 @@ async fn execute_under_lock(
         .with_read_only(options.read_only)
         .with_protected(options.protected)
         .with_allow_destructive(options.allow_destructive)
+        .with_allowed_destructive_steps(options.allow_destructive_steps.clone())
         .with_expected_plan_hash(options.plan_hash.clone());
-    let compiled_plan = compile_plan(
+    let mut compiled_plan = compile_plan(
         chain,
         direction,
         from_rev.as_deref(),
@@ -4040,6 +4062,8 @@ async fn execute_under_lock(
         ctx.target,
         &compile_opts,
     )?;
+    let scs = ctx.conn.standard_conforming_strings();
+    reclassify_plan_for_scs(&mut compiled_plan, chain, direction, scs, &compile_opts)?;
 
     if let Some(ref prog) = in_progress
         && compiled_plan.plan_hash != prog.plan_hash
@@ -5169,6 +5193,7 @@ mod tests {
         progress_row: Arc<Mutex<Option<Vec<ResultValue>>>>,
         fail_next_matching: Arc<Mutex<VecDeque<(String, String)>>>,
         closed: Arc<AtomicBool>,
+        scs: bool,
     }
 
     impl MockScriptedConn {
@@ -5181,6 +5206,7 @@ mod tests {
                 progress_row: Arc::new(Mutex::new(None)),
                 fail_next_matching: Arc::new(Mutex::new(VecDeque::new())),
                 closed: Arc::new(AtomicBool::new(false)),
+                scs: true,
             }
         }
     }
@@ -5386,6 +5412,10 @@ mod tests {
 
         fn server_info(&self) -> crate::engine::ServerInfo {
             self.info.clone()
+        }
+
+        fn standard_conforming_strings(&self) -> bool {
+            self.scs
         }
 
         async fn close(&mut self) -> Result<()> {
@@ -7073,6 +7103,120 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn post_connect_scs_off_reclassifies_plan_and_blocks_protected_apply() {
+        let _exec_guard = MOCK_EXEC_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("voyager-mig-scs-mock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stmt = "SELECT 'a\\' || ' , ag_catalog.drop_graph($$zz_g$$, true) -- '";
+        let rev =
+            voyager_ogm::migrations::MigrationRevision::new("0001_scs_raw").with_upgrade(vec![
+                voyager_ogm::migrations::MigrationStep::Raw {
+                    dialect: Some("age".to_string()),
+                    statement: Some(stmt.to_string()),
+                    statements: Vec::new(),
+                    statements_by_dialect: std::collections::BTreeMap::new(),
+                    safety: None,
+                },
+            ]);
+        std::fs::write(
+            dir.join("0001_scs_raw.json"),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+        let chain = load_migrations_dir(&dir).unwrap();
+
+        let mut mock = MockScriptedConn::new("owner", "tok");
+        mock.scs = false;
+        let mut boxed: Box<dyn AsyncConnection> = Box::new(mock);
+        let exec_opts = ExecuteOptions::new();
+        let span = tracing::Span::none();
+        let opts = MigrationRunOptions {
+            migrations_dir: dir.clone(),
+            protected: true,
+            allow_destructive: false,
+            ..Default::default()
+        };
+
+        // 1. Offline compile (scs=on) says Caution, then post-connect scs=false re-classifies Destructive.
+        let compile_opts = CompileMigrationOptions::new()
+            .with_protected(true)
+            .with_allow_destructive(false);
+        let mut planned = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Age,
+            &compile_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            planned.revisions[0].steps[0].safety,
+            voyager_ogm::migrations::StepSafety::Caution
+        );
+        reclassify_plan_for_scs(
+            &mut planned,
+            &chain,
+            MigrationDirection::Upgrade,
+            boxed.standard_conforming_strings(),
+            &compile_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            planned.revisions[0].steps[0].safety,
+            voyager_ogm::migrations::StepSafety::Destructive
+        );
+
+        // 2. Pre-lock guardrails refuse protected apply under scs = false.
+        let err = check_pre_lock_guardrails_and_noop(
+            PreLockCheckTarget {
+                conn: &mut boxed,
+                target: EngineTarget::Age,
+                backend: BackendDialect::Age,
+                exec_opts: &exec_opts,
+                effective_graph: None,
+                effective_database: None,
+                run_span: &span,
+            },
+            &chain,
+            MigrationDirection::Upgrade,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked);
+
+        // 3. Per-step digest approval unlocks the scs = false raw step pre-lock.
+        let digest = voyager_ogm::migrations::step_statements_digest(
+            &planned.revisions[0].steps[0].statements,
+        );
+        let approved_opts = MigrationRunOptions {
+            allow_destructive_steps: vec![format!("0001_scs_raw:0:{digest}")],
+            ..opts
+        };
+        let outcome = check_pre_lock_guardrails_and_noop(
+            PreLockCheckTarget {
+                conn: &mut boxed,
+                target: EngineTarget::Age,
+                backend: BackendDialect::Age,
+                exec_opts: &exec_opts,
+                effective_graph: None,
+                effective_database: None,
+                run_span: &span,
+            },
+            &chain,
+            MigrationDirection::Upgrade,
+            &approved_opts,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

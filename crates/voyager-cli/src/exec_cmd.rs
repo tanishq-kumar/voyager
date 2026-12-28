@@ -1330,7 +1330,7 @@ struct CompiledPayload {
     destructive_clause: Option<String>,
 }
 
-fn json_to_literal(value: &Value) -> LiteralValue {
+pub(crate) fn json_to_literal(value: &Value) -> LiteralValue {
     if let Some(float) = json_float_sentinel(value) {
         return LiteralValue::Float64(float);
     }

@@ -23,9 +23,9 @@ use super::cypher::{
     procedure_is_known_read, procedure_is_mutating, skip_balanced_token_delimiters,
     statement_call_role, statement_calls_are_known_reads, unquote_backtick_ident,
 };
-use super::dialect::{MAX_GOVERNANCE_DEPTH, decode_cypher_unicode_escapes, lex_statement_tokens};
-use super::legacy::{
-    GovernanceSyntax, StatementMutationInfo, classify_statement_governance_for_syntax_with_params,
+use super::dialect::{
+    MAX_GOVERNANCE_DEPTH, collect_cypher_ignored_anomaly_spans, decode_cypher_unicode_escapes,
+    lex_statement_tokens,
 };
 use super::safety_net::{
     DESTRUCTIVE_CLAUSE_KEYWORDS, has_suspicious_dollar_adjacency, span_is_ignored,
@@ -33,7 +33,7 @@ use super::safety_net::{
 };
 use super::sql::{
     SQL_EXPRESSION_PREFIXES, SQL_MUTATION_KEYWORDS, SQL_RECOGNIZED_CLAUSE_KEYWORDS,
-    classify_tokens_mutations_with_params, sql_insert_on_conflict_do_update,
+    StatementMutationInfo, classify_tokens_mutations_with_params, sql_insert_on_conflict_do_update,
 };
 use super::{
     BoundParamSafety, CopyStreamingKind, GovernanceTarget, ParamSafetyLookup, StatementClass,
@@ -1111,7 +1111,7 @@ fn classify_cypher_statement(
     )
 }
 
-fn classify_cypher_statement_with_dialect(
+fn classify_cypher_statement_no_decode(
     statement: &str,
     dialect: DialectConfig,
     allowlist: ProcedureReadAllowlist,
@@ -1120,17 +1120,27 @@ fn classify_cypher_statement_with_dialect(
     let lexed = lex_with(statement, dialect, true);
     if lexed.saw_error {
         let (kind, offset) = lexed.error.unwrap_or((LexErrorKind::UnterminatedString, 0));
-        return lexical_error_verdict(kind, offset);
+        lexical_error_verdict(kind, offset)
+    } else {
+        classify_cypher_tokens(
+            &lexed.tokens,
+            statement,
+            dialect,
+            0,
+            false,
+            allowlist,
+            params,
+        )
     }
-    let mut verdict = classify_cypher_tokens(
-        &lexed.tokens,
-        statement,
-        dialect,
-        0,
-        false,
-        allowlist,
-        params,
-    );
+}
+
+fn classify_cypher_statement_with_dialect(
+    statement: &str,
+    dialect: DialectConfig,
+    allowlist: ProcedureReadAllowlist,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> StatementVerdict {
+    let mut verdict = classify_cypher_statement_no_decode(statement, dialect, allowlist, params);
     if !dialect.dollar_quotes
         && let Some(decoded) = decode_cypher_unicode_escapes(statement)
     {
@@ -3344,28 +3354,19 @@ fn classify_pg_segment(
     verdict
 }
 
-fn classify_sql_statement(
-    statement: &str,
-    target: GovernanceTarget,
-    params: Option<&dyn ParamSafetyLookup>,
-) -> StatementVerdict {
-    classify_sql_statement_with_age(
-        statement,
-        target,
-        matches!(
-            target,
-            GovernanceTarget::Age { .. } | GovernanceTarget::PostgresPgq { .. }
-        ),
-        params,
-    )
-}
-
-fn classify_sql_statement_with_age(
+fn classify_sql_statement_with_age_depth(
     statement: &str,
     target: GovernanceTarget,
     inspect_age: bool,
+    depth: usize,
     params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementVerdict {
+    if depth > MAX_GOVERNANCE_DEPTH {
+        return StatementVerdict::new(
+            StatementClass::Unknown,
+            VerdictReason::RecursionLimitExceeded,
+        );
+    }
     let (dialect, allow_casts) = match target {
         GovernanceTarget::PostgresPgq {
             standard_conforming_strings,
@@ -3400,9 +3401,9 @@ fn classify_sql_statement_with_age(
     let mut merged: Option<StatementVerdict> = None;
     for segment in segments {
         let verdict = if target == GovernanceTarget::DuckPgq {
-            classify_duckdb_segment(segment, statement, 0, &ignored_spans, params)
+            classify_duckdb_segment(segment, statement, depth, &ignored_spans, params)
         } else {
-            classify_pg_segment(segment, statement, ctx, 0)
+            classify_pg_segment(segment, statement, ctx, depth)
         };
         merged = Some(match merged {
             Some(current) => merge_sql_segment_verdicts(current, verdict),
@@ -4026,6 +4027,7 @@ fn classify_sql_generic(
     let mut age_body_destructive_clause: Option<&'static str> = None;
     let mut age_body_graph_write = false;
     let mut age_body_unknown = false;
+    let mut age_body_anomaly = false;
     let mut age_body_strictest: Option<StatementVerdict> = None;
     if dialect.dollar_quotes {
         let age_spans = if inspect_age {
@@ -4077,8 +4079,11 @@ fn classify_sql_generic(
                             age_body_graph_write = true;
                         }
                     }
-                    if !body_verdict.recognized && !body_verdict.contains_mutation {
-                        age_body_unknown = true;
+                    if !body_verdict.recognized {
+                        age_body_anomaly = true;
+                        if !body_verdict.contains_mutation {
+                            age_body_unknown = true;
+                        }
                     }
                     let body_rank = class_severity(body_verdict.class);
                     let replace_strictest = age_body_strictest.as_ref().is_none_or(|current| {
@@ -4097,13 +4102,18 @@ fn classify_sql_generic(
                 let body_end = tok.span.end as usize - tag;
                 if body_start <= body_end {
                     let body_raw = &src[body_start..body_end];
-                    let info = super::legacy::classify_statement_mutations(body_raw);
-                    if info.contains_destructive_mutation {
+                    let body_verdict = classify_statement_verdict_depth(
+                        body_raw,
+                        GovernanceTarget::Unknown,
+                        depth + 1,
+                        params,
+                    );
+                    if body_verdict.contains_destructive {
                         verdict.contains_destructive = true;
                         verdict.contains_mutation = true;
                         verdict
                             .destructive_clause
-                            .get_or_insert(info.destructive_clause.unwrap_or("DELETE"));
+                            .get_or_insert(body_verdict.destructive_clause.unwrap_or("DELETE"));
                     }
                 }
             }
@@ -4165,7 +4175,8 @@ fn classify_sql_generic(
                 verdict.reason = destructive_reason_for(clause, tokens, src, true);
             }
         }
-        verdict.recognized = inner_recognized && !leading_is("UPDATE") && !leading_is("MERGE");
+        verdict.recognized =
+            inner_recognized && !age_body_anomaly && !leading_is("UPDATE") && !leading_is("MERGE");
         if leading_is("UPDATE") || leading_is("MERGE") {
             verdict.recognized = false;
         }
@@ -4469,6 +4480,21 @@ pub(crate) fn classify_statement_verdict_with_params(
     target: GovernanceTarget,
     params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementVerdict {
+    classify_statement_verdict_depth(statement, target, 0, params)
+}
+
+fn classify_statement_verdict_depth(
+    statement: &str,
+    target: GovernanceTarget,
+    depth: usize,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> StatementVerdict {
+    if depth > MAX_GOVERNANCE_DEPTH {
+        return StatementVerdict::new(
+            StatementClass::Unknown,
+            VerdictReason::RecursionLimitExceeded,
+        );
+    }
     let mut verdict = match target {
         GovernanceTarget::CypherNeo4j
         | GovernanceTarget::CypherMemgraph
@@ -4477,7 +4503,9 @@ pub(crate) fn classify_statement_verdict_with_params(
         | GovernanceTarget::IsoGql => classify_cypher_statement(statement, target, params),
         GovernanceTarget::PostgresPgq { .. }
         | GovernanceTarget::Age { .. }
-        | GovernanceTarget::DuckPgq => classify_sql_statement(statement, target, params),
+        | GovernanceTarget::DuckPgq => {
+            classify_sql_statement_with_age_depth(statement, target, true, depth, params)
+        }
         GovernanceTarget::CypherBoltAmbiguous => {
             let mut primary =
                 classify_cypher_statement(statement, GovernanceTarget::CypherNeo4j, params);
@@ -4490,26 +4518,74 @@ pub(crate) fn classify_statement_verdict_with_params(
             let skipped_spans = sql_with_skipped_spans(statement);
             let sql_source = mask_spans(statement, &backtick_spans);
             let secondary_source = mask_spans(statement, &skipped_spans);
-            let mut legacy_spans = backtick_spans;
-            legacy_spans.extend_from_slice(&skipped_spans);
-            let legacy_source = mask_spans(statement, &legacy_spans);
-            let sql = classify_sql_statement_with_age(
-                sql_source.as_deref().unwrap_or(statement),
+            let sql_raw = sql_source.as_deref().unwrap_or(statement);
+            let mut sql = classify_sql_statement_with_age_depth(
+                sql_raw,
                 GovernanceTarget::PostgresPgq {
                     standard_conforming_strings: true,
                 },
                 true,
+                depth,
                 params,
             );
             let secondary = secondary_source.as_deref().unwrap_or(statement);
             let cypher =
                 classify_cypher_statement(secondary, GovernanceTarget::CypherNeo4j, params);
-            let legacy = classify_statement_governance_for_syntax_with_params(
-                legacy_source.as_deref().unwrap_or(statement),
-                GovernanceSyntax::Unknown,
-                params,
-            );
-            let mut merged = merge_dual_readings(&sql, &cypher, &legacy);
+            let sql_lex = lex_statement_tokens(sql_raw, DialectConfig::SQL_POSTGRES, true);
+            if !sql.recognized
+                && !sql_lex.saw_error
+                && !sql_lex.saw_nested_block_comment
+                && !sql_lex.saw_unterminated_block_comment
+                && cypher.recognized
+                && super::dialect::contains_cypher_only_whitespace(sql_raw)
+            {
+                let cypher_lex = lex_statement_tokens(sql_raw, DialectConfig::CYPHER_NEO4J, true);
+                let cypher_ignored = if cypher_lex.saw_error {
+                    Vec::new()
+                } else {
+                    collect_cypher_ignored_anomaly_spans(&cypher_lex, sql_raw)
+                };
+                let sql_dual_cfg = super::dialect::sql_postgres_with_cypher_whitespace();
+                let sql_dual_lex = lex_statement_tokens(sql_raw, sql_dual_cfg, true);
+                if !sql_dual_lex.saw_error
+                    && !sql_dual_lex.saw_nested_block_comment
+                    && !sql_dual_lex.saw_unterminated_block_comment
+                {
+                    let sql_dual_ctx = SqlClassContext {
+                        target: GovernanceTarget::PostgresPgq {
+                            standard_conforming_strings: true,
+                        },
+                        dialect: sql_dual_cfg,
+                        allow_casts: true,
+                        inspect_age: true,
+                        ignored_spans: &cypher_ignored,
+                        params,
+                    };
+                    let mut sql_dual_merged: Option<StatementVerdict> = None;
+                    for segment in sql_top_level_segments(&sql_dual_lex.tokens) {
+                        let v = classify_pg_segment(segment, sql_raw, sql_dual_ctx, depth);
+                        sql_dual_merged = Some(match sql_dual_merged {
+                            Some(cur) => merge_sql_segment_verdicts(cur, v),
+                            None => v,
+                        });
+                    }
+                    if let Some(sql_dual) = sql_dual_merged {
+                        apply_flag_only_secondary(&mut sql, &sql_dual);
+                        if sql_dual.recognized {
+                            sql.recognized = true;
+                            if sql.class == StatementClass::Unknown {
+                                sql.class = sql_dual.class;
+                                sql.decision_class = sql_dual.decision_class;
+                                sql.reason = sql_dual.reason;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut merged = merge_dual_readings(&sql, &cypher);
+            if sql_lex.saw_nested_block_comment || sql_lex.saw_unterminated_block_comment {
+                merged.recognized = false;
+            }
             apply_unknown_backtick_catalog_scan(&mut merged, statement, secondary);
             let falkor = classify_falkor_flag_reading(secondary, params);
             apply_flag_only_secondary(&mut merged, &falkor);
@@ -4541,25 +4617,12 @@ pub(crate) fn classify_statement_verdict_with_params(
     verdict
 }
 
-fn merge_dual_readings(
-    sql: &StatementVerdict,
-    cypher: &StatementVerdict,
-    legacy: &StatementMutationInfo,
-) -> StatementVerdict {
-    let contains_mutation =
-        sql.contains_mutation || cypher.contains_mutation || legacy.contains_mutation;
-    let contains_destructive = sql.contains_destructive
-        || cypher.contains_destructive
-        || legacy.contains_destructive_mutation;
+fn merge_dual_readings(sql: &StatementVerdict, cypher: &StatementVerdict) -> StatementVerdict {
+    let contains_mutation = sql.contains_mutation || cypher.contains_mutation;
+    let contains_destructive = sql.contains_destructive || cypher.contains_destructive;
     let recognized = sql.recognized && cypher.recognized;
-    let mutation_clause = sql
-        .mutation_clause
-        .or(cypher.mutation_clause)
-        .or(legacy.mutation_clause);
-    let destructive_clause = sql
-        .destructive_clause
-        .or(cypher.destructive_clause)
-        .or(legacy.destructive_clause);
+    let mutation_clause = sql.mutation_clause.or(cypher.mutation_clause);
+    let destructive_clause = sql.destructive_clause.or(cypher.destructive_clause);
     let (class, reason) = if class_severity(cypher.class) > class_severity(sql.class) {
         (cypher.class, cypher.reason.clone())
     } else {
@@ -4586,3 +4649,487 @@ fn merge_dual_readings(
         sql.metadata_unknown_destructive || cypher.metadata_unknown_destructive;
     verdict
 }
+
+#[cfg(feature = "migrations")]
+mod raw_migration {
+    use super::*;
+
+    fn raw_migration_cypher_config(target: GovernanceTarget) -> Option<DialectConfig> {
+        match target {
+            GovernanceTarget::CypherNeo4j | GovernanceTarget::CypherBoltAmbiguous => {
+                Some(DialectConfig::CYPHER_NEO4J)
+            }
+            GovernanceTarget::CypherMemgraph => Some(DialectConfig::CYPHER_MEMGRAPH),
+            GovernanceTarget::CypherFalkorDb => Some(DialectConfig::CYPHER_FALKORDB),
+            GovernanceTarget::CypherRelate => Some(DialectConfig::CYPHER_RELATE),
+            GovernanceTarget::IsoGql => Some(DialectConfig::ISO_GQL),
+            _ => None,
+        }
+    }
+
+    fn raw_migration_sql_config(target: GovernanceTarget) -> Option<DialectConfig> {
+        match target {
+            GovernanceTarget::PostgresPgq {
+                standard_conforming_strings,
+            } => Some(DialectConfig::sql_postgres(standard_conforming_strings)),
+            GovernanceTarget::Age {
+                standard_conforming_strings,
+            } => Some(DialectConfig::sql_postgres_age(standard_conforming_strings)),
+            GovernanceTarget::DuckPgq => Some(DialectConfig::SQL_DUCKDB),
+            GovernanceTarget::Unknown => Some(DialectConfig::SQL_POSTGRES),
+            _ => None,
+        }
+    }
+
+    fn unquote_plain_cypher_string(raw: &str) -> Option<String> {
+        let quote = raw.chars().next()?;
+        if (quote != '\'' && quote != '"') || !raw.ends_with(quote) || raw.len() < 2 {
+            return None;
+        }
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => out.push('\x08'),
+                    Some('f') => out.push('\x0c'),
+                    Some('\\') => out.push('\\'),
+                    Some('\'') => out.push('\''),
+                    Some('"') => out.push('"'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        let decoded = char::from_u32(code)?;
+                        out.push(decoded);
+                    }
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => return None,
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Some(out)
+    }
+
+    fn apoc_iterate_third_arg_is_plain_literal(tokens: &[Token], src: &str) -> bool {
+        let mut brace = 0usize;
+        let mut bracket = 0usize;
+        let mut paren = 0usize;
+        for (idx, tok) in tokens.iter().enumerate() {
+            match tok.kind {
+                TokenKind::LBrace => brace += 1,
+                TokenKind::RBrace => {
+                    if brace == 0 {
+                        return false;
+                    }
+                    brace -= 1;
+                }
+                TokenKind::LBracket => bracket += 1,
+                TokenKind::RBracket => {
+                    if bracket == 0 {
+                        return false;
+                    }
+                    bracket -= 1;
+                }
+                TokenKind::LParen => paren += 1,
+                TokenKind::RParen => {
+                    if paren == 0 {
+                        return false;
+                    }
+                    paren -= 1;
+                }
+                TokenKind::StringLit
+                | TokenKind::IntLit
+                | TokenKind::FloatLit
+                | TokenKind::Comma
+                | TokenKind::Colon => {}
+                TokenKind::Ident => {
+                    // Inside a config map `{batchSize: 100}`, allow key names followed by `:`
+                    // and boolean literals after `:`, rejecting variables/function calls/expressions.
+                    let is_map_key = brace > 0
+                        && tokens
+                            .get(idx + 1)
+                            .is_some_and(|t| t.kind == TokenKind::Colon);
+                    let is_after_colon = brace > 0
+                        && idx > 0
+                        && tokens
+                            .get(idx - 1)
+                            .is_some_and(|t| t.kind == TokenKind::Colon);
+                    let text_lower = tok.text(src).to_ascii_lowercase();
+                    let is_bool = is_after_colon && matches!(text_lower.as_str(), "true" | "false");
+                    if !is_map_key && !is_bool {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        brace == 0 && bracket == 0 && paren == 0
+    }
+
+    fn cypher_tokens_apoc_iterate_spans_if_a5_safe(
+        tokens: &[Token],
+        src: &str,
+        target: GovernanceTarget,
+        depth: usize,
+    ) -> Option<Vec<Span>> {
+        if depth >= MAX_GOVERNANCE_DEPTH {
+            return None;
+        }
+        let mut spans = Vec::new();
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            if tok.kind != TokenKind::Ident || !tok.text(src).eq_ignore_ascii_case("CALL") {
+                idx += 1;
+                continue;
+            }
+            match statement_call_role(tokens, idx, src, false) {
+                StatementCallRole::Identifier => {
+                    idx += 1;
+                }
+                StatementCallRole::Ambiguous => return None,
+                StatementCallRole::Subquery { .. } => {
+                    idx += 1;
+                }
+                StatementCallRole::Procedure { procedure, after } => {
+                    let lower = procedure.to_ascii_lowercase();
+                    if lower == "apoc.periodic.iterate" {
+                        if tokens.get(after).map(|t| t.kind) != Some(TokenKind::LParen) {
+                            return None;
+                        }
+                        let after_paren = skip_balanced_token_delimiters(
+                            tokens,
+                            after,
+                            TokenKind::LParen,
+                            TokenKind::RParen,
+                        )?;
+                        let args_tokens = &tokens[after + 1..after_paren - 1];
+                        let args = split_top_level_tokens(args_tokens, TokenKind::Comma);
+                        if args.len() < 2 || args.len() > 3 {
+                            return None;
+                        }
+                        for query_arg in [&args[0], &args[1]] {
+                            if query_arg.len() != 1 || query_arg[0].kind != TokenKind::StringLit {
+                                return None;
+                            }
+                            let raw = query_arg[0].text(src);
+                            let body = unquote_plain_cypher_string(raw)?;
+                            if raw_cypher_string_body_destructive(&body, target, depth + 1) {
+                                return None;
+                            }
+                        }
+                        if args.len() == 3 && !apoc_iterate_third_arg_is_plain_literal(args[2], src)
+                        {
+                            return None;
+                        }
+                        let call_start = tokens.get(idx + 1)?.span.start;
+                        let call_end = tokens.get(after_paren - 1)?.span.end;
+                        spans.push(Span {
+                            start: call_start,
+                            end: call_end,
+                        });
+                        idx = after_paren;
+                    } else if procedure_is_destructive(None, &procedure)
+                        || lower.starts_with("apoc.cypher.")
+                        || lower.starts_with("apoc.periodic.")
+                        || lower.starts_with("apoc.trigger.")
+                    {
+                        return None;
+                    } else {
+                        idx = after.max(idx + 1);
+                    }
+                }
+            }
+        }
+        (!spans.is_empty()).then_some(spans)
+    }
+
+    fn apoc_iterate_rest_is_read(
+        statement: &str,
+        spans: &[Span],
+        dialect: DialectConfig,
+        target: GovernanceTarget,
+    ) -> bool {
+        let mut rewritten = statement.to_string();
+        for span in spans.iter().rev() {
+            let start = span.start as usize;
+            let end = span.end as usize;
+            if start > end || end > rewritten.len() {
+                return false;
+            }
+            rewritten.replace_range(start..end, "db.labels()");
+        }
+        let allowlist = ProcedureReadAllowlist::for_cypher_target(matches!(
+            target,
+            GovernanceTarget::CypherFalkorDb
+        ));
+        let rest_verdict =
+            classify_cypher_statement_no_decode(&rewritten, dialect, allowlist, None);
+        rest_verdict.lexical_error.is_none()
+            && !matches!(rest_verdict.reason, VerdictReason::LexicalAnomaly(_))
+            && rest_verdict.class == StatementClass::Read
+            && rest_verdict.decision_class == StatementClass::Read
+            && !rest_verdict.contains_mutation
+            && !rest_verdict.contains_destructive
+            && !rest_verdict.contains_schema
+            && !cypher_has_non_read_apoc_call(&rewritten, target)
+    }
+
+    fn raw_cypher_string_body_destructive(
+        body: &str,
+        target: GovernanceTarget,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_GOVERNANCE_DEPTH {
+            return true;
+        }
+        let Some(dialect) = raw_migration_cypher_config(target) else {
+            return true;
+        };
+        let lexed = lex_with(body, dialect, true);
+        if lexed.saw_error {
+            return true;
+        }
+        for sub in split_top_level_tokens(&lexed.tokens, TokenKind::Semicolon) {
+            if sub.is_empty() {
+                continue;
+            }
+            let start = sub.first().map(|t| t.span.start as usize).unwrap_or(0);
+            let end = sub
+                .last()
+                .map(|t| t.span.end as usize)
+                .unwrap_or(body.len());
+            let piece = body.get(start..end).unwrap_or(body);
+            if classify_raw_migration_statement_depth(piece, target, depth) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apoc_periodic_iterate_is_a5_safe(
+        statement: &str,
+        target: GovernanceTarget,
+        depth: usize,
+        check_decoded: bool,
+    ) -> bool {
+        let Some(dialect) = raw_migration_cypher_config(target) else {
+            return false;
+        };
+        let lexed = lex_with(statement, dialect, true);
+        if lexed.saw_error {
+            return false;
+        }
+        let Some(spans) =
+            cypher_tokens_apoc_iterate_spans_if_a5_safe(&lexed.tokens, statement, target, depth)
+        else {
+            return false;
+        };
+        if !apoc_iterate_rest_is_read(statement, &spans, dialect, target) {
+            return false;
+        }
+        if check_decoded && let Some(decoded) = decode_cypher_unicode_escapes(statement) {
+            let decoded_lex = lex_with(&decoded, dialect, true);
+            if decoded_lex.saw_error {
+                return false;
+            }
+            let Some(decoded_spans) = cypher_tokens_apoc_iterate_spans_if_a5_safe(
+                &decoded_lex.tokens,
+                &decoded,
+                target,
+                depth,
+            ) else {
+                return false;
+            };
+            if !apoc_iterate_rest_is_read(&decoded, &decoded_spans, dialect, target) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cypher_has_non_read_apoc_call(statement: &str, target: GovernanceTarget) -> bool {
+        let Some(dialect) = raw_migration_cypher_config(target) else {
+            return false;
+        };
+        let check_tokens = |tokens: &[Token], src: &str| {
+            for (idx, tok) in tokens.iter().enumerate() {
+                if tok.kind == TokenKind::Ident
+                    && tok.text(src).eq_ignore_ascii_case("CALL")
+                    && let StatementCallRole::Procedure { procedure, .. } =
+                        statement_call_role(tokens, idx, src, false)
+                {
+                    let lower = procedure.to_ascii_lowercase();
+                    if lower.starts_with("apoc.cypher.")
+                        || (lower.starts_with("apoc.periodic.") && lower != "apoc.periodic.iterate")
+                        || lower.starts_with("apoc.trigger.")
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let lexed = lex_with(statement, dialect, true);
+        if !lexed.saw_error && check_tokens(&lexed.tokens, statement) {
+            return true;
+        }
+        if let Some(decoded) = decode_cypher_unicode_escapes(statement) {
+            let decoded_lex = lex_with(&decoded, dialect, true);
+            if !decoded_lex.saw_error && check_tokens(&decoded_lex.tokens, &decoded) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn sql_segment_has_dynamic_block(statement: &str, target: GovernanceTarget) -> bool {
+        let Some(dialect) = raw_migration_sql_config(target) else {
+            return false;
+        };
+        let lexed = lex_with(statement, dialect, true);
+        if lexed.saw_error {
+            return true;
+        }
+        for segment in sql_top_level_segments(&lexed.tokens) {
+            let prefix = unwrap_sql_explain(segment, statement);
+            if prefix.malformed_options {
+                return true;
+            }
+            if let Some(head) = first_word(prefix.unwrapped, statement)
+                && (head.eq_ignore_ascii_case("DO") || head.eq_ignore_ascii_case("EXECUTE"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn sql_segment_has_update_set_erasure(statement: &str, target: GovernanceTarget) -> bool {
+        let Some(dialect) = raw_migration_sql_config(target) else {
+            return false;
+        };
+        let lexed = lex_with(statement, dialect, true);
+        if lexed.saw_error {
+            return true;
+        }
+        let allow_casts = target != GovernanceTarget::DuckPgq;
+        sql_top_level_segments(&lexed.tokens)
+            .into_iter()
+            .any(|segment| {
+                let prefix = unwrap_sql_explain(segment, statement);
+                !prefix.malformed_options
+                    && sql_update_statement_destructive(
+                        prefix.unwrapped,
+                        statement,
+                        allow_casts,
+                        true,
+                        None,
+                    )
+            })
+    }
+
+    /// Classifies a single-decoded Cypher raw migration string without re-decoding `\uXXXX`.
+    pub(crate) fn classify_decoded_cypher_migration_statement(
+        decoded: &str,
+        target: GovernanceTarget,
+    ) -> bool {
+        let Some(dialect) = raw_migration_cypher_config(target) else {
+            return false;
+        };
+        let allowlist = ProcedureReadAllowlist::for_cypher_target(matches!(
+            target,
+            GovernanceTarget::CypherFalkorDb
+        ));
+        let verdict = classify_cypher_statement_no_decode(decoded, dialect, allowlist, None);
+        if verdict.lexical_error.is_some()
+            || matches!(verdict.reason, VerdictReason::LexicalAnomaly(_))
+        {
+            return true;
+        }
+        if verdict.contains_destructive {
+            if matches!(
+                &verdict.reason,
+                VerdictReason::DestructiveProcedure(name) if name.eq_ignore_ascii_case("apoc.periodic.iterate")
+            ) && apoc_periodic_iterate_is_a5_safe(decoded, target, 0, false)
+            {
+                return false;
+            }
+            return true;
+        }
+        cypher_has_non_read_apoc_call(decoded, target)
+    }
+
+    /// Classifies a raw migration statement under `target` (with Addendum A5 exceptions).
+    ///
+    /// Returns `true` when the statement must be marked `StepSafety::Destructive`.
+    pub(crate) fn classify_raw_migration_statement(
+        statement: &str,
+        target: GovernanceTarget,
+    ) -> bool {
+        classify_raw_migration_statement_depth(statement, target, 0)
+    }
+
+    fn classify_raw_migration_statement_depth(
+        statement: &str,
+        target: GovernanceTarget,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_GOVERNANCE_DEPTH {
+            return true;
+        }
+        let verdict = classify_statement_verdict(statement, target);
+        if verdict.lexical_error.is_some() {
+            return true;
+        }
+        if matches!(verdict.reason, VerdictReason::LexicalAnomaly(_)) {
+            if let Some(dialect) = raw_migration_cypher_config(target)
+                && let Some(decoded) = decode_cypher_unicode_escapes(statement)
+            {
+                let decoded_lex = lex_with(&decoded, dialect, true);
+                if !decoded_lex.saw_error {
+                    return classify_decoded_cypher_migration_statement(&decoded, target);
+                }
+            }
+            return true;
+        }
+        if verdict.contains_destructive {
+            if matches!(
+                &verdict.reason,
+                VerdictReason::DestructiveProcedure(name) if name.eq_ignore_ascii_case("apoc.periodic.iterate")
+            ) && raw_migration_cypher_config(target).is_some()
+                && apoc_periodic_iterate_is_a5_safe(statement, target, depth, true)
+            {
+                return false;
+            }
+            return true;
+        }
+        if matches!(
+            verdict.reason,
+            VerdictReason::DynamicExecutionBlock("DO" | "EXECUTE")
+        ) || verdict.read_only_disallowed == Some("DO")
+            || sql_segment_has_dynamic_block(statement, target)
+            || sql_segment_has_update_set_erasure(statement, target)
+        {
+            return true;
+        }
+        if cypher_has_non_read_apoc_call(statement, target) {
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) use raw_migration::{
+    classify_decoded_cypher_migration_statement, classify_raw_migration_statement,
+};

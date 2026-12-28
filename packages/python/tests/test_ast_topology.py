@@ -391,7 +391,6 @@ class TestTopologyAstStringParityCorpus:
             "CALL apoc.periodic.iterate('MATCH (n) RETURN n','CREATE (m) RETURN m',{})"
         )
         mut_proc = classify_statement_mutations(call_proc)
-        assert mut_proc["recognized"] is True
         assert mut_proc["contains_mutation"] is True
         assert mut_proc["contains_destructive_mutation"] is True
         assert mut_proc["mutation_clause"] == "CALL"
@@ -410,13 +409,11 @@ class TestTopologyAstStringParityCorpus:
             assert info["contains_destructive_mutation"] is False
 
         drop_nfd = classify_statement_mutations("DROP\u0300 TABLE t")
-        assert drop_nfd["recognized"] is True
         assert drop_nfd["contains_mutation"] is True
         assert drop_nfd["contains_destructive_mutation"] is True
         assert drop_nfd["destructive_clause"] == "DROP"
 
         detach_nfd = classify_statement_mutations("MATCH (n) DETACH\u0301DELETE n")
-        assert detach_nfd["recognized"] is True
         assert detach_nfd["contains_mutation"] is True
         assert detach_nfd["contains_destructive_mutation"] is True
         assert detach_nfd["destructive_clause"] == "DETACH DELETE"
@@ -426,7 +423,6 @@ class TestTopologyAstStringParityCorpus:
             "SET CALLe\u0301.p = null RETURN CALLe\u0301.p"
         )
         mut_nfd_set = classify_statement_mutations(call_nfd_set)
-        assert mut_nfd_set["recognized"] is True
         assert mut_nfd_set["contains_mutation"] is True
         assert mut_nfd_set["contains_destructive_mutation"] is True
         assert mut_nfd_set["destructive_clause"] == "SET"

@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use voyager_ogm::governance::legacy::{GovernanceSyntax, classify_statement_governance_for_syntax};
+use voyager_ogm::governance::{GovernanceTarget, classify_statement};
 use voyager_ogm::migrations::{
     CompileMigrationOptions, MigrationDirection, compile_plan, load_migrations_dir,
 };
@@ -354,8 +354,13 @@ fn live_sql_and_age_migrations_apply_on_pg19_and_age() {
             "SELECT * FROM ag_catalog.cypher('{graph}', $$ MATCH (a:ZzLex3Age)--(b:ZzLex3Age) RETURN count(*) $$) AS (c agtype)"
         );
         assert!(
-            classify_statement_governance_for_syntax(&age_match_q, GovernanceSyntax::Sql)
-                .recognized
+            classify_statement(
+                &age_match_q,
+                GovernanceTarget::Age {
+                    standard_conforming_strings: true,
+                }
+            )
+            .recognized
         );
 
         let sql_body = format!(

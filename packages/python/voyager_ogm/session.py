@@ -2820,8 +2820,6 @@ class _SessionBase:
         if not self._protected or self._allow_destructive:
             return
 
-        from voyager_ogm.bridges._governance import classify_bulk_statement
-
         statements: list[str] = []
         leading = getattr(plan, "statement", "") or ""
         if leading:
@@ -2837,32 +2835,49 @@ class _SessionBase:
                 context={"layer": "client", "operation": "bulk execution"},
             )
 
+        plan_dialect = getattr(plan, "dialect", None)
+        target, server_enforced_ro, scs, engine = self._governance_context(
+            compiled_dialect=plan_dialect if isinstance(plan_dialect, str) else None,
+            is_compiled_or_query=True,
+        )
         plan_mutation = getattr(plan, "contains_mutation", None)
         plan_destructive = getattr(plan, "contains_destructive_mutation", None)
         for index, statement in enumerate(statements):
-            has_destructive: bool
-            recognized: bool
             if index == 0 and plan_mutation is not None:
-                has_destructive = bool(plan_destructive)
-                recognized = True
+                stmt_mutation = bool(plan_mutation)
+                stmt_destructive = bool(plan_destructive)
             else:
-                info = classify_bulk_statement(statement)
-                has_destructive = bool(info.get("contains_destructive_mutation"))
-                recognized = bool(info.get("recognized"))
-            if has_destructive:
-                self._check_destructive_operation("bulk execution")
-            if not recognized:
-                raise VoyagerError(
-                    "Cannot determine whether bulk statement "
-                    f"{statement!r} is destructive on a protected session; "
-                    "pass allow_destructive=True to permit it",
-                    code="DESTRUCTIVE_OPERATION_BLOCKED",
-                    context={
-                        "layer": "client",
-                        "operation": "bulk execution",
-                        "statement": statement,
-                    },
+                stmt_mutation = True
+                stmt_destructive = False
+            try:
+                enforce_compiled_session_policy(
+                    statement,
+                    {},
+                    target=target,
+                    contains_mutation=stmt_mutation,
+                    contains_destructive_mutation=stmt_destructive,
+                    read_only=self._read_only,
+                    protected=self._protected,
+                    allow_destructive=self._allow_destructive,
+                    server_enforced_ro=server_enforced_ro,
+                    standard_conforming_strings=scs,
+                    engine=engine,
                 )
+            except VoyagerError as exc:
+                if getattr(exc, "code", None) == "DESTRUCTIVE_OPERATION_BLOCKED":
+                    exc_ctx = getattr(exc, "context", None)
+                    if isinstance(exc_ctx, dict) and exc_ctx.get("clause") == "destructive clause":
+                        raise VoyagerError(
+                            str(exc),
+                            code="DESTRUCTIVE_OPERATION_BLOCKED",
+                            context={
+                                "layer": "client",
+                                "operation": "bulk execution",
+                                "statement": statement,
+                            },
+                        ) from exc
+                    self._check_destructive_operation("bulk execution")
+                raise
 
     @property
     def bridge(self) -> Any:

@@ -15,8 +15,9 @@ use voyager_drivers::{DatabaseProtocol, NetError, ParsedUri};
 use voyager_ogm::config::{ConfigLoadOptions, ResolvedVoyagerConfig, execute_schema_command};
 use voyager_ogm::migrations::{
     CompileMigrationOptions, DriftReport, LintReport, LintSeverity, MigrationDirection,
-    MigrationPlan, check_plan_guardrails, compile_plan, lint_migrations_with_sum,
-    load_migrations_dir, resolve_sum_path, verify_voyager_sum_at_if_present, write_voyager_sum_at,
+    MigrationPlan, StepSafety, check_plan_guardrails, compile_plan, lint_migrations_with_sum,
+    load_migrations_dir, resolve_sum_path, step_statements_digest,
+    verify_voyager_sum_at_if_present, write_voyager_sum_at,
 };
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::schema_ir::SchemaDocument;
@@ -175,6 +176,14 @@ pub(crate) enum MigrateCommands {
         #[arg(long, overrides_with = "allow_destructive")]
         no_allow_destructive: bool,
 
+        /// Approve specific destructive steps as `<rev>:<idx>:<digest12>` (from `migrate plan`)
+        #[arg(
+            long = "allow-destructive-steps",
+            value_delimiter = ',',
+            value_name = "REV:IDX:DIGEST"
+        )]
+        allow_destructive_steps: Vec<String>,
+
         /// Skip engine-unsupported statements with warnings
         #[arg(long, overrides_with = "no_allow_unsupported")]
         allow_unsupported: bool,
@@ -248,6 +257,14 @@ pub(crate) enum MigrateCommands {
         /// Override profile `allow_destructive = true`
         #[arg(long, overrides_with = "allow_destructive")]
         no_allow_destructive: bool,
+
+        /// Approve specific destructive steps as `<rev>:<idx>:<digest12>` (from `migrate plan`)
+        #[arg(
+            long = "allow-destructive-steps",
+            value_delimiter = ',',
+            value_name = "REV:IDX:DIGEST"
+        )]
+        allow_destructive_steps: Vec<String>,
 
         /// Skip engine-unsupported statements with warnings
         #[arg(long, overrides_with = "no_allow_unsupported")]
@@ -1011,6 +1028,7 @@ pub(crate) async fn run_migrate(
             no_protected,
             allow_destructive,
             no_allow_destructive,
+            allow_destructive_steps,
             allow_unsupported,
             no_allow_unsupported,
             lock_ttl,
@@ -1054,6 +1072,7 @@ pub(crate) async fn run_migrate(
                 .with_read_only(cfg.effective.read_only)
                 .with_protected(cfg.effective.protected)
                 .with_allow_destructive(cfg.effective.allow_destructive)
+                .with_allow_destructive_steps(allow_destructive_steps)
                 .with_allow_unsupported(cfg.effective.allow_unsupported)
                 .with_graph_name(cfg.effective.graph_name.clone())
                 .with_database(cfg.effective.database.clone())
@@ -1090,6 +1109,7 @@ pub(crate) async fn run_migrate(
             no_protected,
             allow_destructive,
             no_allow_destructive,
+            allow_destructive_steps,
             allow_unsupported,
             no_allow_unsupported,
             lock_ttl,
@@ -1131,6 +1151,7 @@ pub(crate) async fn run_migrate(
                 .with_read_only(cfg.effective.read_only)
                 .with_protected(cfg.effective.protected)
                 .with_allow_destructive(cfg.effective.allow_destructive)
+                .with_allow_destructive_steps(allow_destructive_steps)
                 .with_allow_unsupported(cfg.effective.allow_unsupported)
                 .with_graph_name(cfg.effective.graph_name.clone())
                 .with_database(cfg.effective.database.clone())
@@ -1631,6 +1652,14 @@ fn render_plan_text(plan: &MigrationPlan) -> String {
                 "    step {} [{}]: {}",
                 step.step_index, step.safety, step.description
             );
+            if step.safety == StepSafety::Destructive {
+                let digest = step_statements_digest(&step.statements);
+                let _ = writeln!(
+                    out,
+                    "      approval: {}:{}:{}",
+                    rev.id, step.step_index, digest
+                );
+            }
             for stmt in &step.statements {
                 let _ = writeln!(out, "      {stmt}");
             }

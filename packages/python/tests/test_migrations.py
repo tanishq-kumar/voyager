@@ -711,6 +711,36 @@ def test_plan_protected_blocks_comment_boundary_escapes(tmp_path: Path) -> None:
 
 
 def test_plan_keeps_single_decode_for_comment_boundary_text(tmp_path: Path) -> None:
+    # A valid block comment with \u005c followed by u002f decodes only once
+    # (the escape after * stays literal comment text instead of closing */).
+    safe_dir = tmp_path / "single_decode_comment"
+    safe_dir.mkdir()
+    (safe_dir / "0001_init.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_init",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "dialect": "cypher",
+                        "statement": r"MATCH (n:ZzMigBoundary) /* x \u002a\u005cu002f DETACH DELETE n */ RETURN n",
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    safe_plan = plan_migrations_offline(safe_dir, "neo4j_community", protected=True)
+    safe_step = safe_plan["revisions"][0]["steps"][0]
+    safe_safety = safe_step["safety"]
+    assert (
+        safe_safety["classification"] if isinstance(safe_safety, dict) else safe_safety
+    ) == "caution"
+
+    # Single-decoding \u005cu0044ELETE yields \u0044ELETE (no second decode to DELETE).
     mig_dir = tmp_path / "single_decode"
     mig_dir.mkdir()
     (mig_dir / "0001_init.json").write_text(
@@ -1030,3 +1060,209 @@ def test_engine_target_canonical_and_alias_names(tmp_path: Path) -> None:
     assert duck_alias["engine_target"] == "duck_pgq"
     assert duck_canonical["plan_hash"] == duck_alias["plan_hash"]
     assert duck_canonical["revisions"][0]["steps"][0]["statements"] == ["SELECT 2;"]
+
+
+def test_runner_inherits_source_guardrails_and_refuses_loosening(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from voyager_ogm import MockBridge, Session
+    from voyager_ogm.errors import ReadOnlyViolation
+
+    _write_sample_chain(tmp_path)
+
+    ro_sess = Session(MockBridge(), read_only=True)
+    ro_sess._native_client = SimpleNamespace(uri="bolt://127.0.0.1:7687", close=lambda: None)  # type: ignore[attr-defined]
+    try:
+        ro_runner = MigrationRunner(ro_sess, tmp_path)
+        assert ro_runner._read_only is True
+        with pytest.raises(ReadOnlyViolation):
+            MigrationRunner(ro_sess, tmp_path, read_only=False)
+        for dry_run in (False, True):
+            with pytest.raises(ReadOnlyViolation):
+                ro_runner.upgrade(dry_run=dry_run, read_only=False)
+            with pytest.raises(ReadOnlyViolation):
+                ro_runner.downgrade(dry_run=dry_run, read_only=False)
+        with pytest.raises(ReadOnlyViolation):
+            ro_runner.upgrade(dry_run=False)
+    finally:
+        ro_sess.close()
+
+    prot_sess = Session(MockBridge(), protected=True)
+    prot_sess._native_client = SimpleNamespace(uri="bolt://127.0.0.1:7687", close=lambda: None)  # type: ignore[attr-defined]
+    try:
+        prot_runner = MigrationRunner(prot_sess, tmp_path)
+        assert prot_runner._protected is True
+        with pytest.raises(VoyagerError) as exc_init:
+            MigrationRunner(prot_sess, tmp_path, protected=False)
+        assert exc_init.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+        with pytest.raises(VoyagerError) as exc_plan:
+            prot_runner.plan(protected=False)
+        assert exc_plan.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+        for method in (prot_runner.upgrade, prot_runner.downgrade):
+            with pytest.raises(VoyagerError) as exc_run:
+                method(dry_run=True, protected=False)
+            assert exc_run.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+    finally:
+        prot_sess.close()
+
+
+def test_runner_from_profile_refuses_loosening_and_forwards_allow_destructive_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from voyager_ogm import MockBridge, Session
+    from voyager_ogm.errors import ReadOnlyViolation
+
+    _write_sample_chain(tmp_path)
+    (tmp_path / "voyager.toml").write_text(
+        '[profiles.strict]\nuri = "bolt://127.0.0.1:7687"\nread_only = true\nprotected = true\n',
+        encoding="utf-8",
+    )
+
+    ro_sess = Session(MockBridge(), read_only=True, protected=True)
+    ro_sess._native_client = SimpleNamespace(uri="bolt://127.0.0.1:7687", close=lambda: None)  # type: ignore[attr-defined]
+    try:
+        with pytest.raises(ReadOnlyViolation):
+            MigrationRunner.from_profile("strict", path=tmp_path, source=ro_sess, read_only=False)
+        with pytest.raises(VoyagerError) as exc_prot:
+            MigrationRunner.from_profile("strict", path=tmp_path, source=ro_sess, protected=False)
+        assert exc_prot.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+    finally:
+        ro_sess.close()
+
+    runner = MigrationRunner("bolt://127.0.0.1:7687", tmp_path, protected=True)
+    for bad in ("missing_colons", "only:two"):
+        with pytest.raises(VoyagerError) as exc_bad:
+            runner.upgrade(dry_run=True, allow_destructive_steps=[bad])
+        assert exc_bad.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+    seen: list[dict[str, object]] = []
+
+    def _fake_apply(uri: str, mig_dir: str, opts_json: str) -> str:
+        seen.append(json.loads(opts_json))
+        return json.dumps({"applied_revisions": [], "executed_statements": 0})
+
+    monkeypatch.setattr("voyager_ogm.migrations.migrate_apply_json", _fake_apply)
+    tokens = ["0001_init:0:0123456789ab", "0001_init:1:fedcba987654"]
+    runner.upgrade(dry_run=True, allow_destructive_steps=tokens)
+    runner.downgrade(dry_run=True, allow_destructive_steps=tokens)
+    assert len(seen) == 2
+    assert seen[0]["direction"] == "upgrade"
+    assert seen[0]["allow_destructive_steps"] == tokens
+    assert seen[1]["direction"] == "downgrade"
+    assert seen[1]["allow_destructive_steps"] == tokens
+
+
+def test_plan_migrations_offline_rejects_combined_a5_carveouts(tmp_path: Path) -> None:
+    caution_cases = [
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n:ZzGov) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches RETURN batches",
+        ),
+        ("neo4j_community", "cypher", "CALL db.awaitIndexes(300)"),
+        ("postgres_pgq", "sql", "COMMENT ON TABLE \"Users\" IS 'account table';"),
+        ("postgres_pgq", "sql", "REFRESH MATERIALIZED VIEW CONCURRENTLY user_summary;"),
+        ("postgres_pgq", "sql", "REINDEX INDEX idx_users_email;"),
+        ("postgres_pgq", "sql", 'VACUUM ANALYZE "Users";'),
+        ("postgres_pgq", "sql", 'ANALYZE "Users";'),
+        ("postgres_pgq", "sql", 'LOCK TABLE "Users" IN SHARE MODE;'),
+        ("postgres_pgq", "sql", "SET search_path TO public;"),
+        ("postgres_pgq", "sql", "CALL zz_refresh_stats();"),
+    ]
+    for idx, (target, dialect, stmt) in enumerate(caution_cases):
+        case_dir = tmp_path / f"caution_{idx}"
+        case_dir.mkdir()
+        (case_dir / "0001_caution.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_caution",
+                    "parent": None,
+                    "upgrade": [{"kind": "raw", "dialect": dialect, "statement": stmt}],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        plan = plan_migrations_offline(case_dir, target, protected=True)
+        assert plan["max_safety"] == "caution", (idx, plan)
+        assert plan["has_destructive"] is False, (idx, plan)
+
+    destructive_cases = [
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n = {}",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n.p = null",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n += {p: null}",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) REMOVE n.p",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) DELETE n",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) DETACH DELETE n",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches DROP CONSTRAINT c_old IF EXISTS",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches CREATE (n:Tmp)",
+        ),
+        ("neo4j_community", "cypher", "CALL db.awaitIndexes(300) MATCH (n) SET n = {}"),
+        ("postgres_pgq", "sql", 'COMMENT ON TABLE "Users" IS \'ok\'; DROP TABLE "Users";'),
+        ("postgres_pgq", "sql", 'REFRESH MATERIALIZED VIEW user_summary; DELETE FROM "Users";'),
+        ("postgres_pgq", "sql", 'REINDEX INDEX idx_users_email; TRUNCATE "Users";'),
+        ("postgres_pgq", "sql", 'VACUUM "Users"; UPDATE "Users" SET email = NULL;'),
+        ("postgres_pgq", "sql", 'ANALYZE "Users" UPDATE "Users" SET email = NULL'),
+        ("postgres_pgq", "sql", 'LOCK TABLE "Users" IN SHARE MODE; DELETE FROM "Users";'),
+        ("postgres_pgq", "sql", 'SET search_path TO public; DROP TABLE "Users";'),
+        ("postgres_pgq", "sql", 'CALL zz_refresh_stats(); UPDATE "Users" SET email = NULL;'),
+    ]
+    for idx, (target, dialect, stmt) in enumerate(destructive_cases):
+        case_dir = tmp_path / f"destr_{idx}"
+        case_dir.mkdir()
+        (case_dir / "0001_destr.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_destr",
+                    "parent": None,
+                    "upgrade": [{"kind": "raw", "dialect": dialect, "statement": stmt}],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        plan = plan_migrations_offline(case_dir, target)
+        assert plan["max_safety"] == "destructive", (idx, stmt, plan)
+        assert plan["has_destructive"] is True, (idx, stmt, plan)
+        with pytest.raises(VoyagerError) as exc_prot:
+            plan_migrations_offline(case_dir, target, protected=True)
+        assert exc_prot.value.code == "MIGRATION_GUARDRAIL_BLOCKED", (idx, stmt)
