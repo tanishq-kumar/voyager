@@ -22,7 +22,9 @@ use voyager_drivers::{
 use voyager_ogm::CompiledQuery;
 use voyager_ogm::ast::{ExecutionMode, LiteralValue};
 use voyager_ogm::governance::{
-    CopyStreamingKind, GovernanceTarget, Strictness, classify_statement, evaluate_policy,
+    BoundParamSafety, CompiledMetadata, CopyStreamingKind, GovernanceTarget, ParamSafetyLookup,
+    StatementClass, StatementVerdict, Strictness, classify_compiled, classify_statement,
+    evaluate_policy,
 };
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::spec::SpecCompileOptions;
@@ -1368,14 +1370,84 @@ fn json_float_sentinel(value: &Value) -> Option<f64> {
     }
 }
 
+struct DriverParamSafety<'a>(&'a HashMap<String, ParamValue>);
+
+fn json_value_param_safety(value: &Value) -> BoundParamSafety {
+    match value {
+        Value::Null => BoundParamSafety::NullableOrUnknown,
+        Value::Array(items) => {
+            if items.iter().all(|item| {
+                !matches!(
+                    json_value_param_safety(item),
+                    BoundParamSafety::NullableOrUnknown
+                )
+            }) {
+                BoundParamSafety::NonNullScalarOrList
+            } else {
+                BoundParamSafety::NullableOrUnknown
+            }
+        }
+        Value::Object(entries) => {
+            if entries.values().all(|val| {
+                !matches!(
+                    json_value_param_safety(val),
+                    BoundParamSafety::NullableOrUnknown
+                )
+            }) {
+                BoundParamSafety::NonNullMap
+            } else {
+                BoundParamSafety::NullableOrUnknown
+            }
+        }
+        _ => BoundParamSafety::NonNullScalarOrList,
+    }
+}
+
+fn param_value_safety(value: &ParamValue) -> BoundParamSafety {
+    match value {
+        ParamValue::Json(v) => json_value_param_safety(v),
+        ParamValue::Jsonb(inner) => param_value_safety(inner),
+        ParamValue::List(items) => {
+            if items.iter().all(|item| {
+                !matches!(
+                    param_value_safety(item),
+                    BoundParamSafety::NullableOrUnknown
+                )
+            }) {
+                BoundParamSafety::NonNullScalarOrList
+            } else {
+                BoundParamSafety::NullableOrUnknown
+            }
+        }
+        ParamValue::Map(entries) => {
+            if entries
+                .values()
+                .all(|val| !matches!(param_value_safety(val), BoundParamSafety::NullableOrUnknown))
+            {
+                BoundParamSafety::NonNullMap
+            } else {
+                BoundParamSafety::NullableOrUnknown
+            }
+        }
+        _ => BoundParamSafety::NonNullScalarOrList,
+    }
+}
+
+impl ParamSafetyLookup for DriverParamSafety<'_> {
+    fn lookup(&self, name: &str) -> BoundParamSafety {
+        self.0
+            .get(name)
+            .map_or(BoundParamSafety::NullableOrUnknown, param_value_safety)
+    }
+}
+
 fn enforce_exec_governance(
     connection: &ResolvedConnection,
     input: &ResolvedInput,
 ) -> Result<(), Failure> {
-    if let Some(compiled) = input.compiled.as_ref() {
-        return enforce_compiled_governance(connection, "exec", Some(compiled));
-    }
-    enforce_raw_governance(connection, "exec", &input.statement)
+    let target = governance_target(connection);
+    let server_enforced = read_only_server_enforced(connection, target);
+    enforce_exec_governance_with_target(connection, input, target, server_enforced)
 }
 
 fn enforce_exec_governance_with_target(
@@ -1385,7 +1457,14 @@ fn enforce_exec_governance_with_target(
     read_only_server_enforced: bool,
 ) -> Result<(), Failure> {
     if let Some(compiled) = input.compiled.as_ref() {
-        return enforce_compiled_governance(connection, "exec", Some(compiled));
+        return enforce_compiled_governance_with_params(
+            connection,
+            "exec",
+            compiled,
+            &input.params,
+            target,
+            read_only_server_enforced,
+        );
     }
     enforce_raw_governance_with(
         connection,
@@ -1466,6 +1545,7 @@ pub(crate) fn read_only_server_enforced(
 
 /// Applies the protected and read-only guardrails to a raw statement before it
 /// is sent to an engine.
+#[cfg(test)]
 pub(crate) fn enforce_raw_governance(
     connection: &ResolvedConnection,
     command: &str,
@@ -1551,6 +1631,95 @@ pub(crate) fn enforce_raw_governance_with(
     Ok(())
 }
 
+fn compiled_metadata_for(compiled: &CompiledQuery) -> CompiledMetadata<'_> {
+    CompiledMetadata::new()
+        .with_contains_mutation(compiled.contains_mutation)
+        .with_contains_destructive_mutation(compiled.contains_destructive_mutation)
+        .with_mutation_clause(compiled.mutation_clause.as_deref())
+        .with_destructive_clause(compiled.destructive_clause.as_deref())
+}
+
+fn classify_compiled_for_exec(
+    compiled: &CompiledQuery,
+    params: &HashMap<String, ParamValue>,
+    target: GovernanceTarget,
+) -> StatementVerdict {
+    let lookup = DriverParamSafety(params);
+    classify_compiled(
+        &compiled.statement,
+        target,
+        &lookup,
+        compiled_metadata_for(compiled),
+    )
+}
+
+fn check_compiled_read_only(
+    command: &str,
+    compiled: &CompiledQuery,
+    params: &HashMap<String, ParamValue>,
+    target: GovernanceTarget,
+    verdict: &StatementVerdict,
+    require_known_mutation: bool,
+    analyze: bool,
+) -> Result<(), Failure> {
+    let mut ro_verdict = verdict.clone();
+    if target != GovernanceTarget::DuckPgq {
+        let dual = classify_compiled_for_exec(compiled, params, GovernanceTarget::Unknown);
+        ro_verdict.merge_flag_only_verdict(&dual);
+    }
+    let blocked_by_policy = evaluate_policy(
+        &ro_verdict,
+        Strictness::ReadOnly {
+            server_enforced: false,
+        },
+    )
+    .err();
+    let blocked_by_flags = ro_verdict.contains_mutation
+        || (require_known_mutation && ro_verdict.metadata_unknown_mutation)
+        || ro_verdict.class != StatementClass::Read;
+    if blocked_by_policy.is_none() && !blocked_by_flags {
+        return Ok(());
+    }
+    let (code, clause) = if let Some(refusal) = blocked_by_policy {
+        (
+            refusal.code,
+            refusal
+                .clause
+                .or(ro_verdict.destructive_clause)
+                .or(ro_verdict.mutation_clause)
+                .or(ro_verdict.read_only_disallowed)
+                .or(compiled.mutation_clause.as_deref())
+                .unwrap_or("mutation"),
+        )
+    } else {
+        (
+            voyager_ogm::ErrorCode::ReadOnlyViolation,
+            ro_verdict
+                .destructive_clause
+                .or(ro_verdict.mutation_clause)
+                .or(compiled.mutation_clause.as_deref())
+                .unwrap_or("mutation"),
+        )
+    };
+    let message = if code == voyager_ogm::ErrorCode::UnsupportedFeature {
+        match ro_verdict.copy_streaming {
+            Some(CopyStreamingKind::FromStdin) => "COPY ... FROM STDIN streaming is not supported by the PostgreSQL driver; use SELECT or parameterized queries instead".to_string(),
+            Some(CopyStreamingKind::ToStdout) => "COPY ... TO STDOUT streaming is not supported by the PostgreSQL driver; use SELECT to query rows instead".to_string(),
+            None | Some(_) => format!("statement ({clause}) is refused on a read-only profile"),
+        }
+    } else if analyze {
+        format!(
+            "--analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
+        )
+    } else {
+        format!("cannot execute mutating query ({clause}) on a read-only profile")
+    };
+    Err(Failure::new(code, message)
+        .with_command(command)
+        .with_context("clause", Value::String(clause.to_string())))
+}
+
+#[cfg(test)]
 pub(crate) fn enforce_compiled_governance(
     connection: &ResolvedConnection,
     command: &str,
@@ -1559,29 +1728,58 @@ pub(crate) fn enforce_compiled_governance(
     let Some(compiled) = compiled else {
         return Ok(());
     };
-    if connection.read_only && compiled.contains_mutation == Some(true) {
-        let clause = compiled.mutation_clause.as_deref().unwrap_or("mutation");
-        let message = format!("cannot execute mutating query ({clause}) on a read-only profile");
-        return Err(
-            Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
-                .with_command(command)
-                .with_context("clause", Value::String(clause.to_string())),
-        );
+    let params = compiled.driver_params().unwrap_or_default();
+    let target = governance_target(connection);
+    let server_enforced = read_only_server_enforced(connection, target);
+    enforce_compiled_governance_with_params(
+        connection,
+        command,
+        compiled,
+        &params,
+        target,
+        server_enforced,
+    )
+}
+
+pub(crate) fn enforce_compiled_governance_with_params(
+    connection: &ResolvedConnection,
+    command: &str,
+    compiled: &CompiledQuery,
+    params: &HashMap<String, ParamValue>,
+    target: GovernanceTarget,
+    read_only_server_enforced: bool,
+) -> Result<(), Failure> {
+    let verdict = classify_compiled_for_exec(compiled, params, target);
+    if connection.read_only {
+        check_compiled_read_only(
+            command,
+            compiled,
+            params,
+            target,
+            &verdict,
+            !read_only_server_enforced,
+            false,
+        )?;
     }
     if connection.cfg.effective.protected
         && !connection.cfg.effective.allow_destructive
-        && compiled.contains_destructive_mutation.unwrap_or(true)
+        && let Err(refusal) = evaluate_policy(
+            &verdict,
+            Strictness::ProtectedCompiled {
+                require_known_metadata: true,
+            },
+        )
     {
-        let clause = compiled
-            .destructive_clause
-            .as_deref()
+        let clause = refusal
+            .clause
+            .or(compiled.destructive_clause.as_deref())
+            .or(verdict.destructive_clause)
+            .or(verdict.mutation_clause)
             .unwrap_or("destructive clause");
         let message = format!("destructive clause ({clause}) is blocked on a protected profile");
-        return Err(
-            Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
-                .with_command(command)
-                .with_context("clause", Value::String(clause.to_string())),
-        );
+        return Err(Failure::new(refusal.code, message)
+            .with_command(command)
+            .with_context("clause", Value::String(clause.to_string())));
     }
     Ok(())
 }
@@ -1683,34 +1881,39 @@ pub(crate) fn enforce_analyze_governance_with(
     }
 
     let compiled = input.compiled.as_ref().expect("compiled input present");
-    // Unknown mutation metadata is treated as mutating so older or forged compiled
-    // documents cannot bypass the read-only guardrail.
-    let has_mutation = compiled.contains_mutation.unwrap_or(true);
-    let has_destructive = compiled.contains_destructive_mutation.unwrap_or(true);
-    if connection.read_only && has_mutation {
-        let clause = compiled.mutation_clause.as_deref().unwrap_or("mutation");
-        let message = format!(
-            "--analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
-        );
-        return Err(
-            Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
-                .with_command(command)
-                .with_context("clause", Value::String(clause.to_string())),
-        );
+    let verdict = classify_compiled_for_exec(compiled, &input.params, target);
+    if connection.read_only {
+        check_compiled_read_only(
+            command,
+            compiled,
+            &input.params,
+            target,
+            &verdict,
+            true,
+            true,
+        )?;
     }
-    if protected && !allow_destructive && has_destructive {
-        let clause = compiled
-            .destructive_clause
-            .as_deref()
+    if protected
+        && !allow_destructive
+        && let Err(refusal) = evaluate_policy(
+            &verdict,
+            Strictness::ProtectedCompiled {
+                require_known_metadata: true,
+            },
+        )
+    {
+        let clause = refusal
+            .clause
+            .or(compiled.destructive_clause.as_deref())
+            .or(verdict.destructive_clause)
+            .or(verdict.mutation_clause)
             .unwrap_or("destructive clause");
         let message = format!(
             "--analyze executes the statement; destructive clause ({clause}) is blocked on a protected profile"
         );
-        return Err(
-            Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
-                .with_command(command)
-                .with_context("clause", Value::String(clause.to_string())),
-        );
+        return Err(Failure::new(refusal.code, message)
+            .with_command(command)
+            .with_context("clause", Value::String(clause.to_string())));
     }
     Ok(())
 }
@@ -2893,9 +3096,32 @@ async fn explain_falkordb(
         return Err(failure);
     }
     // GRAPH.PROFILE executes the statement and has no read-only server-side mode.
-    // The CLI governance only lets a read-only profile reach this path for compiled
-    // input whose metadata proves it is non-mutating; EXPLAIN itself is read-only.
-    conn.set_read_only(connection.read_only && !analyze);
+    // On a read-only profile, refuse unless the compiled input proves a pure Read
+    // under FalkorDB rules and declares contains_mutation == Some(false).
+    let allow_analyze_on_ro = if connection.read_only && analyze {
+        input.compiled.as_ref().is_some_and(|compiled| {
+            let verdict = classify_compiled_for_exec(
+                compiled,
+                &input.params,
+                GovernanceTarget::CypherFalkorDb,
+            );
+            verdict.class == StatementClass::Read
+                && !verdict.contains_mutation
+                && compiled.contains_mutation == Some(false)
+        })
+    } else {
+        true
+    };
+    if !allow_analyze_on_ro {
+        let _ = conn.close().await;
+        return Err(Failure::new(
+            voyager_ogm::ErrorCode::ReadOnlyViolation,
+            "--analyze uses FalkorDB GRAPH.PROFILE, which executes the statement and has no read-only server-side mode; pass --compiled with a verified read-only statement instead",
+        )
+        .with_command("explain")
+        .with_context("clause", Value::String("GRAPH.PROFILE".to_string())));
+    }
+    conn.set_read_only(connection.read_only && (!analyze || !allow_analyze_on_ro));
     let graph = connection
         .parsed
         .params
@@ -3676,6 +3902,106 @@ mod tests {
             enforce_analyze_governance(&connection, "explain", &raw_input("CREATE (n)"), true)
                 .expect_err("a recognized mutation stays refused");
         assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
+    }
+
+    #[test]
+    fn compiled_parameter_aware_governance_checks_bound_values() {
+        let protected =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+
+        let mut safe_compiled = CompiledQuery::new(
+            "MATCH (n:Person) SET n.name = $__v0 RETURN n".to_string(),
+            HashMap::from([(
+                "__v0".to_string(),
+                voyager_ogm::LiteralValue::String("alice".to_string()),
+            )]),
+        );
+        safe_compiled.contains_mutation = Some(true);
+        safe_compiled.contains_destructive_mutation = Some(false);
+        let safe_params = HashMap::from([(
+            "__v0".to_string(),
+            ParamValue::Json(serde_json::json!("alice")),
+        )]);
+        enforce_compiled_governance_with_params(
+            &protected,
+            "exec",
+            &safe_compiled,
+            &safe_params,
+            GovernanceTarget::CypherNeo4j,
+            false,
+        )
+        .expect("non-null SET parameter is allowed under protected");
+
+        let null_params = HashMap::from([(
+            "__v0".to_string(),
+            ParamValue::Json(serde_json::Value::Null),
+        )]);
+        let null_err = enforce_compiled_governance_with_params(
+            &protected,
+            "exec",
+            &safe_compiled,
+            &null_params,
+            GovernanceTarget::CypherNeo4j,
+            false,
+        )
+        .expect_err("null SET parameter must be blocked even with false destructive metadata");
+        assert_eq!(
+            null_err.error_code,
+            voyager_ogm::ErrorCode::DestructiveOperationBlocked
+        );
+
+        let mut forged =
+            CompiledQuery::new("MATCH (n) DETACH DELETE n".to_string(), HashMap::new());
+        forged.contains_mutation = Some(false);
+        forged.contains_destructive_mutation = Some(false);
+        let forged_err = enforce_compiled_governance_with_params(
+            &protected,
+            "exec",
+            &forged,
+            &HashMap::new(),
+            GovernanceTarget::CypherNeo4j,
+            false,
+        )
+        .expect_err("forged compiled metadata cannot weaken lexical classification");
+        assert_eq!(
+            forged_err.error_code,
+            voyager_ogm::ErrorCode::DestructiveOperationBlocked
+        );
+    }
+
+    #[test]
+    fn falkordb_read_only_analyze_enforces_compiled_read_classification() {
+        let mut connection = connection_from_config(
+            "[profiles.p]\nuri = \"falkordb://localhost\"\nread_only = true\n",
+        );
+        connection.parsed = ParsedUri::parse("falkordb://localhost").expect("URI");
+
+        let mut valid_read = CompiledQuery::new("MATCH (n) RETURN n".to_string(), HashMap::new());
+        valid_read.contains_mutation = Some(false);
+        valid_read.contains_destructive_mutation = Some(false);
+        enforce_analyze_governance(&connection, "explain", &compiled_input(valid_read), true)
+            .expect("verified compiled read is allowed for FalkorDB analyze");
+
+        let mut forged_write =
+            CompiledQuery::new("CREATE (n) RETURN n".to_string(), HashMap::new());
+        forged_write.contains_mutation = Some(false);
+        forged_write.contains_destructive_mutation = Some(false);
+        let forged_err =
+            enforce_analyze_governance(&connection, "explain", &compiled_input(forged_write), true)
+                .expect_err("forged write metadata must be refused on FalkorDB analyze");
+        assert_eq!(
+            forged_err.error_code,
+            voyager_ogm::ErrorCode::ReadOnlyViolation
+        );
+
+        let unverified = CompiledQuery::new("MATCH (n) RETURN n".to_string(), HashMap::new());
+        let unknown_err =
+            enforce_analyze_governance(&connection, "explain", &compiled_input(unverified), true)
+                .expect_err("missing mutation metadata must be refused on FalkorDB analyze");
+        assert_eq!(
+            unknown_err.error_code,
+            voyager_ogm::ErrorCode::ReadOnlyViolation
+        );
     }
 
     #[test]

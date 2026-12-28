@@ -1,8 +1,9 @@
 //! SQL clause scanning, CTE inspection, AGE `cypher()` body routing, and shared token classification.
 
+use super::ParamSafetyLookup;
 use super::cypher::{
     StatementCallRole, parse_statement_detach_procedure, procedure_is_destructive,
-    procedure_is_mutating, scan_set_clause_destructive, statement_call_role,
+    procedure_is_mutating, scan_set_clause_destructive_with_params, statement_call_role,
 };
 use super::legacy::StatementMutationInfo;
 use super::safety_net::{
@@ -90,12 +91,13 @@ pub(crate) fn age_cypher_body_spans(tokens: &[Token], src: &str) -> Vec<Span> {
         .collect()
 }
 
-struct MutationScanState {
+struct MutationScanState<'a> {
     allow_entity_replace: bool,
     sql_keywords: bool,
     recognized: bool,
     mutation_clause: Option<&'static str>,
     destructive_clause: Option<&'static str>,
+    params: Option<&'a dyn ParamSafetyLookup>,
 }
 
 pub(crate) const SQL_EXPRESSION_PREFIXES: &[&str] = &[
@@ -141,7 +143,7 @@ fn set_word_starts_clause(tokens: &[Token], index: usize, src: &str) -> bool {
     }
 }
 
-impl MutationScanState {
+impl MutationScanState<'_> {
     fn apply_word(
         &mut self,
         word: &str,
@@ -214,8 +216,13 @@ impl MutationScanState {
             if self.mutation_clause.is_none() {
                 self.mutation_clause = Some("SET");
             }
-            let (is_destructive, after_set) =
-                scan_set_clause_destructive(tokens, index, src, self.allow_entity_replace);
+            let (is_destructive, after_set) = scan_set_clause_destructive_with_params(
+                tokens,
+                index,
+                src,
+                self.allow_entity_replace,
+                self.params,
+            );
             if is_destructive && self.destructive_clause.is_none() {
                 self.destructive_clause = Some("SET");
             }
@@ -369,6 +376,24 @@ pub(crate) fn classify_tokens_mutations(
     allow_entity_replace: bool,
     ignored_anomaly_spans: &[Span],
 ) -> (StatementMutationInfo, bool) {
+    classify_tokens_mutations_with_params(
+        tokens,
+        src,
+        dialect,
+        allow_entity_replace,
+        ignored_anomaly_spans,
+        None,
+    )
+}
+
+pub(crate) fn classify_tokens_mutations_with_params(
+    tokens: &[Token],
+    src: &str,
+    dialect: DialectConfig,
+    allow_entity_replace: bool,
+    ignored_anomaly_spans: &[Span],
+    params: Option<&dyn ParamSafetyLookup>,
+) -> (StatementMutationInfo, bool) {
     let mut index = 0usize;
     let saw_lexical_anomaly =
         has_suspicious_dollar_adjacency(tokens, dialect, ignored_anomaly_spans)
@@ -381,6 +406,7 @@ pub(crate) fn classify_tokens_mutations(
         recognized: false,
         mutation_clause: None,
         destructive_clause: None,
+        params,
     };
 
     while index < tokens.len() {

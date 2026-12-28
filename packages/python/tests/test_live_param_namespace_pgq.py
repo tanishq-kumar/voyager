@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Session, VoyagerError, compile_query_from_spec
+from voyager_ogm import CompiledQuery, Session, VoyagerError, compile_query_from_spec
 
 pytestmark = pytest.mark.live
 
@@ -102,8 +102,17 @@ def _run(
 ) -> list[dict[str, Any]]:
     kwargs = {"graph_name": graph_name} if graph_name else {}
     compiled = compile_query_from_spec(spec, dialect, **kwargs)
-    parameters = {**dict(compiled["parameters"]), **params}
-    return [dict(record) for record in session.execute(compiled["statement"], parameters).all()]
+    return [
+        dict(record)
+        for record in session.execute(
+            CompiledQuery(
+                statement=compiled["statement"],
+                parameters=dict(compiled["parameters"]),
+                dialect=dialect,
+            ),
+            params or None,
+        ).all()
+    ]
 
 
 def _check_collision_and_avg(session: Session, dialect: str, graph_name: str | None = None) -> None:
@@ -307,7 +316,12 @@ def test_pg19_bridge(pg19: tuple[Any, str]) -> None:
     _check_collision_and_avg(session, "sql_pgq", PG_GRAPH)
 
     def execute(statement: str, parameters: dict[str, Any]) -> list[dict[str, Any]]:
-        return [dict(r) for r in session.execute(statement, parameters).all()]
+        return [
+            dict(r)
+            for r in session.execute(
+                CompiledQuery(statement=statement, parameters=parameters, dialect="sql_pgq")
+            ).all()
+        ]
 
     _pgq_list_and_projection_checks(execute, "sql_pgq")
 
@@ -335,7 +349,12 @@ def test_pg19_native(pg19: tuple[Any, str]) -> None:
         _check_collision_and_avg(session, "sql_pgq", PG_GRAPH)
 
         def execute(statement: str, parameters: dict[str, Any]) -> list[dict[str, Any]]:
-            return [dict(r) for r in session.execute(statement, parameters).all()]
+            return [
+                dict(r)
+                for r in session.execute(
+                    CompiledQuery(statement=statement, parameters=parameters, dialect="sql_pgq")
+                ).all()
+            ]
 
         _pgq_list_and_projection_checks(execute, "sql_pgq")
     finally:
@@ -365,8 +384,17 @@ def test_duckpgq_offline() -> None:
 
     def run(spec: dict[str, Any], **params: Any) -> list[dict[str, Any]]:
         compiled = compile_query_from_spec(spec, "duckpgq", graph_name=PG_GRAPH)
-        merged = {**dict(compiled["parameters"]), **params}
-        return [dict(r) for r in session.execute(compiled["statement"], merged).all()]
+        return [
+            dict(r)
+            for r in session.execute(
+                CompiledQuery(
+                    statement=compiled["statement"],
+                    parameters=dict(compiled["parameters"]),
+                    dialect="duckpgq",
+                ),
+                params or None,
+            ).all()
+        ]
 
     assert [(r["name"], r["age"]) for r in run(_collision_spec(), p0="Bob")] == [("Bob", 40)]
     assert run(_collision_spec(), p0="Carol") == []
@@ -374,7 +402,12 @@ def test_duckpgq_offline() -> None:
     assert isinstance(avg, float) and avg == 30.0
 
     def execute(statement: str, parameters: dict[str, Any]) -> list[dict[str, Any]]:
-        return [dict(r) for r in session.execute(statement, parameters).all()]
+        return [
+            dict(r)
+            for r in session.execute(
+                CompiledQuery(statement=statement, parameters=parameters, dialect="duckpgq")
+            ).all()
+        ]
 
     _pgq_list_and_projection_checks(execute, "duckpgq")
     assert run(_multi_path_spec()) == [{"a_name": "Alice", "b_name": "Bob"}]

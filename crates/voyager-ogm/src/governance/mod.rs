@@ -576,17 +576,45 @@ pub fn classify_statement(statement: &str, target: GovernanceTarget) -> Statemen
 pub fn classify_compiled<P: ParamSafetyLookup + ?Sized>(
     statement: &str,
     target: GovernanceTarget,
-    _params: &P,
+    params: &P,
     metadata: CompiledMetadata<'_>,
 ) -> StatementVerdict {
-    let mut verdict = classify_statement(statement, target);
+    struct LookupAdapter<'a, P: ParamSafetyLookup + ?Sized>(&'a P);
+    impl<P: ParamSafetyLookup + ?Sized> ParamSafetyLookup for LookupAdapter<'_, P> {
+        fn lookup(&self, name: &str) -> BoundParamSafety {
+            self.0.lookup(name)
+        }
+    }
+    let adapter = LookupAdapter(params);
+    let mut verdict = report::classify_statement_verdict_with_params(
+        statement,
+        target,
+        Some(&adapter as &dyn ParamSafetyLookup),
+    );
     verdict.metadata_unknown_mutation = metadata.contains_mutation.is_none();
     verdict.metadata_unknown_destructive = metadata.contains_destructive_mutation.is_none();
     if metadata.contains_mutation == Some(true) {
         verdict.contains_mutation = true;
+        if verdict.class == StatementClass::Read {
+            verdict.class = StatementClass::ReadPrefixedWrite;
+            if verdict.decision_class == StatementClass::Read {
+                verdict.decision_class = StatementClass::ReadPrefixedWrite;
+            }
+            verdict.reason =
+                VerdictReason::ReadPrefixedMutation(verdict.mutation_clause.unwrap_or("mutation"));
+        }
     }
     if metadata.contains_destructive_mutation == Some(true) {
+        verdict.contains_mutation = true;
         verdict.contains_destructive = true;
+        if verdict.class != StatementClass::Destructive {
+            verdict.reason = VerdictReason::DestructiveClause(
+                verdict
+                    .destructive_clause
+                    .or(verdict.mutation_clause)
+                    .unwrap_or("destructive clause"),
+            );
+        }
         verdict.class = StatementClass::Destructive;
         verdict.decision_class = StatementClass::Destructive;
     }

@@ -51,7 +51,7 @@ auth = payload.get("auth")
 if auth:
     auth = tuple(auth)
 
-from voyager_ogm import Session
+from voyager_ogm import CompiledQuery, Session
 
 
 def cypher_literal(value):
@@ -87,7 +87,12 @@ def run_session(session):
         results = {}
         for item in payload["queries"]:
             started = time.monotonic()
-            result = session.execute(item["statement"], item.get("parameters") or {})
+            result = session.execute(
+                CompiledQuery(
+                    statement=item["statement"],
+                    parameters=item.get("parameters") or {},
+                )
+            )
             columns = list(result.columns)
             results[item["name"]] = {
                 "rows": [
@@ -178,7 +183,12 @@ def run_age():
         results = {}
         for item in payload["queries"]:
             started = time.monotonic()
-            result = session.execute(item["statement"], item.get("parameters") or {})
+            result = session.execute(
+                CompiledQuery(
+                    statement=item["statement"],
+                    parameters=item.get("parameters") or {},
+                )
+            )
             columns = list(result.columns)
             results[item["name"]] = {
                 "rows": [

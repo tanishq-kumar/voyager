@@ -1,7 +1,10 @@
 //! PyO3 bindings for statement classification and guardrail evaluation.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{
+    PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyMemoryView, PyString, PyTuple,
+};
 use voyager_lex::LexErrorKind;
 use voyager_ogm::ErrorCode;
 use voyager_ogm::governance::{
@@ -150,13 +153,37 @@ struct PyParamSafety<'a, 'py> {
     mapping: &'a Bound<'py, PyAny>,
 }
 
+struct CollectionAbcs {
+    mapping_cls: Py<PyAny>,
+    sequence_cls: Py<PyAny>,
+}
+
+static COLLECTION_ABCS: PyOnceLock<CollectionAbcs> = PyOnceLock::new();
+
+fn collection_abcs<'py>(py: Python<'py>) -> PyResult<&'py CollectionAbcs> {
+    COLLECTION_ABCS.get_or_try_init(py, || {
+        let abc = py.import("collections.abc")?;
+        Ok(CollectionAbcs {
+            mapping_cls: abc.getattr("Mapping")?.unbind(),
+            sequence_cls: abc.getattr("Sequence")?.unbind(),
+        })
+    })
+}
+
 fn py_value_safety(value: &Bound<'_, PyAny>) -> BoundParamSafety {
-    if value.is_none() {
+    py_value_safety_inner(value, 0)
+}
+
+fn py_value_safety_inner(value: &Bound<'_, PyAny>, depth: usize) -> BoundParamSafety {
+    if depth > 64 || value.is_none() {
         return BoundParamSafety::NullableOrUnknown;
     }
     if let Ok(list) = value.cast::<PyList>() {
         for item in list.iter() {
-            if matches!(py_value_safety(&item), BoundParamSafety::NullableOrUnknown) {
+            if matches!(
+                py_value_safety_inner(&item, depth + 1),
+                BoundParamSafety::NullableOrUnknown
+            ) {
                 return BoundParamSafety::NullableOrUnknown;
             }
         }
@@ -164,7 +191,10 @@ fn py_value_safety(value: &Bound<'_, PyAny>) -> BoundParamSafety {
     }
     if let Ok(tuple) = value.cast::<PyTuple>() {
         for item in tuple.iter() {
-            if matches!(py_value_safety(&item), BoundParamSafety::NullableOrUnknown) {
+            if matches!(
+                py_value_safety_inner(&item, depth + 1),
+                BoundParamSafety::NullableOrUnknown
+            ) {
                 return BoundParamSafety::NullableOrUnknown;
             }
         }
@@ -172,11 +202,68 @@ fn py_value_safety(value: &Bound<'_, PyAny>) -> BoundParamSafety {
     }
     if let Ok(dict) = value.cast::<PyDict>() {
         for (_, v) in dict.iter() {
-            if matches!(py_value_safety(&v), BoundParamSafety::NullableOrUnknown) {
+            if matches!(
+                py_value_safety_inner(&v, depth + 1),
+                BoundParamSafety::NullableOrUnknown
+            ) {
                 return BoundParamSafety::NullableOrUnknown;
             }
         }
         return BoundParamSafety::NonNullMap;
+    }
+    if value.is_instance_of::<PyString>()
+        || value.is_instance_of::<PyBytes>()
+        || value.is_instance_of::<PyByteArray>()
+        || value.is_instance_of::<PyMemoryView>()
+    {
+        return BoundParamSafety::NonNullScalarOrList;
+    }
+    let py = value.py();
+    let Ok(abcs) = collection_abcs(py) else {
+        return BoundParamSafety::NullableOrUnknown;
+    };
+    if value
+        .is_instance(abcs.mapping_cls.bind(py))
+        .is_ok_and(|is_inst| is_inst)
+    {
+        let Ok(values) = value.call_method0("values") else {
+            return BoundParamSafety::NullableOrUnknown;
+        };
+        let Ok(iter) = PyIterator::from_object(&values) else {
+            return BoundParamSafety::NullableOrUnknown;
+        };
+        for item in iter {
+            let Ok(item) = item else {
+                return BoundParamSafety::NullableOrUnknown;
+            };
+            if matches!(
+                py_value_safety_inner(&item, depth + 1),
+                BoundParamSafety::NullableOrUnknown
+            ) {
+                return BoundParamSafety::NullableOrUnknown;
+            }
+        }
+        return BoundParamSafety::NonNullMap;
+    }
+    if value
+        .is_instance(abcs.sequence_cls.bind(py))
+        .is_ok_and(|is_inst| is_inst)
+    {
+        let Ok(iter) = PyIterator::from_object(value) else {
+            return BoundParamSafety::NullableOrUnknown;
+        };
+        for item in iter {
+            let Ok(item) = item else {
+                return BoundParamSafety::NullableOrUnknown;
+            };
+            if matches!(
+                py_value_safety_inner(&item, depth + 1),
+                BoundParamSafety::NullableOrUnknown
+            ) {
+                return BoundParamSafety::NullableOrUnknown;
+            }
+        }
+        return BoundParamSafety::NonNullScalarOrList;
     }
     BoundParamSafety::NonNullScalarOrList
 }
@@ -399,45 +486,64 @@ pub(crate) fn enforce_compiled_policy(
         .with_destructive_clause(destructive_clause);
     let verdict = classify_compiled(statement, gov_target, &lookup, metadata);
 
-    if read_only
-        && let Err(refusal) = evaluate_policy(
-            &verdict,
-            Strictness::ReadOnly {
-                server_enforced: server_enforced_ro,
-            },
-        )
-    {
-        let clause = refusal.clause.unwrap_or("mutation");
-        let message = format!("Cannot execute mutating query ({clause}) on a read-only session");
-        return Err(build_policy_py_err(
-            refusal.code,
-            message,
-            Some(clause),
-            layer,
-            engine,
-        ));
+    if read_only {
+        let mut ro_verdict = verdict.clone();
+        if gov_target != GovernanceTarget::DuckPgq {
+            let dual = classify_compiled(statement, GovernanceTarget::Unknown, &lookup, metadata);
+            ro_verdict.merge_flag_only_verdict(&dual);
+        }
+        let needs_read_only_decision = !server_enforced_ro
+            || contains_mutation == Some(true)
+            || ro_verdict.lexical_error.is_some()
+            || ro_verdict.copy_streaming.is_some()
+            || ro_verdict.read_only_disallowed.is_some();
+        if needs_read_only_decision
+            && let Err(refusal) = evaluate_policy(
+                &ro_verdict,
+                Strictness::ReadOnly {
+                    server_enforced: server_enforced_ro,
+                },
+            )
+        {
+            let clause = refusal
+                .clause
+                .or(ro_verdict.destructive_clause)
+                .or(ro_verdict.mutation_clause)
+                .or(ro_verdict.read_only_disallowed)
+                .unwrap_or("mutation");
+            let message =
+                format!("Cannot execute mutating query ({clause}) on a read-only session");
+            return Err(build_policy_py_err(
+                refusal.code,
+                message,
+                Some(clause),
+                layer,
+                engine,
+            ));
+        }
     }
 
-    if protected
-        && !allow_destructive
-        && let Err(refusal) = evaluate_policy(
-            &verdict,
+    if protected && !allow_destructive {
+        let strictness = if contains_destructive_mutation.is_some() {
             Strictness::ProtectedCompiled {
                 require_known_metadata: false,
-            },
-        )
-    {
-        let clause = refusal.clause.unwrap_or("destructive clause");
-        let message = format!(
-            "Destructive clause ({clause}) is blocked on a protected session; pass allow_destructive=True to permit it"
-        );
-        return Err(build_policy_py_err(
-            refusal.code,
-            message,
-            Some(clause),
-            layer,
-            engine,
-        ));
+            }
+        } else {
+            Strictness::ProtectedRaw
+        };
+        if let Err(refusal) = evaluate_policy(&verdict, strictness) {
+            let clause = refusal.clause.unwrap_or("destructive clause");
+            let message = format!(
+                "Destructive clause ({clause}) is blocked on a protected session; pass allow_destructive=True to permit it"
+            );
+            return Err(build_policy_py_err(
+                refusal.code,
+                message,
+                Some(clause),
+                layer,
+                engine,
+            ));
+        }
     }
 
     Ok(())

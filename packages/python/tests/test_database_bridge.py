@@ -328,22 +328,22 @@ def test_postgres_sync_bridge_simulation():
     bridge = PostgresBridge(mock_conn)
     session = Session(bridge=bridge, dialect="sql_pgq")
 
-    # 1. Test GRAPH_TABLE query with parameters ($__v0 -> %s binding, Issue #226)
+    # 1. Test GRAPH_TABLE query with parameters ($city -> %s binding, Issue #226)
     pgq_stmt = (
-        'SELECT * FROM GRAPH_TABLE (g MATCH (p IS "Person") WHERE p.city = $__v0 COLUMNS (p.name))'
+        'SELECT * FROM GRAPH_TABLE (g MATCH (p IS "Person") WHERE p.city = $city COLUMNS (p.name))'
     )
-    records = session.execute(pgq_stmt, {"__v0": "London"})
+    records = session.execute(pgq_stmt, {"city": "London"})
     assert len(records) == 2
     assert records[0]["name"] == "Alice"
     assert len(mock_conn.cursor_inst.executed) == 1
     executed_stmt, executed_params = mock_conn.cursor_inst.executed[0]
-    assert "$__v0" not in executed_stmt
+    assert "$city" not in executed_stmt
     assert "%s" in executed_stmt
     assert executed_params == ["London"]
 
-    # 2. Test standard SQL query with parameters ($__v0 -> %s translation)
-    sql_stmt = "SELECT * FROM person WHERE city = $__v0 AND age >= $__v1"
-    df = session.execute_to_polars(sql_stmt, {"__v0": "London", "__v1": 25})
+    # 2. Test standard SQL query with parameters ($city, $min_age -> %s translation)
+    sql_stmt = "SELECT * FROM person WHERE city = $city AND age >= $min_age"
+    df = session.execute_to_polars(sql_stmt, {"city": "London", "min_age": 25})
     assert isinstance(df, pl.DataFrame)
     assert len(df) == 2
     executed_stmt2, executed_params2 = mock_conn.cursor_inst.executed[1]
@@ -650,36 +650,62 @@ async def test_async_session_ping_dialect_awareness():
 
 
 def test_session_parameter_collision_warning():
-    """Test that runtime parameter key collisions with compiled parameters emit a UserWarning."""
+    """Test runtime parameter collision warning for named keys and reserved __v refusal."""
+    from voyager_ogm.errors import VoyagerInputValueError
+    from voyager_ogm.query import CompiledQuery
+
     bridge = MockBridge()
     session = Session(bridge=bridge, dialect="cypher")
 
-    q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 25)
-    compiled = q.compile(dialect="cypher")
-    assert "__v0" in compiled.parameters
-
-    with pytest.warns(UserWarning, match=r"Runtime parameter key collision detected: \['__v0'\]"):
-        session.execute(compiled, parameters={"__v0": 999})
+    compiled = CompiledQuery(
+        statement="MATCH (p:Person) WHERE p.age > $min_age RETURN p",
+        parameters={"min_age": 25},
+        dialect="cypher",
+    )
+    with pytest.warns(
+        UserWarning, match=r"Runtime parameter key collision detected: \['min_age'\]"
+    ):
+        session.execute(compiled, parameters={"min_age": 999})
 
     _, params = bridge.executed_queries[-1]
-    assert params["__v0"] == 999
+    assert params["min_age"] == 999
+
+    q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 25)
+    compiled_literal = q.compile(dialect="cypher")
+    assert "__v0" in compiled_literal.parameters
+    with pytest.raises(VoyagerInputValueError) as exc_info:
+        session.execute(compiled_literal, parameters={"__v0": 999})
+    assert exc_info.value.code == "INVALID_INPUT"
 
 
 @pytest.mark.asyncio
 async def test_async_session_parameter_collision_warning():
-    """Test AsyncSession parameter key collision emits a UserWarning."""
+    """Test AsyncSession parameter collision warning and reserved __v refusal."""
+    from voyager_ogm.errors import VoyagerInputValueError
+    from voyager_ogm.query import CompiledQuery
+
     bridge = AsyncMockBridge()
     session = AsyncSession(bridge=bridge, dialect="cypher")
 
-    q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 30)
-    compiled = q.compile(dialect="cypher")
-    assert "__v0" in compiled.parameters
-
-    with pytest.warns(UserWarning, match=r"Runtime parameter key collision detected: \['__v0'\]"):
-        await session.execute(compiled, parameters={"__v0": 42})
+    compiled = CompiledQuery(
+        statement="MATCH (p:Person) WHERE p.age > $min_age RETURN p",
+        parameters={"min_age": 30},
+        dialect="cypher",
+    )
+    with pytest.warns(
+        UserWarning, match=r"Runtime parameter key collision detected: \['min_age'\]"
+    ):
+        await session.execute(compiled, parameters={"min_age": 42})
 
     _, params = bridge.executed_queries[-1]
-    assert params["__v0"] == 42
+    assert params["min_age"] == 42
+
+    q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 30)
+    compiled_literal = q.compile(dialect="cypher")
+    assert "__v0" in compiled_literal.parameters
+    with pytest.raises(VoyagerInputValueError) as exc_info:
+        await session.execute(compiled_literal, parameters={"__v0": 42})
+    assert exc_info.value.code == "INVALID_INPUT"
 
 
 def test_session_ping_bridge_exception_contract():

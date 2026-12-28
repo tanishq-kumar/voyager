@@ -40,6 +40,7 @@ from voyager_ogm.bridges._duckdb_arrow import (
     _duckdb_type_id,
     _parse_duckdb_timetz_python,
 )
+from voyager_ogm.bridges._governance import enforce_duckdb_read_only
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BridgeStreamChunk,
@@ -693,9 +694,32 @@ class DuckDbBridge:
         self.con = connection
         self._graph_name = graph_name
         self._install_duckpgq = install_duckpgq
-        self.read_only = False
+        self._read_only = False
         self._duckpgq_loaded = False
         self.dialect = "duck_pgq"
+
+    @property
+    def read_only(self) -> bool:
+        """Whether this bridge enforces client-side read-only checks."""
+        return self._read_only
+
+    @read_only.setter
+    def read_only(self, value: bool) -> None:
+        enabled = bool(value)
+        self._read_only = enabled
+        if enabled:
+            self._disable_autoinstall_extensions()
+
+    def _disable_autoinstall_extensions(self) -> None:
+        """Disables automatic DuckDB extension installation on read-only bridges."""
+        execute_fn = getattr(self.con, "execute", None)
+        if callable(execute_fn):
+            execute_fn("SET autoinstall_known_extensions = false;")
+
+    def _enforce_read_only(self, statement: str) -> None:
+        """Applies DuckDB read-only statement policy before and after PGQ rewrite."""
+        if self._read_only:
+            enforce_duckdb_read_only(statement)
 
     @property
     def graph_name(self) -> str | None:
@@ -787,6 +811,12 @@ class DuckDbBridge:
         except Exception as load_error:
             if not should_install:
                 raise RuntimeError(_duckpgq_error_message(load_error)) from load_error
+            if self._read_only:
+                raise ReadOnlyViolation(
+                    "Cannot install the DuckPGQ extension on a read-only DuckDB bridge",
+                    code="READ_ONLY_VIOLATION",
+                    context={"engine": "duckdb", "layer": "bridge", "clause": "INSTALL"},
+                ) from load_error
             try:
                 self.con.execute("INSTALL duckpgq FROM community;")
                 self.con.execute("LOAD duckpgq;")
@@ -951,9 +981,11 @@ class DuckDbBridge:
         Returns:
             List of record dictionaries.
         """
+        self._enforce_read_only(statement)
         analysis = _analyze_statement(statement)
         self._ensure_duckpgq_for_statement(statement, analysis)
         stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
+        self._enforce_read_only(stmt)
         params = _adapt_duckdb_parameters(stmt, params)
         if analysis.property_graph_ddl and not params:
             if _in_transaction:
@@ -1059,9 +1091,11 @@ class DuckDbBridge:
         Returns:
             A DuckDB Arrow batch stream or an empty buffered stream.
         """
+        self._enforce_read_only(statement)
         analysis = _analyze_statement(statement)
         self._ensure_duckpgq_for_statement(statement, analysis)
         stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
+        self._enforce_read_only(stmt)
         params = _adapt_duckdb_parameters(stmt, params)
         fetch_size = max(1, int(fetch_size))
         stream_con = self.con.cursor()
@@ -1106,9 +1140,11 @@ class DuckDbBridge:
         """
         import pyarrow as pa
 
+        self._enforce_read_only(statement)
         analysis = _analyze_statement(statement)
         self._ensure_duckpgq_for_statement(statement, analysis)
         stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
+        self._enforce_read_only(stmt)
         params = _adapt_duckdb_parameters(stmt, params)
         if analysis.property_graph_ddl and not params:
             if _in_transaction:
@@ -1178,9 +1214,11 @@ class DuckDbBridge:
         Returns:
             Polars DataFrame.
         """
+        self._enforce_read_only(statement)
         analysis = _analyze_statement(statement)
         self._ensure_duckpgq_for_statement(statement, analysis)
         stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
+        self._enforce_read_only(stmt)
         params = _adapt_duckdb_parameters(stmt, params)
         if analysis.property_graph_ddl and not params:
             if _in_transaction:
@@ -1602,11 +1640,13 @@ class DuckDbBridgeTransaction:
         self._ensure_no_open_stream()
         bridge = self._bridge
         try:
+            bridge._enforce_read_only(statement)
             analysis = _analyze_statement(statement)
             bridge._ensure_duckpgq_for_statement(statement, analysis)
             stmt, params = bridge._format_pgq_statement(
                 statement, parameters or {}, analysis=analysis
             )
+            bridge._enforce_read_only(stmt)
             params = _adapt_duckdb_parameters(stmt, params)
             fetch_size = max(1, int(fetch_size))
             stream: BufferedBridgeStream | DuckDbArrowStream

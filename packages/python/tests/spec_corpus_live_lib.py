@@ -1389,12 +1389,19 @@ def _postgres_session_execute(
     parse_age: bool,
 ) -> tuple[list[str], list[list[Any]]]:
     """Execute via Session/PostgresBridge and return columns and canonical rows."""
-    from voyager_ogm import Session
+    from voyager_ogm import CompiledQuery, Session
     from voyager_ogm.bridge import PostgresBridge
 
     bridge = PostgresBridge(conn, graph_name=graph_name)
     session = Session(bridge=bridge, dialect=dialect)
-    result = session.execute(statement, parameters)
+    compiled_params = {k: v for k, v in parameters.items() if k.lower().startswith("__v")}
+    runtime_params = {k: v for k, v in parameters.items() if not k.lower().startswith("__v")}
+    target: CompiledQuery | str = (
+        CompiledQuery(statement=statement, parameters=compiled_params, dialect=dialect)
+        if compiled_params
+        else statement
+    )
+    result = session.execute(target, runtime_params or None)
     columns = list(result.columns)
     rows = [
         [canonicalize(value, engine, parse_age=parse_age) for value in record.values()]
@@ -1536,7 +1543,16 @@ def _execute_with_session(
     parameters: dict[str, Any],
     engine: str,
 ) -> tuple[list[str], list[list[Any]]]:
-    result = session.execute(statement, parameters)
+    from voyager_ogm import CompiledQuery
+
+    compiled_params = {k: v for k, v in parameters.items() if k.lower().startswith("__v")}
+    runtime_params = {k: v for k, v in parameters.items() if not k.lower().startswith("__v")}
+    target: CompiledQuery | str = (
+        CompiledQuery(statement=statement, parameters=compiled_params)
+        if compiled_params
+        else statement
+    )
+    result = session.execute(target, runtime_params or None)
     columns = list(result.columns)
     # AGE values arrive already decoded on both Voyager backends; parsing them
     # again would turn a string property such as "2020" into a number.

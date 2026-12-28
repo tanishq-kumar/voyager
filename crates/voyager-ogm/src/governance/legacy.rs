@@ -6,6 +6,7 @@
 //! dual-dialect [`classify_statement_mutations`] reading, which has no public
 //! counterpart. Items here can change or disappear in any release.
 
+use super::ParamSafetyLookup;
 use super::cypher::{
     ProcedureReadAllowlist, leading_tokens_are_known_read,
     procedure_is_destructive as cypher_proc_destructive,
@@ -16,7 +17,9 @@ use super::dialect::{
     contains_cypher_only_whitespace, decode_cypher_unicode_escapes as decode_cypher_escapes_impl,
     lex_statement_tokens, sql_postgres_with_cypher_whitespace,
 };
-use super::sql::{age_cypher_body_spans, classify_tokens_mutations};
+use super::sql::{
+    age_cypher_body_spans, classify_tokens_mutations, classify_tokens_mutations_with_params,
+};
 use voyager_lex::{DialectConfig, Span, Token};
 
 /// Legacy lexical mutation classification result.
@@ -174,12 +177,21 @@ pub fn classify_statement_governance_for_syntax(
     statement: &str,
     syntax: GovernanceSyntax,
 ) -> StatementMutationInfo {
+    classify_statement_governance_for_syntax_with_params(statement, syntax, None)
+}
+
+pub(crate) fn classify_statement_governance_for_syntax_with_params(
+    statement: &str,
+    syntax: GovernanceSyntax,
+    params: Option<&dyn ParamSafetyLookup>,
+) -> StatementMutationInfo {
     match syntax {
         GovernanceSyntax::Sql => classify_statement_governance_for_dialect(
             statement,
             DialectConfig::SQL_POSTGRES,
             false,
             0,
+            params,
         ),
         GovernanceSyntax::Cypher => {
             let info = classify_statement_governance_for_dialect(
@@ -187,6 +199,7 @@ pub fn classify_statement_governance_for_syntax(
                 DialectConfig::CYPHER_NEO4J,
                 false,
                 0,
+                params,
             );
             let Some(decoded) = decode_cypher_escapes_impl(statement) else {
                 return info;
@@ -198,6 +211,7 @@ pub fn classify_statement_governance_for_syntax(
                     DialectConfig::CYPHER_NEO4J,
                     false,
                     0,
+                    params,
                 ),
             )
         }
@@ -227,6 +241,7 @@ pub fn classify_statement_governance_for_syntax(
                     true,
                     0,
                     &cypher_ignored_spans,
+                    params,
                 )
             };
             let mut cypher = if cypher_lex.saw_error {
@@ -240,6 +255,7 @@ pub fn classify_statement_governance_for_syntax(
                     true,
                     0,
                     &sql_ignored_spans,
+                    params,
                 )
             };
             if let Some(decoded) = decode_cypher_escapes_impl(statement) {
@@ -250,6 +266,7 @@ pub fn classify_statement_governance_for_syntax(
                         DialectConfig::CYPHER_NEO4J,
                         true,
                         0,
+                        params,
                     ),
                 );
             }
@@ -270,6 +287,7 @@ pub fn classify_statement_governance_for_syntax(
                         true,
                         0,
                         &cypher_ignored_spans,
+                        params,
                     );
                     sql = merge_sql_cypher_whitespace_fallback(sql, sql_dual);
                 }
@@ -282,7 +300,13 @@ pub fn classify_statement_governance_for_syntax(
 /// Classifies the Cypher governance reading of text whose `\uXXXX` escapes were already decoded.
 #[must_use]
 pub fn classify_cypher_governance_reading(statement: &str) -> StatementMutationInfo {
-    classify_statement_governance_for_dialect(statement, DialectConfig::CYPHER_NEO4J, false, 0)
+    classify_statement_governance_for_dialect(
+        statement,
+        DialectConfig::CYPHER_NEO4J,
+        false,
+        0,
+        None,
+    )
 }
 
 fn unrecognized_statement_info() -> StatementMutationInfo {
@@ -313,6 +337,7 @@ fn classify_statement_governance_for_dialect(
     dialect: DialectConfig,
     reject_nested_block_comments: bool,
     depth: usize,
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementMutationInfo {
     if depth > MAX_GOVERNANCE_DEPTH {
         return unrecognized_statement_info();
@@ -329,9 +354,14 @@ fn classify_statement_governance_for_dialect(
         reject_nested_block_comments,
         depth,
         &[],
+        params,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal governance adapter passes optional parameter safety lookup"
+)]
 fn classify_tokens_governance_for_dialect(
     statement: &str,
     dialect: DialectConfig,
@@ -340,18 +370,20 @@ fn classify_tokens_governance_for_dialect(
     reject_nested_block_comments: bool,
     depth: usize,
     ignored_anomaly_spans: &[Span],
+    params: Option<&dyn ParamSafetyLookup>,
 ) -> StatementMutationInfo {
     if depth > MAX_GOVERNANCE_DEPTH {
         return unrecognized_statement_info();
     }
 
     let allow_entity_replace = !dialect.dollar_quotes;
-    let (mut mutations, saw_lexical_anomaly) = classify_tokens_mutations(
+    let (mut mutations, saw_lexical_anomaly) = classify_tokens_mutations_with_params(
         tokens,
         statement,
         dialect,
         allow_entity_replace,
         ignored_anomaly_spans,
+        params,
     );
     let procedure_allowlist = procedure_allowlist_for_dialect(dialect);
     let mut recognized = (!reject_nested_block_comments || !saw_nested_block_comment)
@@ -379,6 +411,7 @@ fn classify_tokens_governance_for_dialect(
                     DialectConfig::CYPHER_AGE_BODY,
                     reject_nested_block_comments,
                     depth + 1,
+                    params,
                 );
                 if body_info.contains_destructive_mutation {
                     mutations.contains_destructive_mutation = true;
@@ -689,6 +722,7 @@ mod tests {
             DialectConfig::CYPHER_AGE_BODY,
             false,
             MAX_GOVERNANCE_DEPTH,
+            None,
         );
         assert!(at_limit.recognized);
 
@@ -697,6 +731,7 @@ mod tests {
             DialectConfig::CYPHER_AGE_BODY,
             false,
             MAX_GOVERNANCE_DEPTH + 1,
+            None,
         );
         assert!(!over_limit.recognized);
         assert!(!over_limit.contains_mutation);

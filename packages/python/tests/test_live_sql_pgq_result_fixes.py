@@ -227,8 +227,7 @@ def duck_session() -> Iterator[Session]:
 
 def _rows(session: Session, query: Query, dialect: str, params: dict[str, Any] | None = None):
     compiled = query.compile(dialect, graph_name=GRAPH)
-    merged = {**compiled.parameters, **(params or {})}
-    return [dict(row) for row in session.execute(compiled.statement, merged).all()]
+    return [dict(row) for row in session.execute(compiled, params or None).all()]
 
 
 def _neo_rows(driver: Any, query: Query, params: dict[str, Any] | None = None):
@@ -495,12 +494,10 @@ def test_live_sql_pgq_to_integer_string_boundaries_and_overflow(
         ]:
             compiled_literal = literal_query.compile(dialect, graph_name=GRAPH)
             with pytest.raises(expected_errors):
-                session.execute(compiled_literal.statement, compiled_literal.parameters).all()
+                session.execute(compiled_literal).all()
             compiled_param = param_query.compile(dialect, graph_name=GRAPH)
             with pytest.raises(expected_errors):
-                session.execute(
-                    compiled_param.statement, {**compiled_param.parameters, "v": value}
-                ).all()
+                session.execute(compiled_param, {"v": value}).all()
 
 
 def test_live_sql_pgq_to_float_fresh_plan_overflow_and_negative_zero(
@@ -533,12 +530,7 @@ def test_live_sql_pgq_to_float_fresh_plan_overflow_and_negative_zero(
             pool_size=1,
         )
         try:
-            rows = [
-                dict(row)
-                for row in fresh.execute(
-                    compiled.statement, {**compiled.parameters, "v": value}
-                ).all()
-            ]
+            rows = [dict(row) for row in fresh.execute(compiled, {"v": value}).all()]
         finally:
             fresh.close()
         actual = _normalise_rows(rows)
@@ -590,13 +582,9 @@ def test_live_sql_pgq_long_fraction_string_conversions(
     pg_compiled = param_query.compile("sql_pgq", graph_name=GRAPH)
     for value in values[:3]:
         with pytest.raises((VoyagerError, RuntimeError)):
-            pg19_session.execute(
-                pg_compiled.statement, {**pg_compiled.parameters, "v": value}
-            ).all()
+            pg19_session.execute(pg_compiled, {"v": value}).all()
     duck_compiled = param_query.compile("duck_pgq", graph_name=GRAPH)
-    duck_row = duck_session.execute(
-        duck_compiled.statement, {**duck_compiled.parameters, "v": values[1]}
-    ).all()
+    duck_row = duck_session.execute(duck_compiled, {"v": values[1]}).all()
     assert [dict(row) for row in duck_row] == [{"v": 10}]
     shift_query = param_query
     assert _normalise_rows(_rows(pg19_session, shift_query, "sql_pgq", {"v": values[3]})) == [
@@ -778,7 +766,7 @@ def test_live_sql_pgq_left_right_size_and_round(
         ]:
             compiled = query.compile(dialect, graph_name=GRAPH)
             with pytest.raises(expected_errors):
-                session.execute(compiled.statement, {**compiled.parameters, "n": -1}).all()
+                session.execute(compiled, {"n": -1}).all()
 
 
 def test_live_sql_pgq_size_parameters_and_map_refusal(

@@ -471,10 +471,9 @@ def test_live_pg19_vs_neo4j_sql_pgq_functions() -> None:
                 try:
                     for name, query, params in _differential_queries():
                         compiled = query.compile("sql_pgq", graph_name=GRAPH_NAME)
-                        merged = {**compiled.parameters, **params}
 
-                        bridge_rows = bridge_session.execute(compiled.statement, merged).all()
-                        native_rows = native_session.execute(compiled.statement, merged).all()
+                        bridge_rows = bridge_session.execute(compiled, params or None).all()
+                        native_rows = native_session.execute(compiled, params or None).all()
                         assert len(bridge_rows) == 1, f"PG19 bridge {name}: {bridge_rows}"
                         assert len(native_rows) == 1, f"PG19 native {name}: {native_rows}"
 
@@ -528,8 +527,7 @@ def test_live_duckpgq_vs_neo4j_sql_pgq_functions() -> None:
 
         for name, query, params in _differential_queries():
             compiled = query.compile("duckpgq", graph_name=GRAPH_NAME)
-            merged = {**compiled.parameters, **params}
-            rows = session.execute(compiled.statement, merged).all()
+            rows = session.execute(compiled, params or None).all()
             assert len(rows) == 1, f"DuckPGQ {name}: {rows}"
             actual = _normalize_value(rows[0]["v"])
             if name == "round_2arg":

@@ -44,7 +44,6 @@ pub(crate) fn first_mutation_clause(arena: &QueryAstArena) -> Option<&'static st
     arena.nodes().iter().find_map(node_mutation_clause_name)
 }
 
-/// Returns the canonical keyword of the first destructive mutation clause in `arena`, if any.
 pub(crate) fn first_destructive_clause(arena: &QueryAstArena) -> Option<&'static str> {
     arena.nodes().iter().find_map(|node| {
         if node_is_destructive_mutation(node) {

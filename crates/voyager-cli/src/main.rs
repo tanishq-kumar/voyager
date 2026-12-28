@@ -340,7 +340,9 @@ enum Commands {
                       Because ANALYZE executes the statement it fails closed: a raw statement on a \
                       protected profile is refused unless --allow-destructive is given, a read-only \
                       FalkorDB profile over Redis refuses raw --analyze (GRAPH.PROFILE has no read-only \
-                      mode), and compiled input uses its mutation flags (unknown means mutating). Bolt \
+                      mode), and compiled input runs parameter-aware statement classification under \
+                      FalkorDB rules alongside its mutation flags (unknown or mutating statements \
+                      are refused). Bolt \
                       mode `r` and PostgreSQL read-only transactions still reject hidden writes on the \
                       other engines; FalkorDB over Bolt ignores Bolt mode `r`, and any Bolt server whose \
                       product is not positively recognised as Neo4j or Memgraph (including unrecognised \

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 from conftest import get_test_host
 from voyager_ogm import (
+    CompiledQuery,
     Query,
     Session,
     VoyagerError,
@@ -681,8 +682,14 @@ def _assert_live_selectin_parity(
             rel_type=rel_type,
             graph_name=graph_name,
         )
-        selectin_params = {**selectin_base_params, "keys": keys}
-        rows = session.execute(selectin_stmt, selectin_params).all()
+        rows = session.execute(
+            CompiledQuery(
+                statement=selectin_stmt,
+                parameters=selectin_base_params,
+                dialect=dialect,
+            ),
+            {"keys": keys},
+        ).all()
 
         grouped: dict[str, list[tuple[str, str, int, int]]] = {k: [] for k in keys}
         for row in rows:
@@ -737,7 +744,13 @@ def _assert_live_selectin_parity(
                 source_id=src_id,
                 graph_name=graph_name,
             )
-            lazy_rows = session.execute(lazy_stmt, lazy_params).all()
+            lazy_rows = session.execute(
+                CompiledQuery(
+                    statement=lazy_stmt,
+                    parameters=lazy_params,
+                    dialect=dialect,
+                )
+            ).all()
             expected = sorted(
                 (
                     str(_decode_age(r["id"]) if decode_age else r["id"]),

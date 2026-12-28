@@ -459,27 +459,32 @@ class TestGovernanceCoverage:
         finally:
             session.close()
 
-    def test_hand_built_compiled_query_has_unknown_metadata(self) -> None:
+    def test_hand_built_compiled_query_enforces_statement_policy(self) -> None:
         from voyager_ogm.query import CompiledQuery
 
-        compiled = CompiledQuery(statement="CREATE (n) RETURN n", parameters={})
-        assert compiled.contains_mutation is None
-        assert compiled.contains_destructive_mutation is None
+        compiled_write = CompiledQuery(statement="CREATE (n) RETURN n", parameters={})
+        assert compiled_write.contains_mutation is None
+        assert compiled_write.contains_destructive_mutation is None
         bridge = MockBridge()
         session = Session(bridge, read_only=True)
         try:
-            # Unknown metadata is treated like a raw string: only the wire enforces it.
-            session.execute(compiled)
+            with pytest.raises(ReadOnlyViolation):
+                session.execute(compiled_write)
+            compiled_read = CompiledQuery(statement="MATCH (n) RETURN n", parameters={})
+            session.execute(compiled_read)
             assert len(bridge.executed_queries) == 1
         finally:
             session.close()
 
-    def test_raw_statement_is_not_keyword_scanned_for_protected(self) -> None:
+    def test_raw_statement_is_classified_for_protected(self) -> None:
         bridge = MockBridge()
         session = Session(bridge, protected=True)
         try:
-            session.execute("MATCH (p) DETACH DELETE p")
+            session.execute("MATCH (n) RETURN n")
             assert len(bridge.executed_queries) == 1
+            with pytest.raises(VoyagerError) as exc_info:
+                session.execute("MATCH (p) DETACH DELETE p")
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
         finally:
             session.close()
 
@@ -1068,3 +1073,365 @@ class TestPerCallReadOnlyPaths:
             read_only_session.execute_to_arrow(_read_query(), read_only=False)
         finally:
             read_only_session.close()
+
+
+class TestCompiledAndBridgeGovernance:
+    def test_reserved_runtime_parameter_keys_refused_in_every_mode(self) -> None:
+        from unittest.mock import MagicMock
+
+        from voyager_ogm.ingestion import BulkIngestionBatch
+        from voyager_ogm.models import Node
+        from voyager_ogm.query import CompiledQuery
+
+        class ZzGovItem(Node):
+            __label__ = "ZzGovItem"
+            name: str
+
+        class _ReservedKeyPlan(BulkIngestionPlan):
+            def __init__(self, reserved_key: str) -> None:
+                super().__init__(
+                    statement="UNWIND $batch AS row CREATE (n:ZzGovItem) SET n = row",
+                    total_records=1,
+                    batch_size=1,
+                    dialect="cypher",
+                    batches_data=[[{"name": "a"}]],
+                )
+                self._reserved_key = reserved_key
+
+            def __iter__(self):
+                yield BulkIngestionBatch(
+                    batch_index=0,
+                    statement=self.statement,
+                    parameters={"batch": [{"name": "a"}], self._reserved_key: None},
+                    record_count=1,
+                )
+
+        q = Query.match("n").set(**{"n.p": "keep"}).return_("n")
+        cq = CompiledQuery(statement="MATCH (n) SET n.p = $__v0 RETURN n", parameters={"__v0": "x"})
+        cq_sql = CompiledQuery(
+            statement="SELECT * FROM zz_t WHERE a = $x",
+            parameters={"x": 1},
+            dialect="sql_pgq",
+        )
+
+        for key in ("__v0", "__V0", "__v_override", "__v12"):
+            plan = _ReservedKeyPlan(key)
+            for ro, prot in ((False, False), (True, False), (False, True)):
+                sess = Session(MockBridge(), read_only=ro, protected=prot)
+                try:
+                    for target in (
+                        "MATCH (n) RETURN n",
+                        q,
+                        cq,
+                        CompiledQuery(statement="RETURN 1", parameters={}),
+                    ):
+                        with pytest.raises(VoyagerInputValueError) as exc_info:
+                            sess.execute(target, parameters={key: None})
+                        assert exc_info.value.code == "INVALID_INPUT"
+                    with pytest.raises(VoyagerInputValueError) as exc_info:
+                        with sess.transaction() as tx:
+                            tx.execute("RETURN 1", parameters={key: "x"})
+                    assert exc_info.value.code == "INVALID_INPUT"
+                finally:
+                    sess.close()
+
+            with Session(MockBridge()) as bulk_sess:
+                with pytest.raises(VoyagerInputValueError) as exc_info:
+                    bulk_sess.run_bulk(plan)
+                assert exc_info.value.code == "INVALID_INPUT"
+
+            with pytest.raises(VoyagerInputValueError) as exc_info:
+                cq_sql.for_psycopg(parameters={key: None})
+            assert exc_info.value.code == "INVALID_INPUT"
+
+            with Session(_ExplodingBridge(), protected=True) as prot_sess:
+                with pytest.raises(VoyagerInputValueError) as exc_info:
+                    prot_sess.execute(q, parameters={key: None})
+                assert exc_info.value.code == "INVALID_INPUT"
+
+            async def _async_check(
+                param_key: str = key, bulk_plan: _ReservedKeyPlan = plan
+            ) -> None:
+                asess = AsyncSession(AsyncMockBridge())
+                try:
+                    with pytest.raises(VoyagerInputValueError) as exc_info:
+                        await asess.execute("RETURN 1", parameters={param_key: None})
+                    assert exc_info.value.code == "INVALID_INPUT"
+                    with pytest.raises(VoyagerInputValueError) as exc_info:
+                        async with asess.transaction() as tx:
+                            await tx.execute(q, parameters={param_key: "x"})
+                    assert exc_info.value.code == "INVALID_INPUT"
+                    with pytest.raises(VoyagerInputValueError) as exc_info:
+                        await asess.run_bulk(bulk_plan)
+                    assert exc_info.value.code == "INVALID_INPUT"
+                finally:
+                    await asess.close()
+
+            asyncio.run(_async_check())
+
+        assert ZzGovItem.__label__ == "ZzGovItem"
+        MagicMock()
+
+    def test_protected_session_resolves_query_compiled_and_raw_post_merge(self) -> None:
+        from voyager_ogm.query import CompiledQuery
+
+        bridge = MockBridge()
+        sess = Session(bridge, protected=True)
+        try:
+            q_safe = Query.match("n").set(**{"n.name": "alice"}).return_("n")
+            sess.execute(q_safe)
+            assert len(bridge.executed_queries) == 1
+
+            q_null = Query.match("n").set(**{"n.name": None}).return_("n")
+            with pytest.raises(VoyagerError) as exc_info:
+                sess.execute(q_null)
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+
+            q_remove = Query.match("n").remove("n.name").return_("n")
+            with pytest.raises(VoyagerError) as exc_info:
+                sess.execute(q_remove)
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+
+            c_param = CompiledQuery(
+                statement="MATCH (n) SET n.name = $val RETURN n",
+                parameters={},
+                contains_mutation=True,
+                contains_destructive_mutation=False,
+            )
+            sess.execute(c_param, parameters={"val": "alice"})
+            assert len(bridge.executed_queries) == 2
+
+            with pytest.raises(VoyagerError) as exc_info:
+                sess.execute(c_param, parameters={"val": None})
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+
+            with pytest.raises(VoyagerError) as exc_info:
+                sess.execute(c_param, parameters={})
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+
+            forged = CompiledQuery(
+                statement="MATCH (n) DETACH DELETE n",
+                parameters={},
+                contains_mutation=False,
+                contains_destructive_mutation=False,
+            )
+            with pytest.raises(VoyagerError) as exc_info:
+                sess.execute(forged)
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+
+            null_compiled = CompiledQuery(
+                statement="MATCH (n) SET n.name = $val RETURN n",
+                parameters={"val": None},
+                contains_mutation=True,
+                contains_destructive_mutation=False,
+            )
+            with pytest.raises(VoyagerError) as exc_info:
+                sess.execute(null_compiled)
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+
+            safe_compiled = CompiledQuery(
+                statement="CREATE (n:Person {name: $__v0}) RETURN n",
+                parameters={"__v0": "alice"},
+                contains_mutation=True,
+                contains_destructive_mutation=False,
+            )
+            sess.execute(safe_compiled)
+            assert len(bridge.executed_queries) == 3
+
+            raw_unknown = CompiledQuery(statement="CREATE (m:Person) RETURN m", parameters={})
+            with pytest.raises(VoyagerError) as exc_info:
+                sess.execute(raw_unknown)
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+
+            sess.execute("SELECT 1")
+            sess.execute("MATCH (n) RETURN n")
+            assert len(bridge.executed_queries) == 5
+        finally:
+            sess.close()
+
+    def test_postgres_bridge_read_only_blocks_do_copy_and_uses_scs(self) -> None:
+        from unittest.mock import MagicMock
+
+        from voyager_ogm.bridges.postgres import AsyncPostgresBridge, PostgresBridge
+
+        class FakePgConn:
+            def __init__(self, scs: bool) -> None:
+                self.pgconn = True
+                self.prepare_threshold = 0
+                self.autocommit = True
+                self.executed: list[tuple[str, Any]] = []
+
+                class _Info:
+                    def parameter_status(self, key: str | bytes) -> str | bytes | None:
+                        if key in ("standard_conforming_strings", b"standard_conforming_strings"):
+                            return "on" if scs else "off"
+                        return None
+
+                self.info = _Info()
+
+            def cursor(self, *args: Any, **kwargs: Any) -> Any:
+                parent = self
+
+                class _Cur:
+                    description = None
+                    statusmessage = "SELECT 1"
+
+                    def __enter__(self) -> _Cur:
+                        return self
+
+                    def __exit__(self, *exc: Any) -> None:
+                        return None
+
+                    def execute(self, stmt: str, params: Any = None, **kw: Any) -> None:
+                        parent.executed.append((stmt, params))
+
+                    def fetchall(self) -> list[tuple[Any, ...]]:
+                        return []
+
+                    def close(self) -> None:
+                        return None
+
+                return _Cur()
+
+            def transaction(self) -> Any:
+                return MagicMock()
+
+        conn_on = FakePgConn(scs=True)
+        bridge = PostgresBridge(conn_on, dialect="sql_pgq", read_only=True)
+        for bad_stmt in ("DO $$ BEGIN PERFORM 1; END $$", "COPY zz_t TO '/tmp/out.csv'"):
+            for fn in (
+                lambda s=bad_stmt: bridge.execute(s),
+                lambda s=bad_stmt: bridge.execute_to_arrow(s),
+                lambda s=bad_stmt: bridge.execute_to_polars(s),
+                lambda s=bad_stmt: bridge.stream(s),
+            ):
+                with pytest.raises(ReadOnlyViolation):
+                    fn()
+            tx = bridge.begin_transaction()
+            try:
+                with pytest.raises(ReadOnlyViolation):
+                    tx.execute(bad_stmt)
+            finally:
+                tx.rollback()
+        assert all("DO " not in stmt and "COPY " not in stmt for stmt, _ in conn_on.executed)
+
+        async def _async_pg() -> None:
+            abridge = AsyncPostgresBridge(conn_on, dialect="sql_pgq", read_only=True)
+            with pytest.raises(ReadOnlyViolation):
+                await abridge.execute("COPY zz_t TO '/tmp/out.csv'")
+
+        asyncio.run(_async_pg())
+
+        conn_off = FakePgConn(scs=False)
+        bridge_off = PostgresBridge(conn_off, dialect="sql_pgq", read_only=True)
+        with pytest.raises(VoyagerError) as exc_info:
+            bridge_off.execute("SELECT '\\'")
+        assert exc_info.value.code == "UNTERMINATED_QUERY_TEXT"
+
+    def test_duckdb_bridge_read_only_policy_and_autoinstall(self, tmp_path: Any) -> None:
+        import duckdb
+        from voyager_ogm.bridges.duckdb import AsyncDuckDbBridge, DuckDbBridge
+
+        db_file = tmp_path / "zz_ro.duckdb"
+        csv_file = tmp_path / "zz_data.csv"
+        csv_file.write_text("id,k,v\n1,a,10\n", encoding="utf-8")
+        parquet_file = tmp_path / "zz_data.parquet"
+        wcon = duckdb.connect(str(db_file))
+        wcon.execute("CREATE TABLE zz_t (id INT, k VARCHAR, v INT)")
+        wcon.execute("INSERT INTO zz_t VALUES (1, 'a', 10)")
+        wcon.execute('CREATE TABLE "My Table" (id INT)')
+        wcon.execute('INSERT INTO "My Table" VALUES (7)')
+        wcon.execute(f"COPY zz_t TO '{parquet_file}' (FORMAT PARQUET)")
+        wcon.close()
+
+        rcon = duckdb.connect(str(db_file), read_only=True)
+        try:
+            bridge = DuckDbBridge(rcon)
+            bridge.read_only = True
+            autoinstall_row = rcon.execute(
+                "SELECT current_setting('autoinstall_known_extensions')"
+            ).fetchone()
+            assert autoinstall_row is not None
+            assert autoinstall_row[0] is False
+
+            assert bridge.execute("SELECT * FROM zz_t") == [{"id": 1, "k": "a", "v": 10}]
+            assert bridge.execute("FROM zz_t") == [{"id": 1, "k": "a", "v": 10}]
+            assert bridge.execute("FROM main.zz_t") == [{"id": 1, "k": "a", "v": 10}]
+            assert bridge.execute('FROM "My Table"') == [{"id": 7}]
+            assert bridge.execute(f"FROM read_parquet('{parquet_file}')") == [
+                {"id": 1, "k": "a", "v": 10}
+            ]
+            assert bridge.execute(f"FROM read_csv('{csv_file}', header := true)") == [
+                {"id": 1, "k": "a", "v": 10}
+            ]
+            assert bridge.execute("FROM range(3)") == [{"range": 0}, {"range": 1}, {"range": 2}]
+            assert len(bridge.execute("PIVOT zz_t ON k USING sum(v)")) == 1
+            assert len(bridge.execute("UNPIVOT zz_t ON id, v")) == 2
+            assert len(bridge.execute("DESCRIBE zz_t")) >= 1
+
+            for blocked in (
+                "ATTACH ':memory:' AS zz_mem",
+                "COPY zz_t TO 'zz_out.csv'",
+                "EXPORT DATABASE 'zz_dir'",
+                "INSTALL httpfs",
+                "INSERT OR REPLACE INTO zz_t VALUES (1, 'b', 20)",
+                "FROM query('SELECT 1')",
+                "FROM query('DROP TABLE zz_t')",
+                "FROM U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE zz_t')",
+                "FROM main.U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE zz_t')",
+                "FROM U&\"qu!0065ry_table\" UESCAPE '!' ('zz_t')",
+                "EXPLAIN FROM U&\"qu!0065ry\" UESCAPE '!' ('DROP TABLE zz_t')",
+                'FROM "checkpoint"()',
+                "FROM `checkpoint`()",
+                "FROM checkpoint()",
+                "FROM force_checkpoint()",
+                "FROM truncate_duckdb_logs()",
+                "FROM enable_logging('QueryLog')",
+                "FROM disable_logging()",
+                "FROM create_external_resource('x')",
+                "FROM json_execute_serialized_sql('{\"statements\":[]}')",
+                "PIVOT zz_t ON k USING json_execute_serialized_sql('{}')",
+                "FROM \"read_parquet\"('x')",
+                "FROM main.read_parquet('x')",
+                'FROM U&"zz_t"',
+                "FROM zz_t UESCAPE '!'",
+            ):
+                for fn in (
+                    lambda s=blocked: bridge.execute(s),
+                    lambda s=blocked: bridge.stream(s),
+                    lambda s=blocked: bridge.execute_to_arrow(s),
+                    lambda s=blocked: bridge.execute_to_polars(s),
+                ):
+                    with pytest.raises(ReadOnlyViolation):
+                        fn()
+                tx = bridge.begin_transaction()
+                try:
+                    with pytest.raises(ReadOnlyViolation):
+                        tx.stream(blocked)
+                finally:
+                    tx.rollback()
+
+            class _FakeDuckNoLoad:
+                def execute(self, stmt: str, params: Any = None) -> Any:
+                    if stmt.strip().upper().startswith("LOAD"):
+                        raise RuntimeError("not installed")
+                    if "duckdb_extensions()" in stmt:
+                        return type("_Res", (), {"fetchone": staticmethod(lambda: (False,))})()
+                    return type("_Res", (), {"fetchone": staticmethod(lambda: None)})()
+
+            fake_bridge = DuckDbBridge(_FakeDuckNoLoad(), install_duckpgq=True)
+            fake_bridge.read_only = True
+            with pytest.raises(ReadOnlyViolation):
+                fake_bridge.ensure_duckpgq()
+
+            async def _async_duck() -> None:
+                abridge = AsyncDuckDbBridge(rcon)
+                abridge.read_only = True
+                rows = await abridge.execute("FROM zz_t")
+                assert rows == [{"id": 1, "k": "a", "v": 10}]
+                with pytest.raises(ReadOnlyViolation):
+                    await abridge.execute("INSERT OR REPLACE INTO zz_t VALUES (2, 'b', 30)")
+
+            asyncio.run(_async_duck())
+        finally:
+            rcon.close()

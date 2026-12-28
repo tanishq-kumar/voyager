@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from conftest import get_test_host, is_port_open
 from voyager_ogm import (
+    CompiledQuery,
     Field,
     Mapped,
     Node,
@@ -120,7 +121,13 @@ def assert_optimizer_levels_agree(
                     optimization_level=level,
                 )
                 stmt = compiled_dict["statement"]
-                rows = session.execute(stmt, compiled_dict["parameters"]).all()
+                rows = session.execute(
+                    CompiledQuery(
+                        statement=stmt,
+                        parameters=compiled_dict["parameters"],
+                        dialect=dialect,
+                    )
+                ).all()
             else:
                 compiled = query.compile(
                     dialect,

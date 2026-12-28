@@ -194,11 +194,15 @@ class CompiledQuery:
         execution_mode: Query execution mode ('normal', 'explain', 'profile', 'explain_and_profile').
         columns: List of projected column metadata items.
         contains_mutation: Whether the compiled AST has a mutating clause, or ``None``
-            when the value was hand-built or its serialized field is absent. An explicit
-            serialized ``false`` is trusted; ``None`` is treated like a raw statement by
-            protected and read-only sessions (wire enforcement only).
+            when the value was hand-built or its serialized field is absent. Protected
+            and read-only execution always runs parameter-aware lexical classification
+            over the merged parameters; an explicit ``True`` escalates the verdict,
+            ``False`` never weakens lexical classification, and ``None`` leaves the
+            verdict to lexical classification and session policy (using raw-statement
+            policy rules when ``contains_destructive_mutation`` is ``None``).
         contains_destructive_mutation: Whether the compiled AST has a destructive clause,
-            or ``None`` when unknown.
+            or ``None`` when unknown. When ``None``, protected execution applies raw
+            statement policy rules instead of compiled-only rules.
         mutation_clause: Canonical keyword of the first mutating clause, if known.
         destructive_clause: Canonical keyword of the first destructive clause, if known.
     """
@@ -226,9 +230,11 @@ class CompiledQuery:
         text and parameters :class:`~voyager_ogm.bridge.PostgresBridge` sends
         for the statement with the same values. Caller values in ``parameters``
         are merged over ``self.parameters`` exactly as
-        ``Session.execute(compiled, parameters)`` merges them: a runtime value
-        wins on a name collision and a ``RUNTIME_PARAM_KEY_COLLISION`` warning
-        names the key.
+        ``Session.execute(compiled, parameters)`` merges them: runtime parameter
+        keys using the reserved ``__v`` prefix (ASCII case-insensitive) raise
+        ``VoyagerInputValueError`` with code ``INVALID_INPUT``, and a runtime value
+        wins on a name collision with a ``RUNTIME_PARAM_KEY_COLLISION`` warning
+        naming the key.
 
         When the merged parameter map is non-empty, a literal ``%`` is doubled,
         SQL/PGQ ``$name`` placeholders become ``%s``, and an Apache AGE
@@ -248,6 +254,9 @@ class CompiledQuery:
         string is not checked.
 
         Raises:
+            VoyagerInputValueError: Subclass of ``VoyagerError`` with code
+                ``INVALID_INPUT`` when any runtime parameter key in ``parameters``
+                uses the compiler-reserved ``__v`` prefix.
             VoyagerError: With code ``UNSUPPORTED_DIALECT`` when ``dialect`` is
                 missing or is not a PostgreSQL dialect this helper can format.
             VoyagerError: With code ``INVALID_INPUT`` when a ``$name``

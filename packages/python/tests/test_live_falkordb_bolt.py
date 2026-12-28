@@ -22,6 +22,7 @@ from conftest import (
 )
 from voyager_ogm import (
     AsyncSession,
+    CompiledQuery,
     NativeClient,
     Query,
     ReadOnlyViolation,
@@ -87,7 +88,7 @@ def _require_falkordb_bolt() -> None:
 
 def _execute_query(session: Session, query: Query) -> list[dict[str, object]]:
     compiled = query.compile("falkordb")
-    return session.execute(compiled.statement, compiled.parameters).records
+    return session.execute(compiled).records
 
 
 class _BoltFrameCounter:
@@ -267,13 +268,13 @@ def test_live_falkordb_bolt_native_read_only_rejects_writes_and_allows_reads() -
         ]:
             compiled = query.compile("falkordb")
             with pytest.raises(ReadOnlyViolation) as exc_info:
-                session.execute(compiled.statement, compiled.parameters)
+                session.execute(compiled)
             assert exc_info.value.code == "READ_ONLY_VIOLATION", what
 
         with pytest.raises(VoyagerError) as tx_exc:
             with session.transaction() as tx:
                 compiled_create = create.compile("falkordb")
-                tx.execute(compiled_create.statement, compiled_create.parameters)
+                tx.execute(compiled_create)
         assert tx_exc.value.code == "UNSUPPORTED_FEATURE"
         assert "ROLLBACK" in str(tx_exc.value)
 
@@ -296,14 +297,18 @@ def _compile(query: Query) -> tuple[str, dict[str, object]]:
 def _bridge_count(session: Session, label: str) -> int:
     count_query = Query.match_node("n", labels=[label]).return_(total=fn.count(col("n")))
     statement, parameters = _compile(count_query)
-    records = session.execute(statement, parameters).records
+    records = session.execute(
+        CompiledQuery(statement=statement, parameters=parameters, dialect="falkordb")
+    ).records
     return int(records[0]["total"])
 
 
 async def _async_bridge_count(session: AsyncSession, label: str) -> int:
     count_query = Query.match_node("n", labels=[label]).return_(total=fn.count(col("n")))
     statement, parameters = _compile(count_query)
-    result = await session.execute(statement, parameters)
+    result = await session.execute(
+        CompiledQuery(statement=statement, parameters=parameters, dialect="falkordb")
+    )
     return int(result.records[0]["total"])
 
 
@@ -349,9 +354,17 @@ async def test_live_falkordb_bolt_bridge_read_only_rejects_writes_and_allows_rea
                 before = _bridge_count(sync_session, label)
                 with pytest.raises(ReadOnlyViolation) as exc_info:
                     if lane == "execute":
-                        sync_session.execute(statement, parameters)
+                        sync_session.execute(
+                            CompiledQuery(
+                                statement=statement, parameters=parameters, dialect="falkordb"
+                            )
+                        )
                     elif lane == "stream":
-                        sync_session.stream(statement, parameters)
+                        sync_session.stream(
+                            CompiledQuery(
+                                statement=statement, parameters=parameters, dialect="falkordb"
+                            )
+                        )
                     elif lane == "bridge_execute":
                         sync_session.bridge.execute(statement, parameters)
                     else:
@@ -360,27 +373,35 @@ async def test_live_falkordb_bolt_bridge_read_only_rejects_writes_and_allows_rea
                 assert (before, _bridge_count(sync_session, label)) == (0, 0), f"sync {what} {lane}"
 
         create_statement, create_parameters = _compile(create)
+        compiled_create = CompiledQuery(
+            statement=create_statement, parameters=create_parameters, dialect="falkordb"
+        )
         for lane in ("transaction_execute", "transaction_stream"):
             before = _bridge_count(sync_session, label)
             with pytest.raises(VoyagerError) as exc_info:
                 with sync_session.transaction() as tx:
                     if lane == "transaction_execute":
-                        tx.execute(create_statement, create_parameters)
+                        tx.execute(compiled_create)
                     else:
-                        tx.stream(create_statement, create_parameters)
+                        tx.stream(compiled_create)
             assert exc_info.value.code == "UNSUPPORTED_FEATURE", f"sync {lane}"
             assert "ROLLBACK" in str(exc_info.value), f"sync {lane}"
             assert (before, _bridge_count(sync_session, label)) == (0, 0), f"sync {lane}"
 
         read_statement, read_parameters = _compile(read)
-        assert sync_session.execute(read_statement, read_parameters).records == []
+        compiled_read = CompiledQuery(
+            statement=read_statement, parameters=read_parameters, dialect="falkordb"
+        )
+        assert sync_session.execute(compiled_read).records == []
         assert _bridge_count(sync_session, label) == 0
 
         for what, query in mutations:
             statement, parameters = _compile(query)
             before = await _async_bridge_count(async_session, label)
             with pytest.raises(ReadOnlyViolation) as exc_info:
-                await async_session.execute(statement, parameters)
+                await async_session.execute(
+                    CompiledQuery(statement=statement, parameters=parameters, dialect="falkordb")
+                )
             assert exc_info.value.code == "READ_ONLY_VIOLATION", f"async execute {what}"
             assert (before, await _async_bridge_count(async_session, label)) == (0, 0), (
                 f"async execute {what}"
@@ -393,21 +414,21 @@ async def test_live_falkordb_bolt_bridge_read_only_rejects_writes_and_allows_rea
             )
             with pytest.raises(VoyagerError) as exc_info:
                 if lane == "stream":
-                    await async_session.stream(create_statement, create_parameters)
+                    await async_session.stream(compiled_create)
                 elif lane == "bridge_execute":
                     await async_session.bridge.execute(create_statement, create_parameters)
                 elif lane == "transaction_execute":
                     async with async_session.transaction() as tx:
-                        await tx.execute(create_statement, create_parameters)
+                        await tx.execute(compiled_create)
                 else:
                     async with async_session.transaction() as tx:
-                        await tx.stream(create_statement, create_parameters)
+                        await tx.stream(compiled_create)
             assert exc_info.value.code == expected_code, f"async {lane}"
             assert (before, await _async_bridge_count(async_session, label)) == (0, 0), (
                 f"async {lane}"
             )
 
-        read_result = await async_session.execute(read_statement, read_parameters)
+        read_result = await async_session.execute(compiled_read)
         assert read_result.records == []
         assert await _async_bridge_count(async_session, label) == 0
     finally:
@@ -495,14 +516,19 @@ def test_live_falkordb_bolt_bridge_timeout_reads_committed_data() -> None:
 
     session = Session(FALKOR_BOLT_URI, dialect="falkordb", backend="bridge", pool_size=1)
     try:
-        session.execute(create_statement, create_parameters)
+        session.execute(
+            CompiledQuery(
+                statement=create_statement, parameters=create_parameters, dialect="falkordb"
+            )
+        )
         with pytest.raises(VoyagerError) as exc_info:
             session.transaction()
         assert exc_info.value.code == "UNSUPPORTED_FEATURE"
         with pytest.warns(VoyagerDriverWarning, match="DRIVER_OPTION_IGNORED") as warn_info:
             records = session.execute(
-                read_statement,
-                read_parameters,
+                CompiledQuery(
+                    statement=read_statement, parameters=read_parameters, dialect="falkordb"
+                ),
                 database="ignored",
                 timeout=30.0,
                 tx_metadata={"k": 1},
@@ -512,7 +538,11 @@ def test_live_falkordb_bolt_bridge_timeout_reads_committed_data() -> None:
         assert "FalkorDB over Bolt" in str(warn_info[0].message)
     finally:
         try:
-            session.execute(delete_statement, delete_parameters)
+            session.execute(
+                CompiledQuery(
+                    statement=delete_statement, parameters=delete_parameters, dialect="falkordb"
+                )
+            )
         finally:
             session.close()
     assert len(records) == 1
@@ -559,14 +589,16 @@ async def test_live_falkordb_bolt_async_bridge_timeout_reads_committed_data() ->
 
     session = AsyncSession(FALKOR_BOLT_URI, dialect="falkordb", backend="bridge", pool_size=1)
     try:
-        await session.execute(create_statement, create_parameters)
+        compiled_create = CompiledQuery(
+            statement=create_statement, parameters=create_parameters, dialect="falkordb"
+        )
+        await session.execute(compiled_create)
         with pytest.raises(VoyagerError) as exc_info:
             async with session.transaction() as tx:
-                await tx.execute(create_statement, create_parameters)
+                await tx.execute(compiled_create)
         assert exc_info.value.code == "UNSUPPORTED_FEATURE"
         result = await session.execute(
-            read_statement,
-            read_parameters,
+            CompiledQuery(statement=read_statement, parameters=read_parameters, dialect="falkordb"),
             database="ignored",
             timeout=30.0,
             tx_metadata={"k": 1},
@@ -575,7 +607,11 @@ async def test_live_falkordb_bolt_async_bridge_timeout_reads_committed_data() ->
         records = result.records
     finally:
         try:
-            await session.execute(delete_statement, delete_parameters)
+            await session.execute(
+                CompiledQuery(
+                    statement=delete_statement, parameters=delete_parameters, dialect="falkordb"
+                )
+            )
         finally:
             await session.close()
     assert len(records) == 1
@@ -606,8 +642,14 @@ async def test_live_falkordb_bolt_memgraph_engine_bridge_sends_zero_begin() -> N
             read_only=True,
             pool_size=1,
         )
-        assert sync_session.execute(read_statement, read_parameters).records == [{"x": 1}]
-        sync_stream = sync_session.stream(read_statement, read_parameters)
+        compiled_read = CompiledQuery(
+            statement=read_statement, parameters=read_parameters, dialect="falkordb"
+        )
+        compiled_write = CompiledQuery(
+            statement=write_statement, parameters=write_parameters, dialect="falkordb"
+        )
+        assert sync_session.execute(compiled_read).records == [{"x": 1}]
+        sync_stream = sync_session.stream(compiled_read)
         try:
             sync_rows: list[dict[str, object]] = []
             for batch in sync_stream:
@@ -615,8 +657,8 @@ async def test_live_falkordb_bolt_memgraph_engine_bridge_sends_zero_begin() -> N
             assert sync_rows == [{"x": 1}]
         finally:
             sync_stream.close()
-        assert (await async_session.execute(read_statement, read_parameters)).records == [{"x": 1}]
-        async_stream = await async_session.stream(read_statement, read_parameters)
+        assert (await async_session.execute(compiled_read)).records == [{"x": 1}]
+        async_stream = await async_session.stream(compiled_read)
         try:
             async_rows: list[dict[str, object]] = []
             async for batch in async_stream:
@@ -626,9 +668,9 @@ async def test_live_falkordb_bolt_memgraph_engine_bridge_sends_zero_begin() -> N
             await async_stream.close()
 
         with pytest.raises(ReadOnlyViolation):
-            sync_session.execute(write_statement, write_parameters)
+            sync_session.execute(compiled_write)
         with pytest.raises(ReadOnlyViolation):
-            await async_session.execute(write_statement, write_parameters)
+            await async_session.execute(compiled_write)
     finally:
         proxy.stop()
         if sync_session is not None:

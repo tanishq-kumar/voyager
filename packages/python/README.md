@@ -281,14 +281,19 @@ or a caller-supplied handle, construction raises `READ_ONLY_UNSUPPORTED` instead
 of silently running writes; pass a URI or a handle that is already read-only.
 
 `read_only` is a guardrail, not a security boundary. Database-role permissions
-are the security boundary. Raw statement strings are not keyword-scanned
-client-side on other backends, and a caller-supplied driver/bridge is never
-mutated.
+are the authorization boundary. Read-only bridges and sessions classify statements
+before sending them to PostgreSQL/AGE (catching `DO`, `COPY`, and lexical
+errors with `standard_conforming_strings`), DuckDB (enforcing the DuckDB read
+allowlist, blocking `INSTALL` inside `ensure_duckpgq`, and setting
+`autoinstall_known_extensions = false`), FalkorDB, Relate, and ambiguous Bolt
+targets, and a caller-supplied driver/bridge is never mutated.
 
-`protected=True` blocks destructive `Query` and `CompiledQuery` operations, known destructive
-procedures, SchemaManager drop helpers and destructive or unclassifiable bulk-plan statements
-unless `allow_destructive=True` is also set; raw statement strings handed directly to a Python
-session are not keyword-scanned client-side, so use the guarded helpers there. Protected profiles
+`protected=True` blocks destructive `Query`, `CompiledQuery`, raw statement strings,
+known destructive procedures, SchemaManager drop helpers and destructive or unclassifiable
+bulk-plan statements unless `allow_destructive=True` is also set. `Query` and
+`CompiledQuery` run parameter-aware classification over merged runtime parameters
+(refusing runtime parameter keys with the reserved `__v` prefix in every mode);
+protected sessions, profiles, `CompiledQuery` inputs without destructive metadata,
 and `enforce_statement_policy(..., protected=True)` lex raw statements with the target engine's
 rules (SQL for PostgreSQL, Apache AGE and DuckDB; Cypher for Neo4j, Memgraph, FalkorDB, Relate and
 ISO GQL), refuse destructive clauses, known destructive procedures, schema and admin statements,
@@ -296,7 +301,8 @@ lexical errors, unknown statement kinds and any procedure call in a Cypher state
 its Cypher target's read-only allowlist (including calls after `YIELD`, after another `CALL`, or
 inside subqueries; PostgreSQL, PostgreSQL SQL/PGQ, Apache AGE outer SQL and `cypher()` bodies and
 DuckDB have no known read procedures, so SQL `CALL` is refused there and on target `unknown`;
-DuckDB keeps its own SQL read-statement allowlist), classify SQL `SELECT ... INTO` as a
+DuckDB keeps its own SQL read-statement allowlist, including plain `FROM`-first, `PIVOT`, and
+`UNPIVOT` forms), classify SQL `SELECT ... INTO` as a
 schema-creating write when a statement whose main verb is `SELECT` (including after `WITH`/CTEs
 and inside `EXPLAIN`) has any top-level `INTO` keyword not directly preceded by `AS` or `.` and not
 part of `INSERT INTO`, `MERGE INTO` or `COPY ... INTO` (so `SELECT 1 AS into`, `SELECT t.into

@@ -248,18 +248,28 @@ def test_for_psycopg_rejects_missing_runtime_parameter(dialect: str) -> None:
 
 
 def test_for_psycopg_runtime_value_overrides_compiled_parameter() -> None:
-    """A runtime value wins over the compiled value, with the session collision warning."""
+    """A runtime value wins over a named parameter collision, while __v is refused."""
+    from voyager_ogm.query import CompiledQuery
+
     person = HelperPerson.alias("p")
-    compiled = (
+    base_compiled = (
         Query.match(person)
         .where(person.age > 3)
         .return_(person.name)
         .compile("sql_pgq", graph_name="g")
     )
-    name = next(iter(compiled.parameters))
+    gen_name = next(iter(base_compiled.parameters))
+    with pytest.raises(VoyagerError) as excinfo:
+        base_compiled.for_psycopg({gen_name: 10})
+    assert excinfo.value.code == "INVALID_INPUT"
 
+    compiled = CompiledQuery(
+        statement=base_compiled.statement.replace(f"${gen_name}", "$min_age"),
+        parameters={"min_age": 3},
+        dialect="sql_pgq",
+    )
     with pytest.warns(VoyagerQueryWarning, match="RUNTIME_PARAM_KEY_COLLISION"):
-        statement, params = _assert_matches_bridge(compiled, "sql_pgq", {name: 10})
+        statement, params = _assert_matches_bridge(compiled, "sql_pgq", {"min_age": 10})
 
     assert "%s" in statement
     assert params == [10]
