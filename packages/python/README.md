@@ -315,6 +315,16 @@ already detected on the session; a fresh dry run never probes the server. `add_h
 can veto every execution path, including streams, columnar exports, and bulk
 batches, through `before_execute`.
 
+`MigrationRunner` inherits `read_only` and `protected` from its `source` handle
+or profile and refuses overrides that would relax them (`read_only=False` or
+`protected=False` without `allow_destructive=True`) at construction and per-call
+(`plan`, `upgrade`, `downgrade`). Connected PostgreSQL and Apache AGE migration
+runs re-check raw steps against the server's `standard_conforming_strings`
+setting after connect, declarative steps verify emitted DDL against the step
+kind's allowed statement shapes, and individual destructive steps may be approved
+with `allow_destructive_steps=["<rev>:<idx>:<digest12>"]` using the digest
+printed by `migrate plan` (CLI `--allow-destructive-steps`).
+
 ## Identity map guarantees and non-guarantees
 
 `Session` and `AsyncSession` enable the identity map by default (`enable_identity_map=True`); pass `enable_identity_map=False` or set `VOYAGER_IDENTITY_MAP=false` to disable it. The map is scoped to one session object, not to a transaction: it starts empty, is kept for the life of the session (unless cleared or evicted), is cleared by `session.clear()` and `session.close()`, and is restored to its pre-transaction/pre-unit-of-work snapshot on rollback.

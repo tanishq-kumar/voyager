@@ -31,12 +31,14 @@ use crate::schema_ir::{
     RelationshipEntry, SchemaDocument,
 };
 
-use super::checksum::sha256_prefixed;
+use super::checksum::{sha256_hex, sha256_prefixed};
 use super::loader::{
-    dialect_config_for_raw, split_raw_statements_for_dialect_checked,
-    split_raw_statements_for_dialect_raw_file_checked, written_statement_segments,
+    dialect_config_for_engine_target, dialect_config_for_raw,
+    split_raw_statements_for_dialect_checked, split_raw_statements_for_dialect_raw_file_checked,
+    split_raw_statements_with_config, written_statement_segments,
 };
 use super::model::{LoadedRevision, MigrationChain, MigrationDirection, MigrationStep, StepSafety};
+use crate::governance::GovernanceTarget;
 use voyager_lex::pg_params::AgeBodyScanOptions;
 use voyager_lex::{DialectConfig, Lexer, Span, Token, TokenKind};
 
@@ -58,6 +60,8 @@ pub struct CompileMigrationOptions {
     pub allow_destructive: bool,
     /// Optional expected `plan_hash` that must match the computed plan.
     pub expected_plan_hash: Option<String>,
+    /// Scoped approvals (`<rev>:<idx>:<digest12>`) allowing specific destructive steps under protected mode.
+    pub allowed_destructive_steps: Vec<String>,
 }
 
 impl CompileMigrationOptions {
@@ -105,6 +109,12 @@ impl CompileMigrationOptions {
     /// Sets the expected `plan_hash` that must match the compiled plan.
     pub fn with_expected_plan_hash(mut self, expected_plan_hash: Option<String>) -> Self {
         self.expected_plan_hash = expected_plan_hash;
+        self
+    }
+
+    /// Sets scoped destructive-step approvals formatted as `<rev>:<idx>:<digest12>`.
+    pub fn with_allowed_destructive_steps(mut self, steps: Vec<String>) -> Self {
+        self.allowed_destructive_steps = steps;
         self
     }
 }
@@ -243,7 +253,44 @@ impl MigrationPlan {
     }
 }
 
-/// Validates plan guardrails (`read_only`, `protected`, `allow_destructive`, `plan_hash`, `allow_unsupported`).
+/// Returns the 12-character lowercase hex digest identifying a step's compiled statements.
+#[must_use]
+pub fn step_statements_digest(statements: &[String]) -> String {
+    let bytes = serde_json::to_vec(statements).unwrap_or_default();
+    let full = sha256_hex(&bytes);
+    full[..12].to_string()
+}
+
+fn parse_destructive_step_approval(spec: &str) -> Result<(&str, usize, &str)> {
+    let mut parts = spec.rsplitn(3, ':');
+    let digest = parts.next().unwrap_or("");
+    let Some(idx_raw) = parts.next() else {
+        return Err(Error::MigrationGuardrailBlocked(format!(
+            "Invalid destructive-step approval '{spec}': expected `<rev>:<idx>:<digest12>`"
+        )));
+    };
+    let Some(rev_id) = parts.next() else {
+        return Err(Error::MigrationGuardrailBlocked(format!(
+            "Invalid destructive-step approval '{spec}': expected `<rev>:<idx>:<digest12>`"
+        )));
+    };
+    if rev_id.is_empty()
+        || digest.len() != 12
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::MigrationGuardrailBlocked(format!(
+            "Invalid destructive-step approval '{spec}': expected `<rev>:<idx>:<digest12>` with a 12-hex SHA-256 prefix"
+        )));
+    }
+    let step_index = idx_raw.parse::<usize>().map_err(|_| {
+        Error::MigrationGuardrailBlocked(format!(
+            "Invalid destructive-step approval '{spec}': step index '{idx_raw}' is not a non-negative integer"
+        ))
+    })?;
+    Ok((rev_id, step_index, digest))
+}
+
+/// Validates plan guardrails (`read_only`, `protected`, `allow_destructive`, `allowed_destructive_steps`, `plan_hash`, `allow_unsupported`).
 pub fn check_plan_guardrails(plan: &MigrationPlan, opts: &CompileMigrationOptions) -> Result<()> {
     if opts.read_only {
         return Err(Error::MigrationGuardrailBlocked(
@@ -325,21 +372,57 @@ pub fn check_plan_guardrails(plan: &MigrationPlan, opts: &CompileMigrationOption
         }
     }
 
+    let mut approved_steps: BTreeSet<(&str, usize)> = BTreeSet::new();
+    for spec in &opts.allowed_destructive_steps {
+        let (rev_id, step_index, expected_digest) = parse_destructive_step_approval(spec)?;
+        let Some(planned_step) = plan
+            .revisions
+            .iter()
+            .find(|r| r.id == rev_id)
+            .and_then(|r| r.steps.iter().find(|s| s.step_index == step_index))
+        else {
+            return Err(Error::MigrationGuardrailBlocked(format!(
+                "Destructive-step approval '{spec}' does not match any step in the compiled plan"
+            )));
+        };
+        if planned_step.is_raw && planned_step.statements.is_empty() {
+            return Err(Error::MigrationGuardrailBlocked(format!(
+                "Destructive-step approval '{spec}' cannot approve an empty or unsplitable raw step"
+            )));
+        }
+        let actual_digest = step_statements_digest(&planned_step.statements);
+        if !expected_digest.eq_ignore_ascii_case(&actual_digest) {
+            return Err(Error::MigrationGuardrailBlocked(format!(
+                "Destructive-step approval digest mismatch for '{rev_id}:{step_index}': expected '{actual_digest}', got '{expected_digest}'"
+            )));
+        }
+        approved_steps.insert((rev_id, step_index));
+    }
+
     if opts.protected && !opts.allow_destructive && plan.has_destructive {
         let destructive_steps: Vec<String> = plan
             .revisions
             .iter()
             .flat_map(|rev| {
+                let approved = &approved_steps;
                 rev.steps
                     .iter()
-                    .filter(|s| s.safety == StepSafety::Destructive)
-                    .map(move |s| format!("{}:step[{}] ({})", rev.id, s.step_index, s.description))
+                    .filter(move |s| {
+                        s.safety == StepSafety::Destructive
+                            && !approved.contains(&(rev.id.as_str(), s.step_index))
+                    })
+                    .map(move |s| {
+                        let digest = step_statements_digest(&s.statements);
+                        format!("{}:{}:{} ({})", rev.id, s.step_index, digest, s.description)
+                    })
             })
             .collect();
-        return Err(Error::MigrationGuardrailBlocked(format!(
-            "Destructive migration steps refused in protected mode (pass --allow-destructive to override): {}",
-            destructive_steps.join("; ")
-        )));
+        if !destructive_steps.is_empty() {
+            return Err(Error::MigrationGuardrailBlocked(format!(
+                "Destructive migration steps refused in protected mode (pass --allow-destructive or --allow-destructive-steps <rev>:<idx>:<digest> to override): {}",
+                destructive_steps.join("; ")
+            )));
+        }
     }
 
     if !opts.allow_unsupported && plan.has_unsupported {
@@ -1253,7 +1336,7 @@ fn escape_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
     if !inner.contains('\\') {
         return false;
     }
-    crate::governance::legacy::ascii_ident_subwords(&decode_escape_string(inner))
+    crate::governance::safety_net::ascii_ident_subwords(&decode_escape_string(inner))
         .any(is_destructive_keyword)
 }
 
@@ -1267,7 +1350,7 @@ fn plain_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
     if !inner.contains('\\') {
         return false;
     }
-    crate::governance::legacy::ascii_ident_subwords(&decode_escape_string(inner))
+    crate::governance::safety_net::ascii_ident_subwords(&decode_escape_string(inner))
         .any(is_destructive_keyword)
 }
 
@@ -1317,7 +1400,7 @@ fn cypher_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
     }
     let mut text = inner.to_string();
     for _ in 0..MAX_CYPHER_DECODE_PASSES {
-        if crate::governance::legacy::ascii_ident_subwords(&text).any(is_destructive_keyword) {
+        if crate::governance::safety_net::ascii_ident_subwords(&text).any(is_destructive_keyword) {
             return true;
         }
         if !text.contains('\\') {
@@ -1332,7 +1415,7 @@ fn cypher_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
         }
         text = next;
     }
-    crate::governance::legacy::ascii_ident_subwords(&text).any(is_destructive_keyword)
+    crate::governance::safety_net::ascii_ident_subwords(&text).any(is_destructive_keyword)
 }
 
 /// Returns the number of tokens a `UESCAPE <string constant>` clause occupies
@@ -1431,8 +1514,39 @@ fn unicode_escape_string_unescaped_has_destructive_keyword(raw: &str, escape: ch
     if !inner.contains(escape) {
         return false;
     }
-    crate::governance::legacy::ascii_ident_subwords(&decode_unicode_escaped(inner, escape))
+    crate::governance::safety_net::ascii_ident_subwords(&decode_unicode_escaped(inner, escape))
         .any(is_destructive_keyword)
+}
+
+fn decode_sql_folded_literal(
+    tok: Token,
+    tokens: &[Token],
+    index: usize,
+    stmt: &str,
+) -> Option<String> {
+    let raw = tok.text(stmt);
+    match tok.kind {
+        TokenKind::StringLit => {
+            let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+            Some(inner.replace("''", "'"))
+        }
+        TokenKind::EscapeStringLit => {
+            let inner = raw
+                .strip_prefix("E'")
+                .or_else(|| raw.strip_prefix("e'"))?
+                .strip_suffix('\'')?;
+            Some(decode_escape_string(inner))
+        }
+        TokenKind::UnicodeStringLit => {
+            let inner = raw
+                .strip_prefix("U&'")
+                .or_else(|| raw.strip_prefix("u&'"))?
+                .strip_suffix('\'')?;
+            let esc = following_unicode_escape_char(tokens, index + 1, stmt);
+            Some(decode_unicode_escaped(inner, esc))
+        }
+        _ => None,
+    }
 }
 
 fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool, bool) {
@@ -1442,8 +1556,33 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
     } else {
         Vec::new()
     };
+    let is_sql_cfg = cfg.dollar_quotes || cfg == DialectConfig::SQL_DUCKDB;
+    let mut folded_sql_literal = String::new();
+    let mut prev_sql_lit_end: Option<usize> = None;
     let mut saw_error = false;
     for (index, tok) in tokens.iter().enumerate() {
+        if is_sql_cfg {
+            if let Some(piece) = decode_sql_folded_literal(*tok, &tokens, index, stmt) {
+                let has_newline_gap = prev_sql_lit_end.is_some_and(|prev_end| {
+                    stmt.get(prev_end..tok.span.start as usize)
+                        .is_some_and(|gap| gap.contains('\n') || gap.contains('\r'))
+                });
+                if has_newline_gap {
+                    folded_sql_literal.push_str(&piece);
+                    if crate::governance::safety_net::ascii_ident_subwords(&folded_sql_literal)
+                        .any(is_destructive_keyword)
+                    {
+                        return (true, saw_error);
+                    }
+                } else {
+                    folded_sql_literal = piece;
+                }
+                prev_sql_lit_end = Some(tok.span.end as usize);
+            } else if prev_sql_lit_end.is_some() {
+                folded_sql_literal.clear();
+                prev_sql_lit_end = None;
+            }
+        }
         match tok.kind {
             TokenKind::Error(_) => {
                 saw_error = true;
@@ -1453,14 +1592,14 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
                 let word = tok.text(stmt);
                 if is_destructive_keyword(word)
                     || ((!word.is_ascii() || word.contains('$'))
-                        && crate::governance::legacy::ascii_ident_subwords(word)
+                        && crate::governance::safety_net::ascii_ident_subwords(word)
                             .any(is_destructive_keyword))
                 {
                     return (true, saw_error);
                 }
             }
             TokenKind::NamedParam
-                if crate::governance::legacy::ascii_ident_subwords(tok.text(stmt))
+                if crate::governance::safety_net::ascii_ident_subwords(tok.text(stmt))
                     .any(is_destructive_keyword) =>
             {
                 return (true, saw_error);
@@ -1469,18 +1608,18 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
             | TokenKind::BitStringLit
             | TokenKind::HexStringLit
             | TokenKind::NationalStringLit => {
-                if crate::governance::legacy::ascii_ident_subwords(tok.text(stmt))
+                if crate::governance::safety_net::ascii_ident_subwords(tok.text(stmt))
                     .any(is_destructive_keyword)
                 {
                     return (true, saw_error);
                 }
             }
             TokenKind::StringLit => {
-                // Each literal is inspected on its own; a body assembled from
-                // several literals or by concatenation is not joined.
+                // Each literal is inspected on its own; SQL newline-separated
+                // literals are also folded above.
                 // `sql_prefixed_literals` is false for the Cypher-family
                 // dialects, including the Cypher reading of an AGE body.
-                if crate::governance::legacy::ascii_ident_subwords(tok.text(stmt))
+                if crate::governance::safety_net::ascii_ident_subwords(tok.text(stmt))
                     .any(is_destructive_keyword)
                     || (cfg.sql_prefixed_literals
                         && plain_string_unescaped_has_destructive_keyword(tok.text(stmt)))
@@ -1492,7 +1631,8 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
             }
             TokenKind::UnicodeStringLit => {
                 let raw = tok.text(stmt);
-                if crate::governance::legacy::ascii_ident_subwords(raw).any(is_destructive_keyword)
+                if crate::governance::safety_net::ascii_ident_subwords(raw)
+                    .any(is_destructive_keyword)
                     || unicode_escape_string_unescaped_has_destructive_keyword(
                         raw,
                         following_unicode_escape_char(&tokens, index + 1, stmt),
@@ -1503,7 +1643,8 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
             }
             TokenKind::EscapeStringLit => {
                 let raw = tok.text(stmt);
-                if crate::governance::legacy::ascii_ident_subwords(raw).any(is_destructive_keyword)
+                if crate::governance::safety_net::ascii_ident_subwords(raw)
+                    .any(is_destructive_keyword)
                     || escape_string_unescaped_has_destructive_keyword(raw)
                 {
                     return (true, saw_error);
@@ -1561,14 +1702,14 @@ pub(super) fn raw_cypher_text_looks_destructive(text: &str, dialect: Option<&str
     if written_reading_looks_destructive(text, cfg) {
         return true;
     }
-    if let Some(decoded) = crate::governance::legacy::decode_cypher_unicode_escapes(text) {
+    if let Some(decoded) = crate::governance::dialect::decode_cypher_unicode_escapes(text) {
         return decoded_reading_looks_destructive(&decoded, cfg);
     }
     written_statement_segments(text, dialect)
         .iter()
         .any(|piece| {
             written_reading_looks_destructive(piece, cfg)
-                || crate::governance::legacy::decode_cypher_unicode_escapes(piece)
+                || crate::governance::dialect::decode_cypher_unicode_escapes(piece)
                     .is_some_and(|decoded| decoded_reading_looks_destructive(&decoded, cfg))
         })
 }
@@ -1585,40 +1726,1441 @@ fn cypher_decoding_applies(cfg: DialectConfig) -> bool {
 }
 
 fn decoded_reading_looks_destructive(decoded: &str, cfg: DialectConfig) -> bool {
+    let gov_target = if cfg == DialectConfig::CYPHER_FALKORDB {
+        GovernanceTarget::CypherFalkorDb
+    } else if cfg == DialectConfig::CYPHER_MEMGRAPH {
+        GovernanceTarget::CypherMemgraph
+    } else {
+        GovernanceTarget::CypherNeo4j
+    };
     scan_statement_safety(decoded, cfg, 0).0
-        || crate::governance::legacy::classify_cypher_governance_reading(decoded)
-            .contains_destructive_mutation
+        || crate::governance::classify_decoded_cypher_migration_statement(decoded, gov_target)
 }
 
-fn raw_statements_look_destructive(statements: &[String], dialect: Option<&str>) -> bool {
-    let cfg = dialect_config_for_raw(dialect);
-    // Every stored statement is classified both as written and with the
-    // `\uXXXX` escapes decoded, because Cypher engines can spell a clause
-    // keyword with them. AGE `cypher()` bodies keep their own dialect and do
-    // not decode these escapes, and SQL dialects are unchanged. Reading the
-    // whole step text as well can only add the destructive flag; it never
-    // replaces this per-statement reading, because the written split strips
-    // comments whose escapes can hide the clause from the whole-text reading.
-    let decode_escapes = cypher_decoding_applies(cfg);
+fn raw_label_governance_target(
+    label: Option<&str>,
+    standard_conforming_strings: bool,
+) -> Option<GovernanceTarget> {
+    let raw = label?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = EngineTarget::parse(raw, None) {
+        return Some(GovernanceTarget::from_engine_target(
+            parsed,
+            standard_conforming_strings,
+        ));
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "cypher" | "opencypher" => Some(GovernanceTarget::CypherNeo4j),
+        "sql" | "pgq" => Some(GovernanceTarget::PostgresPgq {
+            standard_conforming_strings,
+        }),
+        _ => None,
+    }
+}
+
+fn safety_net_flags_statement(stmt: &str, cfg: DialectConfig, decode_escapes: bool) -> bool {
+    if scan_statement_safety(stmt, cfg, 0).0 {
+        return true;
+    }
+    if !decode_escapes {
+        return false;
+    }
+    if let Some(decoded) = crate::governance::dialect::decode_cypher_unicode_escapes(stmt) {
+        return decoded_reading_looks_destructive(&decoded, cfg);
+    }
+    let mut start = 0usize;
+    let mut segments = Vec::new();
+    for tok in Lexer::new(stmt, cfg) {
+        match tok.kind {
+            TokenKind::Error(_) => {
+                segments = vec![stmt.trim().to_string()];
+                break;
+            }
+            TokenKind::Semicolon => {
+                let seg = stmt[start..tok.span.start as usize].trim();
+                if !seg.is_empty() {
+                    segments.push(seg.to_string());
+                }
+                start = tok.span.end as usize;
+            }
+            _ => {}
+        }
+    }
+    if segments.is_empty() {
+        let tail = stmt[start..].trim();
+        if !tail.is_empty() {
+            segments.push(tail.to_string());
+        }
+    }
+    segments.iter().any(|piece| {
+        crate::governance::dialect::decode_cypher_unicode_escapes(piece)
+            .is_some_and(|decoded| decoded_reading_looks_destructive(&decoded, cfg))
+    })
+}
+
+fn statement_safety_for_migration(
+    stmt: &str,
+    target: EngineTarget,
+    label: Option<&str>,
+    standard_conforming_strings: bool,
+) -> StepSafety {
+    let exec_gov = GovernanceTarget::from_engine_target(target, standard_conforming_strings);
+    if crate::governance::classify_raw_migration_statement(stmt, exec_gov) {
+        return StepSafety::Destructive;
+    }
+    if let Some(label_gov) = raw_label_governance_target(label, standard_conforming_strings)
+        && label_gov != exec_gov
+        && crate::governance::classify_raw_migration_statement(stmt, label_gov)
+    {
+        return StepSafety::Destructive;
+    }
+    let exec_cfg = dialect_config_for_engine_target(target, standard_conforming_strings);
+    if safety_net_flags_statement(stmt, exec_cfg, cypher_decoding_applies(exec_cfg)) {
+        return StepSafety::Destructive;
+    }
+    if let Some(raw_label) = label {
+        let label_cfg = dialect_config_for_raw(Some(raw_label));
+        if label_cfg != exec_cfg
+            && safety_net_flags_statement(stmt, label_cfg, cypher_decoding_applies(label_cfg))
+        {
+            return StepSafety::Destructive;
+        }
+    }
+    StepSafety::Caution
+}
+
+fn raw_body_safety_is_destructive(
+    text: &str,
+    target: EngineTarget,
+    label: Option<&str>,
+    standard_conforming_strings: bool,
+) -> bool {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let exec_cfg = dialect_config_for_engine_target(target, standard_conforming_strings);
+    // Avoid flagging written-form lexical errors here when an outer escape supplies
+    // a comment break cleanly handled later, matching written_reading_looks_destructive.
+    let (written_destr, saw_err) = scan_statement_safety(stripped, exec_cfg, 0);
+    if written_destr && !saw_err {
+        return true;
+    }
+    let exec_gov = GovernanceTarget::from_engine_target(target, standard_conforming_strings);
+    if !saw_err && crate::governance::classify_raw_migration_statement(stripped, exec_gov) {
+        return true;
+    }
+    if raw_cypher_text_looks_destructive(stripped, Some(target.as_str()))
+        || (label.is_some() && raw_cypher_text_looks_destructive(stripped, label))
+    {
+        return true;
+    }
+    if !saw_err
+        && let Some(label_gov) = raw_label_governance_target(label, standard_conforming_strings)
+        && label_gov != exec_gov
+        && crate::governance::classify_raw_migration_statement(stripped, label_gov)
+    {
+        return true;
+    }
+    false
+}
+
+fn raw_statements_look_destructive_for_target(
+    statements: &[String],
+    target: EngineTarget,
+    label: Option<&str>,
+    standard_conforming_strings: bool,
+) -> bool {
     statements.iter().any(|stmt| {
-        if scan_statement_safety(stmt, cfg, 0).0 {
+        statement_safety_for_migration(stmt, target, label, standard_conforming_strings)
+            == StepSafety::Destructive
+    })
+}
+
+/// Step kinds mapped by declarative template validation (Addendum A2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum DeclarativeStepKind {
+    CreateNode,
+    DropNode,
+    CreateRelationship,
+    DropRelationship,
+    AddProperty,
+    DropProperty,
+    AddConstraint,
+    DropConstraint,
+    AddIndex,
+    DropIndex,
+    PropertyGraphSync,
+}
+
+impl DeclarativeStepKind {
+    const fn from_step(step: &MigrationStep) -> Option<Self> {
+        match step {
+            MigrationStep::CreateNode(_) => Some(Self::CreateNode),
+            MigrationStep::DropNode(_) => Some(Self::DropNode),
+            MigrationStep::CreateRelationship(_) => Some(Self::CreateRelationship),
+            MigrationStep::DropRelationship(_) => Some(Self::DropRelationship),
+            MigrationStep::AddProperty { .. } => Some(Self::AddProperty),
+            MigrationStep::DropProperty { .. } => Some(Self::DropProperty),
+            MigrationStep::AddConstraint { .. } => Some(Self::AddConstraint),
+            MigrationStep::DropConstraint { .. } => Some(Self::DropConstraint),
+            MigrationStep::AddIndex { .. } => Some(Self::AddIndex),
+            MigrationStep::DropIndex { .. } => Some(Self::DropIndex),
+            MigrationStep::Raw { .. } | MigrationStep::RawFile { .. } => None,
+        }
+    }
+}
+
+/// Exact structural statement kinds allowed in declarative migration steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum DeclarativeStatementKind {
+    SqlCreateTable,
+    SqlDropTable,
+    SqlAlterTableAddColumn,
+    SqlAlterTableDropColumn,
+    SqlUniqueDoBlock,
+    SqlAlterTableAddConstraintOrColumn,
+    SqlAlterTableDropConstraintOrColumn,
+    SqlCreateIndex,
+    SqlDropIndex,
+    DuckDbFtsCreate,
+    DuckDbFtsDrop,
+    SqlCreatePropertyGraph,
+    SqlAlterPropertyGraph,
+    SqlDropPropertyGraph,
+    CypherCreateConstraint,
+    CypherDropConstraint,
+    CypherCreateIndex,
+    CypherDropIndex,
+    FalkorCreateConstraint,
+    FalkorDropConstraint,
+}
+
+const fn allowed_kinds_for_step(kind: DeclarativeStepKind) -> &'static [DeclarativeStatementKind] {
+    use DeclarativeStatementKind as S;
+    match kind {
+        DeclarativeStepKind::CreateNode | DeclarativeStepKind::CreateRelationship => &[
+            S::SqlCreateTable,
+            S::SqlUniqueDoBlock,
+            S::SqlCreateIndex,
+            S::DuckDbFtsCreate,
+            S::CypherCreateConstraint,
+            S::CypherCreateIndex,
+            S::FalkorCreateConstraint,
+        ],
+        DeclarativeStepKind::DropNode | DeclarativeStepKind::DropRelationship => &[
+            S::SqlDropTable,
+            S::CypherDropConstraint,
+            S::CypherDropIndex,
+            S::FalkorDropConstraint,
+        ],
+        DeclarativeStepKind::AddProperty => &[
+            S::SqlAlterTableAddColumn,
+            S::SqlUniqueDoBlock,
+            S::SqlAlterTableAddConstraintOrColumn,
+            S::SqlCreateIndex,
+            S::DuckDbFtsCreate,
+            S::CypherCreateConstraint,
+            S::CypherCreateIndex,
+            S::FalkorCreateConstraint,
+        ],
+        DeclarativeStepKind::DropProperty => &[
+            S::SqlAlterTableDropColumn,
+            S::CypherDropConstraint,
+            S::CypherDropIndex,
+            S::FalkorDropConstraint,
+        ],
+        DeclarativeStepKind::AddConstraint => &[
+            S::SqlUniqueDoBlock,
+            S::SqlAlterTableAddConstraintOrColumn,
+            S::SqlCreateIndex,
+            S::CypherCreateConstraint,
+            S::CypherCreateIndex,
+            S::FalkorCreateConstraint,
+        ],
+        DeclarativeStepKind::DropConstraint => &[
+            S::SqlAlterTableDropConstraintOrColumn,
+            S::SqlDropIndex,
+            S::CypherDropConstraint,
+            S::CypherDropIndex,
+            S::FalkorDropConstraint,
+        ],
+        DeclarativeStepKind::AddIndex => {
+            &[S::SqlCreateIndex, S::DuckDbFtsCreate, S::CypherCreateIndex]
+        }
+        DeclarativeStepKind::DropIndex => &[S::SqlDropIndex, S::DuckDbFtsDrop, S::CypherDropIndex],
+        DeclarativeStepKind::PropertyGraphSync => &[
+            S::SqlCreatePropertyGraph,
+            S::SqlAlterPropertyGraph,
+            S::SqlDropPropertyGraph,
+        ],
+    }
+}
+
+fn decl_tok_word<'a>(tokens: &[Token], index: usize, src: &'a str) -> Option<&'a str> {
+    tokens
+        .get(index)
+        .filter(|t| t.kind == TokenKind::Ident)
+        .map(|t| t.text(src))
+}
+
+fn decl_tok_is_word(tokens: &[Token], index: usize, src: &str, expected: &str) -> bool {
+    decl_tok_word(tokens, index, src).is_some_and(|w| w.eq_ignore_ascii_case(expected))
+}
+
+fn decl_is_ident_or_quoted(tok: Option<&Token>) -> bool {
+    tok.is_some_and(|t| matches!(t.kind, TokenKind::Ident | TokenKind::QuotedIdent))
+}
+
+fn decl_skip_sql_table_ref(tokens: &[Token], i: usize) -> Option<usize> {
+    if !decl_is_ident_or_quoted(tokens.get(i)) {
+        return None;
+    }
+    if tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Dot)
+        && decl_is_ident_or_quoted(tokens.get(i + 2))
+    {
+        Some(i + 3)
+    } else {
+        Some(i + 1)
+    }
+}
+
+fn decl_skip_balanced(
+    tokens: &[Token],
+    i: usize,
+    open: TokenKind,
+    close: TokenKind,
+) -> Option<usize> {
+    if tokens.get(i).map(|t| t.kind) != Some(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(i) {
+        if tok.kind == open {
+            depth += 1;
+        } else if tok.kind == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
+}
+
+const DECL_FORBIDDEN_IDENTS: &[&str] = &[
+    "DROP", "DELETE", "DETACH", "TRUNCATE", "REMOVE", "EXECUTE", "COPY", "GRANT", "REVOKE",
+    "UPDATE", "INSERT", "CALL", "DO", "SET", "MATCH", "MERGE", "RETURN", "ALTER", "CREATE",
+];
+
+fn decl_word_is_forbidden(word: &str) -> bool {
+    DECL_FORBIDDEN_IDENTS
+        .iter()
+        .any(|forbidden| word.eq_ignore_ascii_case(forbidden))
+}
+
+fn decl_has_forbidden_ident(tokens: &[Token], src: &str, allow_list: &[&str]) -> bool {
+    for tok in tokens {
+        if tok.kind != TokenKind::Ident {
+            continue;
+        }
+        let word = tok.text(src);
+        if decl_word_is_forbidden(word)
+            && !allow_list
+                .iter()
+                .any(|allowed| word.eq_ignore_ascii_case(allowed))
+        {
             return true;
         }
-        if !decode_escapes {
+    }
+    false
+}
+
+fn decl_single_statement_tokens(stmt: &str, cfg: DialectConfig) -> Option<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let mut semicolons = 0usize;
+    for tok in Lexer::new(stmt, cfg).non_trivia() {
+        match tok.kind {
+            TokenKind::Error(_) => return None,
+            TokenKind::Semicolon => {
+                semicolons += 1;
+            }
+            _ => {
+                if semicolons > 0 {
+                    return None;
+                }
+                tokens.push(tok);
+            }
+        }
+    }
+    if tokens.is_empty() || semicolons > 1 {
+        return None;
+    }
+    Some(tokens)
+}
+
+fn decl_is_pg_voyager_unique_do_block(tokens: &[Token], src: &str) -> bool {
+    if tokens.len() != 2 || !decl_tok_is_word(tokens, 0, src, "DO") {
+        return false;
+    }
+    let TokenKind::DollarStringLit { tag_len } = tokens[1].kind else {
+        return false;
+    };
+    let raw = tokens[1].text(src);
+    let tag_bytes = tag_len as usize;
+    let tag = &raw[..tag_bytes];
+    let tag_valid = tag == "$$"
+        || tag == "$voyager$"
+        || tag
+            .strip_prefix("$voyager_")
+            .and_then(|s| s.strip_suffix('$'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if !tag_valid || raw.len() < tag_bytes * 2 {
+        return false;
+    }
+    let body = &raw[tag_bytes..raw.len() - tag_bytes];
+    let inner: Vec<Token> = Lexer::new(body, DialectConfig::SQL_POSTGRES)
+        .non_trivia()
+        .collect();
+    if inner.iter().any(|t| matches!(t.kind, TokenKind::Error(_))) {
+        return false;
+    }
+    // Exact skeleton:
+    // BEGIN IF NOT EXISTS ( SELECT 1 FROM pg_constraint WHERE conname = <StringLit>
+    // AND conrelid = <StringLit> :: regclass ) THEN ALTER TABLE <QuotedIdent>
+    // ADD CONSTRAINT <Ident|QuotedIdent> UNIQUE ( <QuotedIdent> (, <QuotedIdent>)* ) ;
+    // END IF ; END
+    let mut i = 0usize;
+    let check_words = ["BEGIN", "IF", "NOT", "EXISTS"];
+    for w in check_words {
+        if !decl_tok_is_word(&inner, i, body, w) {
             return false;
         }
-        if let Some(decoded) = crate::governance::legacy::decode_cypher_unicode_escapes(stmt) {
-            return decoded_reading_looks_destructive(&decoded, cfg);
+        i += 1;
+    }
+    if inner.get(i).map(|t| t.kind) != Some(TokenKind::LParen) {
+        return false;
+    }
+    i += 1;
+    for w in ["SELECT", "1", "FROM", "pg_constraint", "WHERE", "conname"] {
+        let ok = if w == "1" {
+            inner
+                .get(i)
+                .is_some_and(|t| t.kind == TokenKind::IntLit && t.text(body) == "1")
+        } else {
+            decl_tok_is_word(&inner, i, body, w)
+        };
+        if !ok {
+            return false;
         }
-        // A statement that does not decode as a whole can still contain a
-        // decodable piece. Classify each written piece on its own, keeping its
-        // comments; this can only add a destructive flag.
-        written_statement_segments(stmt, dialect)
+        i += 1;
+    }
+    if inner.get(i).map(|t| t.kind) != Some(TokenKind::Eq)
+        || inner.get(i + 1).map(|t| t.kind) != Some(TokenKind::StringLit)
+    {
+        return false;
+    }
+    i += 2;
+    if !decl_tok_is_word(&inner, i, body, "AND")
+        || !decl_tok_is_word(&inner, i + 1, body, "conrelid")
+        || inner.get(i + 2).map(|t| t.kind) != Some(TokenKind::Eq)
+        || inner.get(i + 3).map(|t| t.kind) != Some(TokenKind::StringLit)
+        || inner.get(i + 4).map(|t| t.kind) != Some(TokenKind::ColonColon)
+        || !decl_tok_is_word(&inner, i + 5, body, "regclass")
+        || inner.get(i + 6).map(|t| t.kind) != Some(TokenKind::RParen)
+    {
+        return false;
+    }
+    i += 7;
+    if !decl_tok_is_word(&inner, i, body, "THEN")
+        || !decl_tok_is_word(&inner, i + 1, body, "ALTER")
+        || !decl_tok_is_word(&inner, i + 2, body, "TABLE")
+        || inner.get(i + 3).map(|t| t.kind) != Some(TokenKind::QuotedIdent)
+        || !decl_tok_is_word(&inner, i + 4, body, "ADD")
+        || !decl_tok_is_word(&inner, i + 5, body, "CONSTRAINT")
+        || !decl_is_ident_or_quoted(inner.get(i + 6))
+        || !decl_tok_is_word(&inner, i + 7, body, "UNIQUE")
+        || inner.get(i + 8).map(|t| t.kind) != Some(TokenKind::LParen)
+    {
+        return false;
+    }
+    i += 9;
+    loop {
+        if inner.get(i).map(|t| t.kind) != Some(TokenKind::QuotedIdent) {
+            return false;
+        }
+        i += 1;
+        match inner.get(i).map(|t| t.kind) {
+            Some(TokenKind::Comma) => i += 1,
+            Some(TokenKind::RParen) => {
+                i += 1;
+                break;
+            }
+            _ => return false,
+        }
+    }
+    inner.get(i).map(|t| t.kind) == Some(TokenKind::Semicolon)
+        && decl_tok_is_word(&inner, i + 1, body, "END")
+        && decl_tok_is_word(&inner, i + 2, body, "IF")
+        && inner.get(i + 3).map(|t| t.kind) == Some(TokenKind::Semicolon)
+        && decl_tok_is_word(&inner, i + 4, body, "END")
+        && i + 5 == inner.len()
+}
+
+fn decl_is_falkordb_graph_constraint(stmt: &str, expected_verb: &str) -> bool {
+    let parts: Vec<&str> = stmt.split_whitespace().collect();
+    if parts.len() < 9
+        || !parts[0].eq_ignore_ascii_case("GRAPH.CONSTRAINT")
+        || !parts[1].eq_ignore_ascii_case(expected_verb)
+    {
+        return false;
+    }
+    if crate::ident::falkordb::validate_graph_name(parts[2]).is_err() {
+        return false;
+    }
+    let kind_ok =
+        parts[3].eq_ignore_ascii_case("UNIQUE") || parts[3].eq_ignore_ascii_case("MANDATORY");
+    let entity_ok =
+        parts[4].eq_ignore_ascii_case("NODE") || parts[4].eq_ignore_ascii_case("RELATIONSHIP");
+    if !kind_ok || !entity_ok || !parts[6].eq_ignore_ascii_case("PROPERTIES") {
+        return false;
+    }
+    let Ok(prop_count) = parts[7].parse::<usize>() else {
+        return false;
+    };
+    if prop_count == 0 || parts.len() != 8 + prop_count {
+        return false;
+    }
+    let is_plain_ident = |s: &str| {
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        let first_ok = (unicode_ident::is_xid_start(first) || first == '_')
+            && !crate::governance::safety_net::is_default_ignorable(first);
+        let rest_ok = chars.all(|ch| {
+            unicode_ident::is_xid_continue(ch)
+                && !crate::governance::safety_net::is_default_ignorable(ch)
+        });
+        first_ok && rest_ok && !decl_word_is_forbidden(s)
+    };
+    is_plain_ident(parts[5]) && parts[8..].iter().all(|p| is_plain_ident(p))
+}
+
+fn decl_skip_ident_list(tokens: &[Token], mut i: usize) -> Option<usize> {
+    if !decl_is_ident_or_quoted(tokens.get(i)) {
+        return None;
+    }
+    i += 1;
+    while tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+        i += 1;
+        if !decl_is_ident_or_quoted(tokens.get(i)) {
+            return None;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+fn decl_skip_ident_paren_list(tokens: &[Token], i: usize) -> Option<usize> {
+    if tokens.get(i).map(|t| t.kind) != Some(TokenKind::LParen) {
+        return None;
+    }
+    let after = decl_skip_ident_list(tokens, i + 1)?;
+    if tokens.get(after).map(|t| t.kind) != Some(TokenKind::RParen) {
+        return None;
+    }
+    Some(after + 1)
+}
+
+fn decl_skip_sql_type(tokens: &[Token], mut i: usize, src: &str) -> Option<usize> {
+    let first = decl_tok_word(tokens, i, src)?;
+    if first.eq_ignore_ascii_case("DOUBLE") && decl_tok_is_word(tokens, i + 1, src, "PRECISION") {
+        i += 2;
+    } else if ((first.eq_ignore_ascii_case("TIMESTAMP")
+        && decl_tok_is_word(tokens, i + 1, src, "WITH"))
+        || (first.eq_ignore_ascii_case("TIME") && decl_tok_is_word(tokens, i + 1, src, "WITHOUT")))
+        && decl_tok_is_word(tokens, i + 2, src, "TIME")
+        && decl_tok_is_word(tokens, i + 3, src, "ZONE")
+    {
+        i += 4;
+    } else {
+        const SINGLE_WORD_TYPES: &[&str] = &[
+            "TEXT",
+            "VARCHAR",
+            "BIGINT",
+            "INTEGER",
+            "SMALLINT",
+            "INT",
+            "REAL",
+            "FLOAT",
+            "DOUBLE",
+            "BOOLEAN",
+            "DATE",
+            "TIME",
+            "TIMESTAMPTZ",
+            "INTERVAL",
+            "NUMERIC",
+            "DECIMAL",
+            "BYTEA",
+            "BLOB",
+            "POINT",
+            "JSON",
+            "JSONB",
+            "VECTOR",
+        ];
+        if !SINGLE_WORD_TYPES
             .iter()
-            .any(|piece| {
-                crate::governance::legacy::decode_cypher_unicode_escapes(piece)
-                    .is_some_and(|decoded| decoded_reading_looks_destructive(&decoded, cfg))
-            })
+            .any(|ty| first.eq_ignore_ascii_case(ty))
+        {
+            return None;
+        }
+        i += 1;
+        if tokens.get(i).map(|t| t.kind) == Some(TokenKind::LParen) {
+            if tokens.get(i + 1).map(|t| t.kind) != Some(TokenKind::IntLit) {
+                return None;
+            }
+            if tokens.get(i + 2).map(|t| t.kind) == Some(TokenKind::RParen) {
+                i += 3;
+            } else if tokens.get(i + 2).map(|t| t.kind) == Some(TokenKind::Comma)
+                && tokens.get(i + 3).map(|t| t.kind) == Some(TokenKind::IntLit)
+                && tokens.get(i + 4).map(|t| t.kind) == Some(TokenKind::RParen)
+            {
+                i += 5;
+            } else {
+                return None;
+            }
+        } else if tokens.get(i).map(|t| t.kind) == Some(TokenKind::LBracket)
+            && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::IntLit)
+            && tokens.get(i + 2).map(|t| t.kind) == Some(TokenKind::RBracket)
+        {
+            i += 3;
+        }
+    }
+    while tokens.get(i).map(|t| t.kind) == Some(TokenKind::LBracket)
+        && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::RBracket)
+    {
+        i += 2;
+    }
+    Some(i)
+}
+
+fn decl_parse_pgq_vertex_clause(tokens: &[Token], mut i: usize, src: &str) -> Option<usize> {
+    if !decl_is_ident_or_quoted(tokens.get(i)) {
+        return None;
+    }
+    i += 1;
+    if decl_tok_is_word(tokens, i, src, "KEY") {
+        i = decl_skip_ident_paren_list(tokens, i + 1)?;
+    }
+    let mut saw_label = false;
+    while decl_tok_is_word(tokens, i, src, "LABEL") {
+        if !decl_is_ident_or_quoted(tokens.get(i + 1)) {
+            return None;
+        }
+        saw_label = true;
+        i += 2;
+    }
+    if !saw_label {
+        return None;
+    }
+    if decl_tok_is_word(tokens, i, src, "PROPERTIES") {
+        i = decl_skip_ident_paren_list(tokens, i + 1)?;
+    }
+    Some(i)
+}
+
+fn decl_parse_pgq_edge_clause(tokens: &[Token], mut i: usize, src: &str) -> Option<usize> {
+    if !decl_is_ident_or_quoted(tokens.get(i)) {
+        return None;
+    }
+    i += 1;
+    if !decl_tok_is_word(tokens, i, src, "SOURCE") || !decl_tok_is_word(tokens, i + 1, src, "KEY") {
+        return None;
+    }
+    i = decl_skip_ident_paren_list(tokens, i + 2)?;
+    if !decl_tok_is_word(tokens, i, src, "REFERENCES") {
+        return None;
+    }
+    i = decl_skip_sql_table_ref(tokens, i + 1)?;
+    i = decl_skip_ident_paren_list(tokens, i)?;
+    if !decl_tok_is_word(tokens, i, src, "DESTINATION")
+        || !decl_tok_is_word(tokens, i + 1, src, "KEY")
+    {
+        return None;
+    }
+    i = decl_skip_ident_paren_list(tokens, i + 2)?;
+    if !decl_tok_is_word(tokens, i, src, "REFERENCES") {
+        return None;
+    }
+    i = decl_skip_sql_table_ref(tokens, i + 1)?;
+    i = decl_skip_ident_paren_list(tokens, i)?;
+    if !decl_tok_is_word(tokens, i, src, "LABEL") || !decl_is_ident_or_quoted(tokens.get(i + 1)) {
+        return None;
+    }
+    i += 2;
+    if decl_tok_is_word(tokens, i, src, "PROPERTIES") {
+        i = decl_skip_ident_paren_list(tokens, i + 1)?;
+    }
+    Some(i)
+}
+
+fn decl_parse_pgq_clause_list(
+    tokens: &[Token],
+    mut i: usize,
+    src: &str,
+    parse_elem: fn(&[Token], usize, &str) -> Option<usize>,
+) -> Option<usize> {
+    if tokens.get(i).map(|t| t.kind) != Some(TokenKind::LParen) {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = parse_elem(tokens, i, src)?;
+        match tokens.get(i).map(|t| t.kind) {
+            Some(TokenKind::Comma) => i += 1,
+            Some(TokenKind::RParen) => return Some(i + 1),
+            _ => return None,
+        }
+    }
+}
+
+fn decl_skip_cypher_node_pattern(tokens: &[Token], i: usize) -> Option<usize> {
+    (tokens.get(i).map(|t| t.kind) == Some(TokenKind::LParen)
+        && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::Ident)
+        && tokens.get(i + 2).map(|t| t.kind) == Some(TokenKind::Colon)
+        && decl_is_ident_or_quoted(tokens.get(i + 3))
+        && tokens.get(i + 4).map(|t| t.kind) == Some(TokenKind::RParen))
+    .then_some(i + 5)
+}
+
+fn decl_skip_cypher_rel_pattern(tokens: &[Token], i: usize) -> Option<usize> {
+    (tokens.get(i).map(|t| t.kind) == Some(TokenKind::LParen)
+        && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::RParen)
+        && tokens.get(i + 2).map(|t| t.kind) == Some(TokenKind::Minus)
+        && tokens.get(i + 3).map(|t| t.kind) == Some(TokenKind::LBracket)
+        && tokens.get(i + 4).map(|t| t.kind) == Some(TokenKind::Ident)
+        && tokens.get(i + 5).map(|t| t.kind) == Some(TokenKind::Colon)
+        && decl_is_ident_or_quoted(tokens.get(i + 6))
+        && tokens.get(i + 7).map(|t| t.kind) == Some(TokenKind::RBracket)
+        && tokens.get(i + 8).map(|t| t.kind) == Some(TokenKind::Minus)
+        && tokens.get(i + 9).map(|t| t.kind) == Some(TokenKind::LParen)
+        && tokens.get(i + 10).map(|t| t.kind) == Some(TokenKind::RParen))
+    .then_some(i + 11)
+}
+
+fn decl_skip_cypher_pattern(tokens: &[Token], i: usize) -> Option<usize> {
+    decl_skip_cypher_node_pattern(tokens, i).or_else(|| decl_skip_cypher_rel_pattern(tokens, i))
+}
+
+fn decl_skip_cypher_prop_ref(tokens: &[Token], i: usize) -> Option<usize> {
+    (tokens.get(i).map(|t| t.kind) == Some(TokenKind::Ident)
+        && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::Dot)
+        && decl_is_ident_or_quoted(tokens.get(i + 2)))
+    .then_some(i + 3)
+}
+
+fn decl_skip_cypher_prop_ref_list(tokens: &[Token], mut i: usize) -> Option<usize> {
+    i = decl_skip_cypher_prop_ref(tokens, i)?;
+    while tokens.get(i).is_some_and(|t| t.kind == TokenKind::Comma) {
+        i = decl_skip_cypher_prop_ref(tokens, i + 1)?;
+    }
+    Some(i)
+}
+
+fn decl_skip_cypher_config_map(tokens: &[Token], i: usize, src: &str) -> Option<usize> {
+    let end = decl_skip_balanced(tokens, i, TokenKind::LBrace, TokenKind::RBrace)?;
+    for tok in &tokens[i..end] {
+        let ok = match tok.kind {
+            TokenKind::LBrace
+            | TokenKind::RBrace
+            | TokenKind::LBracket
+            | TokenKind::RBracket
+            | TokenKind::Colon
+            | TokenKind::Comma
+            | TokenKind::StringLit
+            | TokenKind::IntLit
+            | TokenKind::FloatLit
+            | TokenKind::QuotedIdent => true,
+            TokenKind::Ident => !decl_word_is_forbidden(tok.text(src)),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+fn decl_skip_cypher_constraint_assertion(tokens: &[Token], i: usize, src: &str) -> Option<usize> {
+    if decl_tok_is_word(tokens, i, src, "EXISTS")
+        && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::LParen)
+    {
+        let after_prop = decl_skip_cypher_prop_ref(tokens, i + 2)?;
+        if tokens.get(after_prop).map(|t| t.kind) == Some(TokenKind::RParen) {
+            return Some(after_prop + 1);
+        }
+        return None;
+    }
+    let after_prop = decl_skip_cypher_prop_ref(tokens, i)?;
+    if decl_tok_is_word(tokens, after_prop, src, "IS") {
+        if decl_tok_is_word(tokens, after_prop + 1, src, "UNIQUE") {
+            return Some(after_prop + 2);
+        }
+        if decl_tok_is_word(tokens, after_prop + 1, src, "TYPED")
+            && decl_tok_word(tokens, after_prop + 2, src).is_some()
+        {
+            return Some(after_prop + 3);
+        }
+    }
+    None
+}
+
+fn classify_declarative_statement(
+    stmt: &str,
+    target: EngineTarget,
+) -> Option<DeclarativeStatementKind> {
+    if target == EngineTarget::FalkorDb {
+        let trimmed = stmt.trim_start();
+        if trimmed
+            .get(..16)
+            .is_some_and(|p| p.eq_ignore_ascii_case("GRAPH.CONSTRAINT"))
+        {
+            let verb = trimmed.split_whitespace().nth(1)?;
+            if verb.eq_ignore_ascii_case("CREATE")
+                && decl_is_falkordb_graph_constraint(stmt, "CREATE")
+            {
+                return Some(DeclarativeStatementKind::FalkorCreateConstraint);
+            }
+            if verb.eq_ignore_ascii_case("DROP") && decl_is_falkordb_graph_constraint(stmt, "DROP")
+            {
+                return Some(DeclarativeStatementKind::FalkorDropConstraint);
+            }
+            return None;
+        }
+    }
+
+    let cfg = dialect_config_for_engine_target(target, true);
+    let tokens = decl_single_statement_tokens(stmt, cfg)?;
+    let is_sql = matches!(
+        target,
+        EngineTarget::PostgresPgq | EngineTarget::Age | EngineTarget::DuckPgq
+    );
+
+    if is_sql {
+        if decl_tok_is_word(&tokens, 0, stmt, "DO") {
+            return decl_is_pg_voyager_unique_do_block(&tokens, stmt)
+                .then_some(DeclarativeStatementKind::SqlUniqueDoBlock);
+        }
+        if decl_tok_is_word(&tokens, 0, stmt, "PRAGMA") {
+            if decl_has_forbidden_ident(&tokens, stmt, &[]) {
+                return None;
+            }
+            if decl_tok_is_word(&tokens, 1, stmt, "create_fts_index")
+                && tokens.get(2).map(|t| t.kind) == Some(TokenKind::LParen)
+                && decl_skip_balanced(&tokens, 2, TokenKind::LParen, TokenKind::RParen)
+                    == Some(tokens.len())
+            {
+                let inner = &tokens[3..tokens.len() - 1];
+                let args: Vec<&[Token]> = inner.split(|t| t.kind == TokenKind::Comma).collect();
+                if args.len() >= 4
+                    && args[..args.len() - 1]
+                        .iter()
+                        .all(|a| a.len() == 1 && a[0].kind == TokenKind::StringLit)
+                    && args.last().is_some_and(|a| {
+                        a.len() == 3
+                            && a[0].kind == TokenKind::Ident
+                            && a[0].text(stmt).eq_ignore_ascii_case("overwrite")
+                            && a[1].kind == TokenKind::Eq
+                            && a[2].kind == TokenKind::IntLit
+                    })
+                {
+                    return Some(DeclarativeStatementKind::DuckDbFtsCreate);
+                }
+            }
+            if decl_tok_is_word(&tokens, 1, stmt, "drop_fts_index")
+                && tokens.len() == 5
+                && tokens[2].kind == TokenKind::LParen
+                && tokens[3].kind == TokenKind::StringLit
+                && tokens[4].kind == TokenKind::RParen
+            {
+                return Some(DeclarativeStatementKind::DuckDbFtsDrop);
+            }
+            return None;
+        }
+        if decl_tok_is_word(&tokens, 0, stmt, "CREATE") {
+            let mut i = 1usize;
+            if decl_tok_is_word(&tokens, i, stmt, "OR")
+                && decl_tok_is_word(&tokens, i + 1, stmt, "REPLACE")
+            {
+                i += 2;
+            }
+            if decl_tok_is_word(&tokens, i, stmt, "PROPERTY")
+                && decl_tok_is_word(&tokens, i + 1, stmt, "GRAPH")
+            {
+                i += 2;
+                if decl_tok_is_word(&tokens, i, stmt, "IF")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "NOT")
+                    && decl_tok_is_word(&tokens, i + 2, stmt, "EXISTS")
+                {
+                    i += 3;
+                }
+                if !decl_is_ident_or_quoted(tokens.get(i)) {
+                    return None;
+                }
+                i += 1;
+                let mut saw_table_clause = false;
+                if decl_tok_is_word(&tokens, i, stmt, "VERTEX")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "TABLES")
+                {
+                    i = decl_parse_pgq_clause_list(
+                        &tokens,
+                        i + 2,
+                        stmt,
+                        decl_parse_pgq_vertex_clause,
+                    )?;
+                    saw_table_clause = true;
+                }
+                if decl_tok_is_word(&tokens, i, stmt, "EDGE")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "TABLES")
+                {
+                    i = decl_parse_pgq_clause_list(
+                        &tokens,
+                        i + 2,
+                        stmt,
+                        decl_parse_pgq_edge_clause,
+                    )?;
+                    saw_table_clause = true;
+                }
+                if saw_table_clause
+                    && i == tokens.len()
+                    && !decl_has_forbidden_ident(&tokens[1..], stmt, &[])
+                {
+                    return Some(DeclarativeStatementKind::SqlCreatePropertyGraph);
+                }
+                return None;
+            }
+            if decl_tok_is_word(&tokens, i, stmt, "TABLE") {
+                i += 1;
+                if decl_tok_is_word(&tokens, i, stmt, "IF")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "NOT")
+                    && decl_tok_is_word(&tokens, i + 2, stmt, "EXISTS")
+                {
+                    i += 3;
+                }
+                let after_tbl = decl_skip_sql_table_ref(&tokens, i)?;
+                if decl_skip_balanced(&tokens, after_tbl, TokenKind::LParen, TokenKind::RParen)
+                    == Some(tokens.len())
+                    && !decl_has_forbidden_ident(&tokens[1..], stmt, &[])
+                {
+                    return Some(DeclarativeStatementKind::SqlCreateTable);
+                }
+                return None;
+            }
+            let is_unique = decl_tok_is_word(&tokens, i, stmt, "UNIQUE");
+            if is_unique {
+                i += 1;
+            }
+            if decl_tok_is_word(&tokens, i, stmt, "INDEX") {
+                i += 1;
+                if decl_tok_is_word(&tokens, i, stmt, "IF")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "NOT")
+                    && decl_tok_is_word(&tokens, i + 2, stmt, "EXISTS")
+                {
+                    i += 3;
+                }
+                if !decl_is_ident_or_quoted(tokens.get(i)) {
+                    return None;
+                }
+                i += 1;
+                if !decl_tok_is_word(&tokens, i, stmt, "ON") {
+                    return None;
+                }
+                i = decl_skip_sql_table_ref(&tokens, i + 1)?;
+                if decl_tok_is_word(&tokens, i, stmt, "USING") {
+                    if !decl_is_ident_or_quoted(tokens.get(i + 1)) {
+                        return None;
+                    }
+                    i += 2;
+                }
+                let after_cols =
+                    decl_skip_balanced(&tokens, i, TokenKind::LParen, TokenKind::RParen)?;
+                let end_idx = if decl_tok_is_word(&tokens, after_cols, stmt, "WITH") {
+                    decl_skip_balanced(
+                        &tokens,
+                        after_cols + 1,
+                        TokenKind::LParen,
+                        TokenKind::RParen,
+                    )?
+                } else {
+                    after_cols
+                };
+                if end_idx == tokens.len() && !decl_has_forbidden_ident(&tokens[1..], stmt, &[]) {
+                    return Some(DeclarativeStatementKind::SqlCreateIndex);
+                }
+            }
+            return None;
+        }
+        if decl_tok_is_word(&tokens, 0, stmt, "DROP") {
+            if decl_tok_is_word(&tokens, 1, stmt, "PROPERTY")
+                && decl_tok_is_word(&tokens, 2, stmt, "GRAPH")
+            {
+                let mut i = 3usize;
+                if decl_tok_is_word(&tokens, i, stmt, "IF")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "EXISTS")
+                {
+                    i += 2;
+                }
+                if decl_is_ident_or_quoted(tokens.get(i))
+                    && (i + 1 == tokens.len()
+                        || (i + 2 == tokens.len()
+                            && decl_tok_is_word(&tokens, i + 1, stmt, "CASCADE")))
+                    && !decl_has_forbidden_ident(&tokens[1..], stmt, &[])
+                {
+                    return Some(DeclarativeStatementKind::SqlDropPropertyGraph);
+                }
+                return None;
+            }
+            if decl_tok_is_word(&tokens, 1, stmt, "TABLE") {
+                let mut i = 2usize;
+                if decl_tok_is_word(&tokens, i, stmt, "IF")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "EXISTS")
+                {
+                    i += 2;
+                }
+                let after_tbl = decl_skip_sql_table_ref(&tokens, i)?;
+                if (after_tbl == tokens.len()
+                    || (after_tbl + 1 == tokens.len()
+                        && decl_tok_is_word(&tokens, after_tbl, stmt, "CASCADE")))
+                    && !decl_has_forbidden_ident(&tokens[1..], stmt, &[])
+                {
+                    return Some(DeclarativeStatementKind::SqlDropTable);
+                }
+                return None;
+            }
+            if decl_tok_is_word(&tokens, 1, stmt, "INDEX") {
+                let mut i = 2usize;
+                if decl_tok_is_word(&tokens, i, stmt, "IF")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "EXISTS")
+                {
+                    i += 2;
+                }
+                let after_idx = decl_skip_sql_table_ref(&tokens, i)?;
+                if after_idx == tokens.len() && !decl_has_forbidden_ident(&tokens[1..], stmt, &[]) {
+                    return Some(DeclarativeStatementKind::SqlDropIndex);
+                }
+                return None;
+            }
+            return None;
+        }
+        if decl_tok_is_word(&tokens, 0, stmt, "ALTER") {
+            if decl_tok_is_word(&tokens, 1, stmt, "PROPERTY")
+                && decl_tok_is_word(&tokens, 2, stmt, "GRAPH")
+                && decl_is_ident_or_quoted(tokens.get(3))
+            {
+                if decl_tok_is_word(&tokens, 4, stmt, "ADD") {
+                    let end = if decl_tok_is_word(&tokens, 5, stmt, "VERTEX")
+                        && decl_tok_is_word(&tokens, 6, stmt, "TABLES")
+                    {
+                        decl_parse_pgq_clause_list(&tokens, 7, stmt, decl_parse_pgq_vertex_clause)?
+                    } else if decl_tok_is_word(&tokens, 5, stmt, "EDGE")
+                        && decl_tok_is_word(&tokens, 6, stmt, "TABLES")
+                    {
+                        decl_parse_pgq_clause_list(&tokens, 7, stmt, decl_parse_pgq_edge_clause)?
+                    } else {
+                        return None;
+                    };
+                    if end == tokens.len() && !decl_has_forbidden_ident(&tokens[1..], stmt, &[]) {
+                        return Some(DeclarativeStatementKind::SqlAlterPropertyGraph);
+                    }
+                    return None;
+                }
+                if decl_tok_is_word(&tokens, 4, stmt, "DROP")
+                    && (decl_tok_is_word(&tokens, 5, stmt, "VERTEX")
+                        || decl_tok_is_word(&tokens, 5, stmt, "EDGE"))
+                    && decl_tok_is_word(&tokens, 6, stmt, "TABLES")
+                {
+                    let end = decl_skip_ident_paren_list(&tokens, 7)?;
+                    if end == tokens.len()
+                        && !decl_has_forbidden_ident(&tokens[1..4], stmt, &[])
+                        && !decl_has_forbidden_ident(&tokens[5..], stmt, &[])
+                    {
+                        return Some(DeclarativeStatementKind::SqlAlterPropertyGraph);
+                    }
+                    return None;
+                }
+                return None;
+            }
+            if decl_tok_is_word(&tokens, 1, stmt, "TABLE") {
+                let i = decl_skip_sql_table_ref(&tokens, 2)?;
+                if decl_tok_is_word(&tokens, i, stmt, "ADD")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "COLUMN")
+                {
+                    let mut j = i + 2;
+                    if decl_tok_is_word(&tokens, j, stmt, "IF")
+                        && decl_tok_is_word(&tokens, j + 1, stmt, "NOT")
+                        && decl_tok_is_word(&tokens, j + 2, stmt, "EXISTS")
+                    {
+                        j += 3;
+                    }
+                    if !decl_is_ident_or_quoted(tokens.get(j)) {
+                        return None;
+                    }
+                    j = decl_skip_sql_type(&tokens, j + 1, stmt)?;
+                    if decl_tok_is_word(&tokens, j, stmt, "NOT")
+                        && decl_tok_is_word(&tokens, j + 1, stmt, "NULL")
+                    {
+                        j += 2;
+                    }
+                    if j == tokens.len() && !decl_has_forbidden_ident(&tokens[1..], stmt, &[]) {
+                        return Some(DeclarativeStatementKind::SqlAlterTableAddColumn);
+                    }
+                    return None;
+                }
+                if decl_tok_is_word(&tokens, i, stmt, "DROP")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "COLUMN")
+                {
+                    let mut j = i + 2;
+                    if decl_tok_is_word(&tokens, j, stmt, "IF")
+                        && decl_tok_is_word(&tokens, j + 1, stmt, "EXISTS")
+                    {
+                        j += 2;
+                    }
+                    if decl_is_ident_or_quoted(tokens.get(j))
+                        && j + 1 == tokens.len()
+                        && !decl_has_forbidden_ident(&tokens[1..i], stmt, &[])
+                        && !decl_has_forbidden_ident(&tokens[i + 1..], stmt, &[])
+                    {
+                        return Some(DeclarativeStatementKind::SqlAlterTableDropColumn);
+                    }
+                    return None;
+                }
+                if decl_tok_is_word(&tokens, i, stmt, "ADD")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "CONSTRAINT")
+                    && decl_is_ident_or_quoted(tokens.get(i + 2))
+                {
+                    let j = i + 3;
+                    let cols_at = if decl_tok_is_word(&tokens, j, stmt, "UNIQUE") {
+                        j + 1
+                    } else if decl_tok_is_word(&tokens, j, stmt, "PRIMARY")
+                        && decl_tok_is_word(&tokens, j + 1, stmt, "KEY")
+                    {
+                        j + 2
+                    } else {
+                        return None;
+                    };
+                    let end = decl_skip_ident_paren_list(&tokens, cols_at)?;
+                    if end == tokens.len() && !decl_has_forbidden_ident(&tokens[1..], stmt, &[]) {
+                        return Some(DeclarativeStatementKind::SqlAlterTableAddConstraintOrColumn);
+                    }
+                    return None;
+                }
+                if decl_tok_is_word(&tokens, i, stmt, "DROP")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "CONSTRAINT")
+                {
+                    let mut j = i + 2;
+                    if decl_tok_is_word(&tokens, j, stmt, "IF")
+                        && decl_tok_is_word(&tokens, j + 1, stmt, "EXISTS")
+                    {
+                        j += 2;
+                    }
+                    if decl_is_ident_or_quoted(tokens.get(j))
+                        && j + 1 == tokens.len()
+                        && !decl_has_forbidden_ident(&tokens[1..i], stmt, &[])
+                        && !decl_has_forbidden_ident(&tokens[i + 1..], stmt, &[])
+                    {
+                        return Some(DeclarativeStatementKind::SqlAlterTableDropConstraintOrColumn);
+                    }
+                    return None;
+                }
+                if decl_tok_is_word(&tokens, i, stmt, "ALTER")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "COLUMN")
+                    && decl_is_ident_or_quoted(tokens.get(i + 2))
+                {
+                    let op_idx = i + 3;
+                    if decl_has_forbidden_ident(&tokens[1..i], stmt, &[])
+                        || decl_has_forbidden_ident(&tokens[i + 1..op_idx], stmt, &[])
+                    {
+                        return None;
+                    }
+                    if decl_tok_is_word(&tokens, op_idx, stmt, "SET")
+                        && decl_tok_is_word(&tokens, op_idx + 1, stmt, "NOT")
+                        && decl_tok_is_word(&tokens, op_idx + 2, stmt, "NULL")
+                        && op_idx + 3 == tokens.len()
+                    {
+                        return Some(DeclarativeStatementKind::SqlAlterTableAddConstraintOrColumn);
+                    }
+                    if decl_tok_is_word(&tokens, op_idx, stmt, "DROP")
+                        && decl_tok_is_word(&tokens, op_idx + 1, stmt, "NOT")
+                        && decl_tok_is_word(&tokens, op_idx + 2, stmt, "NULL")
+                        && op_idx + 3 == tokens.len()
+                    {
+                        return Some(DeclarativeStatementKind::SqlAlterTableDropConstraintOrColumn);
+                    }
+                    if decl_tok_is_word(&tokens, op_idx, stmt, "TYPE")
+                        && decl_skip_sql_type(&tokens, op_idx + 1, stmt) == Some(tokens.len())
+                        && !decl_has_forbidden_ident(&tokens[op_idx + 1..], stmt, &[])
+                    {
+                        return Some(DeclarativeStatementKind::SqlAlterTableAddConstraintOrColumn);
+                    }
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+
+    // Cypher DDL validation (Neo4j, Memgraph, FalkorDB CREATE/DROP INDEX/CONSTRAINT).
+    if decl_tok_is_word(&tokens, 0, stmt, "CREATE") {
+        if decl_has_forbidden_ident(&tokens[1..], stmt, &[]) {
+            return None;
+        }
+        let mut i = 1usize;
+        let is_fulltext = decl_tok_is_word(&tokens, i, stmt, "FULLTEXT");
+        if is_fulltext
+            || decl_tok_is_word(&tokens, i, stmt, "VECTOR")
+            || decl_tok_is_word(&tokens, i, stmt, "TEXT")
+            || decl_tok_is_word(&tokens, i, stmt, "POINT")
+            || decl_tok_is_word(&tokens, i, stmt, "RANGE")
+        {
+            i += 1;
+        }
+        let is_edge = decl_tok_is_word(&tokens, i, stmt, "EDGE");
+        if is_edge || decl_tok_is_word(&tokens, i, stmt, "LABEL") {
+            i += 1;
+        }
+        if decl_tok_is_word(&tokens, i, stmt, "INDEX") {
+            i += 1;
+            if decl_tok_is_word(&tokens, i, stmt, "ON")
+                && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::Colon)
+                && decl_is_ident_or_quoted(tokens.get(i + 2))
+                && decl_skip_ident_paren_list(&tokens, i + 3) == Some(tokens.len())
+            {
+                // Memgraph: CREATE [EDGE] INDEX ON :Label(prop)
+                return Some(DeclarativeStatementKind::CypherCreateIndex);
+            }
+            if decl_is_ident_or_quoted(tokens.get(i))
+                && !decl_tok_is_word(&tokens, i, stmt, "FOR")
+                && !decl_tok_is_word(&tokens, i, stmt, "IF")
+            {
+                i += 1;
+            }
+            if decl_tok_is_word(&tokens, i, stmt, "ON")
+                && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::Colon)
+                && decl_is_ident_or_quoted(tokens.get(i + 2))
+            {
+                // Memgraph: CREATE TEXT/VECTOR [EDGE] INDEX name ON :Label(props) [WITH CONFIG {...}]
+                let after_cols = decl_skip_ident_paren_list(&tokens, i + 3)?;
+                let end = if decl_tok_is_word(&tokens, after_cols, stmt, "WITH")
+                    && decl_tok_is_word(&tokens, after_cols + 1, stmt, "CONFIG")
+                {
+                    decl_skip_cypher_config_map(&tokens, after_cols + 2, stmt)?
+                } else {
+                    after_cols
+                };
+                if end == tokens.len() {
+                    return Some(DeclarativeStatementKind::CypherCreateIndex);
+                }
+                return None;
+            }
+            if decl_tok_is_word(&tokens, i, stmt, "IF")
+                && decl_tok_is_word(&tokens, i + 1, stmt, "NOT")
+                && decl_tok_is_word(&tokens, i + 2, stmt, "EXISTS")
+            {
+                i += 3;
+            }
+            if !decl_tok_is_word(&tokens, i, stmt, "FOR") {
+                return None;
+            }
+            i = decl_skip_cypher_pattern(&tokens, i + 1)?;
+            if !decl_tok_is_word(&tokens, i, stmt, "ON") {
+                return None;
+            }
+            i += 1;
+            let after_props = if is_fulltext && decl_tok_is_word(&tokens, i, stmt, "EACH") {
+                if tokens.get(i + 1).map(|t| t.kind) != Some(TokenKind::LBracket) {
+                    return None;
+                }
+                let after = decl_skip_cypher_prop_ref_list(&tokens, i + 2)?;
+                if tokens.get(after).map(|t| t.kind) != Some(TokenKind::RBracket) {
+                    return None;
+                }
+                after + 1
+            } else {
+                if tokens.get(i).map(|t| t.kind) != Some(TokenKind::LParen) {
+                    return None;
+                }
+                let after = decl_skip_cypher_prop_ref_list(&tokens, i + 1)?;
+                if tokens.get(after).map(|t| t.kind) != Some(TokenKind::RParen) {
+                    return None;
+                }
+                after + 1
+            };
+            let end = if decl_tok_is_word(&tokens, after_props, stmt, "OPTIONS") {
+                decl_skip_cypher_config_map(&tokens, after_props + 1, stmt)?
+            } else {
+                after_props
+            };
+            if end == tokens.len() {
+                return Some(DeclarativeStatementKind::CypherCreateIndex);
+            }
+            return None;
+        }
+        if decl_tok_is_word(&tokens, 1, stmt, "CONSTRAINT") {
+            let mut i = 2usize;
+            if decl_tok_is_word(&tokens, i, stmt, "ON") {
+                // Memgraph: CREATE CONSTRAINT ON (n:Label) ASSERT ...
+                i = decl_skip_cypher_node_pattern(&tokens, i + 1)?;
+                if !decl_tok_is_word(&tokens, i, stmt, "ASSERT") {
+                    return None;
+                }
+                let end = decl_skip_cypher_constraint_assertion(&tokens, i + 1, stmt)?;
+                if end == tokens.len() {
+                    return Some(DeclarativeStatementKind::CypherCreateConstraint);
+                }
+                return None;
+            }
+            if !decl_is_ident_or_quoted(tokens.get(i)) {
+                return None;
+            }
+            i += 1;
+            if decl_tok_is_word(&tokens, i, stmt, "IF")
+                && decl_tok_is_word(&tokens, i + 1, stmt, "NOT")
+                && decl_tok_is_word(&tokens, i + 2, stmt, "EXISTS")
+            {
+                i += 3;
+            }
+            if !decl_tok_is_word(&tokens, i, stmt, "FOR") {
+                return None;
+            }
+            i = decl_skip_cypher_pattern(&tokens, i + 1)?;
+            if !decl_tok_is_word(&tokens, i, stmt, "REQUIRE") {
+                return None;
+            }
+            i = decl_skip_cypher_prop_ref(&tokens, i + 1)?;
+            let end = if decl_tok_is_word(&tokens, i, stmt, "IS") {
+                if decl_tok_is_word(&tokens, i + 1, stmt, "UNIQUE") {
+                    i + 2
+                } else if (decl_tok_is_word(&tokens, i + 1, stmt, "NOT")
+                    && decl_tok_is_word(&tokens, i + 2, stmt, "NULL"))
+                    || ((decl_tok_is_word(&tokens, i + 1, stmt, "NODE")
+                        || decl_tok_is_word(&tokens, i + 1, stmt, "RELATIONSHIP"))
+                        && decl_tok_is_word(&tokens, i + 2, stmt, "KEY"))
+                {
+                    i + 3
+                } else {
+                    return None;
+                }
+            } else if tokens.get(i).map(|t| t.kind) == Some(TokenKind::ColonColon)
+                && decl_tok_word(&tokens, i + 1, stmt).is_some()
+            {
+                i + 2
+            } else {
+                return None;
+            };
+            if end == tokens.len() {
+                return Some(DeclarativeStatementKind::CypherCreateConstraint);
+            }
+            return None;
+        }
+        return None;
+    }
+    if decl_tok_is_word(&tokens, 0, stmt, "DROP") {
+        if decl_has_forbidden_ident(&tokens[1..], stmt, &[]) {
+            return None;
+        }
+        if decl_tok_is_word(&tokens, 1, stmt, "CONSTRAINT") {
+            let mut i = 2usize;
+            if decl_tok_is_word(&tokens, i, stmt, "ON") {
+                // Memgraph: DROP CONSTRAINT ON (n:Label) ASSERT ...
+                i = decl_skip_cypher_node_pattern(&tokens, i + 1)?;
+                if !decl_tok_is_word(&tokens, i, stmt, "ASSERT") {
+                    return None;
+                }
+                let end = decl_skip_cypher_constraint_assertion(&tokens, i + 1, stmt)?;
+                if end == tokens.len() {
+                    return Some(DeclarativeStatementKind::CypherDropConstraint);
+                }
+                return None;
+            }
+            if !decl_is_ident_or_quoted(tokens.get(i)) {
+                return None;
+            }
+            i += 1;
+            if decl_tok_is_word(&tokens, i, stmt, "IF")
+                && decl_tok_is_word(&tokens, i + 1, stmt, "EXISTS")
+            {
+                i += 2;
+            }
+            if i == tokens.len() {
+                return Some(DeclarativeStatementKind::CypherDropConstraint);
+            }
+            return None;
+        }
+        let mut i = 1usize;
+        let has_index_kind = decl_tok_is_word(&tokens, i, stmt, "FULLTEXT")
+            || decl_tok_is_word(&tokens, i, stmt, "VECTOR")
+            || decl_tok_is_word(&tokens, i, stmt, "TEXT")
+            || decl_tok_is_word(&tokens, i, stmt, "POINT")
+            || decl_tok_is_word(&tokens, i, stmt, "RANGE");
+        if has_index_kind {
+            i += 1;
+        }
+        if decl_tok_is_word(&tokens, i, stmt, "EDGE") || decl_tok_is_word(&tokens, i, stmt, "LABEL")
+        {
+            i += 1;
+        }
+        if decl_tok_is_word(&tokens, i, stmt, "INDEX") {
+            i += 1;
+            if decl_tok_is_word(&tokens, i, stmt, "ON")
+                && tokens.get(i + 1).map(|t| t.kind) == Some(TokenKind::Colon)
+                && decl_is_ident_or_quoted(tokens.get(i + 2))
+                && decl_skip_ident_paren_list(&tokens, i + 3) == Some(tokens.len())
+            {
+                // Memgraph: DROP [EDGE] INDEX ON :Label(prop)
+                return Some(DeclarativeStatementKind::CypherDropIndex);
+            }
+            if decl_tok_is_word(&tokens, i, stmt, "FOR") {
+                // FalkorDB: DROP [VECTOR|FULLTEXT] INDEX FOR <pattern> ON (<prop_ref_list>)
+                let after_pat = decl_skip_cypher_pattern(&tokens, i + 1)?;
+                if !decl_tok_is_word(&tokens, after_pat, stmt, "ON")
+                    || tokens.get(after_pat + 1).map(|t| t.kind) != Some(TokenKind::LParen)
+                {
+                    return None;
+                }
+                let after_props = decl_skip_cypher_prop_ref_list(&tokens, after_pat + 2)?;
+                if tokens.get(after_props).map(|t| t.kind) == Some(TokenKind::RParen)
+                    && after_props + 1 == tokens.len()
+                {
+                    return Some(DeclarativeStatementKind::CypherDropIndex);
+                }
+                return None;
+            }
+            if decl_is_ident_or_quoted(tokens.get(i)) {
+                i += 1;
+                if decl_tok_is_word(&tokens, i, stmt, "IF")
+                    && decl_tok_is_word(&tokens, i + 1, stmt, "EXISTS")
+                {
+                    i += 2;
+                }
+                if i == tokens.len() {
+                    return Some(DeclarativeStatementKind::CypherDropIndex);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn validate_declarative_step(
+    kind: DeclarativeStepKind,
+    statements: &[String],
+    target: EngineTarget,
+) -> bool {
+    let allowed = allowed_kinds_for_step(kind);
+    statements.iter().all(|stmt| {
+        classify_declarative_statement(stmt, target)
+            .is_some_and(|stmt_kind| allowed.contains(&stmt_kind))
     })
 }
 
@@ -1936,7 +3478,7 @@ fn compile_constraint_ddl(
                         ));
                     } else {
                         let columns: Vec<&str> = properties.iter().map(String::as_str).collect();
-                        stmts.push(pgq_add_unique_constraint_ddl(&table, &c_name, &columns));
+                        stmts.push(pgq_add_unique_constraint_ddl(&table, &c_name, &columns)?);
                     }
                 }
                 ConstraintKind::Exists => {
@@ -2247,7 +3789,7 @@ fn compile_raw_statements(
     statements: &[String],
     statements_by_dialect: &BTreeMap<String, Vec<String>>,
     target: EngineTarget,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Option<String>)> {
     if !statements_by_dialect.is_empty() {
         let candidates = match target {
             EngineTarget::Neo4jCommunity => {
@@ -2274,17 +3816,17 @@ fn compile_raw_statements(
         };
         for key in candidates {
             if let Some(list) = statements_by_dialect.get(key) {
-                return Ok(list.clone());
+                return Ok((list.clone(), Some(key.to_string())));
             }
         }
-        if let Some((_, list)) = statements_by_dialect
+        if let Some((key, list)) = statements_by_dialect
             .iter()
             .find(|(key, _)| raw_dialect_matches_target(key, target))
         {
-            return Ok(list.clone());
+            return Ok((list.clone(), Some(key.clone())));
         }
         if let Some(list) = statements_by_dialect.get("default") {
-            return Ok(list.clone());
+            return Ok((list.clone(), None));
         }
         return Err(Error::UnsupportedDialect {
             dialect: target.to_string(),
@@ -2302,11 +3844,17 @@ fn compile_raw_statements(
     }
 
     let mut out = Vec::new();
-    let split_dialect = dialect_filter.or(Some(target.as_str()));
+    let target_dialect = Some(target.as_str());
+    let target_cfg = dialect_config_for_engine_target(target, true);
     if let Some(single) = statement {
+        if let Some(filter) = dialect_filter
+            && dialect_config_for_raw(Some(filter)) != target_cfg
+        {
+            let _ = split_raw_statements_for_dialect_checked(single, Some(filter))?;
+        }
         out.extend(split_raw_statements_for_dialect_checked(
             single,
-            split_dialect,
+            target_dialect,
         )?);
     }
     for s in statements {
@@ -2315,7 +3863,7 @@ fn compile_raw_statements(
             out.push(trimmed.to_string());
         }
     }
-    Ok(out)
+    Ok((out, dialect_filter.map(str::to_string)))
 }
 
 /// Runs a DDL emitter, turning an engine-unsupported construct into an
@@ -2835,11 +4383,14 @@ fn compile_single_step(
             statements_by_dialect,
             safety: explicit_safety,
         } => {
-            let safety_dialect = dialect.as_deref().or(Some(target.as_str()));
+            let label = dialect.as_deref();
             let whole_destructive = statement
                 .as_deref()
-                .is_some_and(|text| raw_cypher_text_looks_destructive(text, safety_dialect));
-            let compiled = match compile_raw_statements(
+                .is_some_and(|text| raw_body_safety_is_destructive(text, target, label, true));
+            let protect_empty_fallback = opts.protected
+                && !opts.allow_destructive
+                && opts.allowed_destructive_steps.is_empty();
+            let (compiled, matched_label) = match compile_raw_statements(
                 dialect.as_deref(),
                 statement.as_deref(),
                 stmts,
@@ -2849,20 +4400,19 @@ fn compile_single_step(
                 Ok(compiled) => compiled,
                 // The whole written step is destructive even though the base
                 // split rejects it (for example an escape supplies a comment
-                // terminator). A protected plan without the destructive override
+                // terminator). A protected plan without a destructive override
                 // keeps the destructive empty step so the guardrail reports the
                 // destructive class and refuses it; every other plan keeps the
                 // base `MIGRATION_ERROR`, because an applyable plan must never
                 // contain a step that stores no statements.
-                Err(Error::MigrationError(_))
-                    if whole_destructive && opts.protected && !opts.allow_destructive =>
-                {
-                    Vec::new()
+                Err(Error::MigrationError(_)) if whole_destructive && protect_empty_fallback => {
+                    (Vec::new(), label.map(str::to_string))
                 }
                 Err(err) => return Err(err),
             };
+            let eff_label = matched_label.as_deref().or(label);
             if whole_destructive
-                || raw_statements_look_destructive(&compiled, safety_dialect)
+                || raw_statements_look_destructive_for_target(&compiled, target, eff_label, true)
                 || *explicit_safety == Some(StepSafety::Destructive)
             {
                 safety = StepSafety::Destructive;
@@ -2880,18 +4430,43 @@ fn compile_single_step(
             let body = raw_files.get(path).ok_or_else(|| {
                 Error::MigrationError(format!("Raw migration file '{path}' was not loaded"))
             })?;
-            let safety_dialect = dialect.as_deref().or(Some(target.as_str()));
-            let whole_destructive = raw_cypher_text_looks_destructive(body, safety_dialect);
+            let label = dialect.as_deref();
+            if let Some(filter) = label
+                && !raw_dialect_matches_target(filter, target)
+            {
+                return Err(Error::UnsupportedDialect {
+                    dialect: target.to_string(),
+                    feature: format!("raw migration step targets dialect '{filter}'"),
+                });
+            }
+            let whole_destructive = raw_body_safety_is_destructive(body, target, label, true);
+            let protect_empty_fallback = opts.protected
+                && !opts.allow_destructive
+                && opts.allowed_destructive_steps.is_empty();
+            let target_cfg = dialect_config_for_engine_target(target, true);
+            if let Some(filter) = label
+                && dialect_config_for_raw(Some(filter)) != target_cfg
+                && let Err(err) =
+                    split_raw_statements_for_dialect_raw_file_checked(body, Some(filter))
+                && !(whole_destructive
+                    && protect_empty_fallback
+                    && matches!(err, Error::MigrationError(_)))
+            {
+                return Err(match err {
+                    Error::MigrationError(msg) => {
+                        Error::MigrationError(format!("In '{path}': {msg}"))
+                    }
+                    other => other,
+                });
+            }
             let split_result =
-                split_raw_statements_for_dialect_raw_file_checked(body, safety_dialect);
+                split_raw_statements_for_dialect_raw_file_checked(body, Some(target.as_str()));
             let split = match split_result {
                 Ok(split) => split,
                 // Same fallback as an inline step: only a protected plan without
                 // the destructive override keeps the empty destructive step, and
                 // its guardrail refuses the plan.
-                Err(Error::MigrationError(_))
-                    if whole_destructive && opts.protected && !opts.allow_destructive =>
-                {
+                Err(Error::MigrationError(_)) if whole_destructive && protect_empty_fallback => {
                     Vec::new()
                 }
                 Err(err) => {
@@ -2903,10 +4478,10 @@ fn compile_single_step(
                     });
                 }
             };
-            let compiled =
+            let (compiled, _) =
                 compile_raw_statements(dialect.as_deref(), None, &split, &BTreeMap::new(), target)?;
             if whole_destructive
-                || raw_statements_look_destructive(&compiled, safety_dialect)
+                || raw_statements_look_destructive_for_target(&compiled, target, label, true)
                 || *explicit_safety == Some(StepSafety::Destructive)
             {
                 safety = StepSafety::Destructive;
@@ -2916,6 +4491,12 @@ fn compile_single_step(
             }
             statements.extend(compiled);
         }
+    }
+
+    if let Some(decl_kind) = DeclarativeStepKind::from_step(step)
+        && !validate_declarative_step(decl_kind, &statements, target)
+    {
+        safety = StepSafety::Destructive;
     }
 
     if target == EngineTarget::DuckPgq
@@ -3222,14 +4803,14 @@ fn apply_graph_sync(
                 before_statements.push(emit_pgq_drop_property_graph_ddl(graph));
             }
             if after_empty {
-                attach_graph_statements(revision, before_statements, Vec::new());
+                attach_graph_statements(revision, before_statements, Vec::new(), target);
                 revision.graph_mode = Some(GraphSyncMode::Drop);
             } else {
                 let vertex_clauses: Vec<String> = after.vertices.values().cloned().collect();
                 let edge_clauses: Vec<String> = after.edges.values().cloned().collect();
                 let create =
                     emit_pgq_property_graph_ddl_from_clauses(graph, &vertex_clauses, &edge_clauses);
-                attach_graph_statements(revision, before_statements, vec![create]);
+                attach_graph_statements(revision, before_statements, vec![create], target);
                 revision.graph_mode = Some(GraphSyncMode::Rebuild);
             }
             continue;
@@ -3307,7 +4888,7 @@ fn apply_graph_sync(
         if !add_edge.is_empty() {
             after_statements.push(add_edge);
         }
-        attach_graph_statements(revision, before_statements, after_statements);
+        attach_graph_statements(revision, before_statements, after_statements, target);
         revision.graph_mode = Some(GraphSyncMode::InPlace);
     }
     Ok(())
@@ -3322,20 +4903,32 @@ fn attach_graph_statements(
     revision: &mut PlannedRevision,
     before: Vec<String>,
     after: Vec<String>,
+    target: EngineTarget,
 ) {
+    let before_valid =
+        validate_declarative_step(DeclarativeStepKind::PropertyGraphSync, &before, target);
+    let after_valid =
+        validate_declarative_step(DeclarativeStepKind::PropertyGraphSync, &after, target);
     if !before.is_empty() {
         match revision.steps.first_mut() {
             Some(first) if !first.is_raw => {
+                if !before_valid {
+                    first.safety = StepSafety::Destructive;
+                }
                 for (offset, stmt) in before.into_iter().enumerate() {
                     first.statements.insert(offset, stmt);
                 }
             }
             _ => {
-                let safety = revision
-                    .steps
-                    .first()
-                    .map(|step| step.safety)
-                    .unwrap_or(StepSafety::Safe);
+                let safety = if !before_valid {
+                    StepSafety::Destructive
+                } else {
+                    revision
+                        .steps
+                        .first()
+                        .map(|step| step.safety)
+                        .unwrap_or(StepSafety::Safe)
+                };
                 revision.steps.insert(
                     0,
                     PlannedStep {
@@ -3353,13 +4946,22 @@ fn attach_graph_statements(
     }
     if !after.is_empty() {
         match revision.steps.last_mut() {
-            Some(last) if !last.is_raw => last.statements.extend(after),
+            Some(last) if !last.is_raw => {
+                if !after_valid {
+                    last.safety = StepSafety::Destructive;
+                }
+                last.statements.extend(after);
+            }
             _ => {
-                let safety = revision
-                    .steps
-                    .last()
-                    .map(|step| step.safety)
-                    .unwrap_or(StepSafety::Safe);
+                let safety = if !after_valid {
+                    StepSafety::Destructive
+                } else {
+                    revision
+                        .steps
+                        .last()
+                        .map(|step| step.safety)
+                        .unwrap_or(StepSafety::Safe)
+                };
                 revision.steps.push(PlannedStep {
                     step_index: revision.steps.len(),
                     description: "property graph synchronization (after)".to_string(),
@@ -3702,10 +5304,156 @@ fn compile_plan_with_states(
                 emit_pgq_drop_property_graph_ddl(graph),
                 emit_pgq_property_graph_ddl_from_clauses(graph, &vertex_clauses, &edge_clauses),
             ];
+            if !validate_declarative_step(
+                DeclarativeStepKind::PropertyGraphSync,
+                &plan.graph_repair_ddl,
+                engine,
+            ) {
+                plan.has_destructive = true;
+                plan.max_safety = StepSafety::Destructive;
+            }
         }
     }
 
     Ok((plan, graph_states))
+}
+
+/// Re-classifies raw migration steps after learning PostgreSQL/AGE `standard_conforming_strings`.
+///
+/// Offline compilation uses PostgreSQL's default `standard_conforming_strings = on`.
+/// When a connected PostgreSQL or Apache AGE session reports `scs = off`, backslash
+/// escapes inside `'...'` literals can change quote parity; every raw step is
+/// re-lexed and re-classified with `scs = false` before guardrails or execution run.
+pub fn reclassify_plan_for_scs(
+    plan: &mut MigrationPlan,
+    chain: &MigrationChain,
+    direction: MigrationDirection,
+    standard_conforming_strings: bool,
+    opts: &CompileMigrationOptions,
+) -> Result<()> {
+    if standard_conforming_strings
+        || !matches!(plan.engine, EngineTarget::PostgresPgq | EngineTarget::Age)
+    {
+        return Ok(());
+    }
+    let scs_cfg = dialect_config_for_engine_target(plan.engine, false);
+    let protect_empty_fallback =
+        opts.protected && !opts.allow_destructive && opts.allowed_destructive_steps.is_empty();
+    let mut changed = false;
+
+    for rev in &mut plan.revisions {
+        let loaded = chain.get(&rev.id);
+        let orig_steps = loaded.map(|l| match direction {
+            MigrationDirection::Upgrade => &l.revision.upgrade,
+            MigrationDirection::Downgrade => &l.revision.downgrade,
+        });
+        let mut raw_iter = orig_steps
+            .map(|steps| {
+                steps
+                    .iter()
+                    .filter(|s| {
+                        matches!(s, MigrationStep::Raw { .. } | MigrationStep::RawFile { .. })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+            .into_iter();
+
+        for step in &mut rev.steps {
+            if !step.is_raw {
+                continue;
+            }
+            let orig = raw_iter.next();
+            let (label, orig_text, is_single_body) = match orig {
+                Some(MigrationStep::Raw {
+                    dialect,
+                    statement,
+                    statements: orig_stmts,
+                    statements_by_dialect,
+                    ..
+                }) => (
+                    dialect.as_deref(),
+                    statement.as_deref(),
+                    statement.is_some()
+                        && orig_stmts.is_empty()
+                        && statements_by_dialect.is_empty(),
+                ),
+                Some(MigrationStep::RawFile { dialect, path, .. }) => (
+                    dialect.as_deref(),
+                    loaded.and_then(|l| l.raw_files.get(path).map(String::as_str)),
+                    true,
+                ),
+                _ => (None, None, false),
+            };
+            let mut is_destructive = step.safety == StepSafety::Destructive;
+            if let Some(text) = orig_text {
+                if raw_body_safety_is_destructive(text, plan.engine, label, false) {
+                    is_destructive = true;
+                }
+                let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+                match split_raw_statements_with_config(stripped, scs_cfg) {
+                    Ok(new_stmts) => {
+                        if is_single_body && new_stmts != step.statements {
+                            step.statements = new_stmts;
+                            changed = true;
+                        }
+                    }
+                    Err(err) => {
+                        if is_destructive && protect_empty_fallback {
+                            if !step.statements.is_empty() {
+                                step.statements.clear();
+                                changed = true;
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            if !is_destructive
+                && raw_statements_look_destructive_for_target(
+                    &step.statements,
+                    plan.engine,
+                    label,
+                    false,
+                )
+            {
+                is_destructive = true;
+            }
+            if is_destructive && step.safety != StepSafety::Destructive {
+                step.safety = StepSafety::Destructive;
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        let mut max_safety = StepSafety::Safe;
+        let mut has_destructive = false;
+        for rev in &plan.revisions {
+            for step in &rev.steps {
+                if step.safety > max_safety {
+                    max_safety = step.safety;
+                }
+                if step.safety == StepSafety::Destructive {
+                    has_destructive = true;
+                }
+            }
+        }
+        plan.max_safety = max_safety;
+        plan.has_destructive = has_destructive;
+        plan.plan_hash = compute_plan_hash(
+            direction,
+            plan.engine,
+            plan.from_revision.as_deref(),
+            plan.to_revision.as_deref(),
+            plan.graph_name.as_deref(),
+            plan.database.as_deref(),
+            &plan.revisions,
+        );
+    }
+
+    Ok(())
 }
 
 fn finalize_plan(
@@ -3770,6 +5518,780 @@ fn finalize_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorCode;
+    use crate::migrations::{
+        FullTextStepSpec, MigrationRevision, NodeStepSpec, PropertyStepSpec, RelationshipStepSpec,
+        load_migrations_dir,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_tempdir() -> TestTempDir {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("voyager-compiler-test-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TestTempDir(dir)
+    }
+
+    fn seeded_state_for_ddl() -> SchemaState {
+        let mut state = SchemaState::default();
+        let node = NodeStepSpec::new("Account")
+            .with_labels(vec!["Account".to_string()])
+            .with_primary_key(Some("id".to_string()))
+            .with_properties(BTreeMap::from([
+                (
+                    "id".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_nullable(false)
+                        .with_primary_key(true)
+                        .with_unique(true),
+                ),
+                (
+                    "email".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_nullable(false)
+                        .with_unique(true)
+                        .with_indexed(true)
+                        .with_type_constraint(true),
+                ),
+                (
+                    "bio".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_indexed(true)
+                        .with_index_type("TEXT"),
+                ),
+                (
+                    "loc".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("POINT")
+                        .with_indexed(true)
+                        .with_index_type("POINT"),
+                ),
+                (
+                    "emb".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("LIST<FLOAT>")
+                        .with_indexed(true)
+                        .with_index_type("VECTOR"),
+                ),
+            ]))
+            .with_fulltext_indexes(vec![FullTextStepSpec::new(
+                "acc_bio_ft",
+                vec!["bio".to_string()],
+            )]);
+        state.apply_step(&MigrationStep::CreateNode(node));
+
+        let rel = RelationshipStepSpec::new("FOLLOWS")
+            .with_type_name("FOLLOWS")
+            .with_endpoints(vec!["Account".to_string()], vec!["Account".to_string()])
+            .with_properties(BTreeMap::from([
+                (
+                    "weight".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("FLOAT")
+                        .with_nullable(false)
+                        .with_unique(true)
+                        .with_indexed(true)
+                        .with_type_constraint(true),
+                ),
+                (
+                    "note".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_indexed(true)
+                        .with_index_type("TEXT"),
+                ),
+            ]))
+            .with_fulltext_indexes(vec![FullTextStepSpec::new(
+                "follows_note_ft",
+                vec!["note".to_string()],
+            )]);
+        state.apply_step(&MigrationStep::CreateRelationship(rel));
+        state
+    }
+
+    #[test]
+    fn declarative_emitter_kinds_are_pinned_across_all_engines() {
+        let all_engines = [
+            EngineTarget::Neo4jCommunity,
+            EngineTarget::Neo4jEnterprise,
+            EngineTarget::Memgraph,
+            EngineTarget::FalkorDb,
+            EngineTarget::PostgresPgq,
+            EngineTarget::DuckPgq,
+            EngineTarget::Age,
+        ];
+
+        let opts = CompileMigrationOptions::default()
+            .with_allow_unsupported(true)
+            .with_graph_name(Some("g_test".to_string()));
+        let base_state = seeded_state_for_ddl();
+        let empty_files = BTreeMap::new();
+
+        let node_spec = NodeStepSpec::new("User")
+            .with_labels(vec!["User".to_string()])
+            .with_primary_key(Some("id".to_string()))
+            .with_properties(BTreeMap::from([
+                (
+                    "id".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_nullable(false)
+                        .with_primary_key(true)
+                        .with_unique(true),
+                ),
+                (
+                    "handle".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_nullable(false)
+                        .with_unique(true)
+                        .with_indexed(true)
+                        .with_type_constraint(true),
+                ),
+                (
+                    "bio".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_indexed(true)
+                        .with_index_type("TEXT"),
+                ),
+                (
+                    "emb".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("LIST<FLOAT>")
+                        .with_indexed(true)
+                        .with_index_type("VECTOR"),
+                ),
+            ]))
+            .with_fulltext_indexes(vec![FullTextStepSpec::new(
+                "user_bio_ft",
+                vec!["bio".to_string()],
+            )]);
+
+        let rel_spec = RelationshipStepSpec::new("KNOWS")
+            .with_type_name("KNOWS")
+            .with_endpoints(vec!["User".to_string()], vec!["User".to_string()])
+            .with_properties(BTreeMap::from([
+                (
+                    "since".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("INTEGER")
+                        .with_nullable(false)
+                        .with_unique(true)
+                        .with_indexed(true)
+                        .with_type_constraint(true),
+                ),
+                (
+                    "summary".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_indexed(true)
+                        .with_index_type("TEXT"),
+                ),
+            ]))
+            .with_fulltext_indexes(vec![FullTextStepSpec::new(
+                "knows_sum_ft",
+                vec!["summary".to_string()],
+            )]);
+
+        let plain_sql_node = NodeStepSpec::new("PlainUser")
+            .with_labels(vec!["PlainUser".to_string()])
+            .with_primary_key(Some("id".to_string()))
+            .with_properties(BTreeMap::from([
+                (
+                    "id".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_nullable(false)
+                        .with_primary_key(true),
+                ),
+                (
+                    "email".to_string(),
+                    PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_unique(true),
+                ),
+            ]));
+
+        let mut representative_steps: Vec<MigrationStep> = vec![
+            MigrationStep::CreateNode(plain_sql_node),
+            MigrationStep::CreateNode(node_spec.clone()),
+            MigrationStep::CreateRelationship(rel_spec.clone()),
+            MigrationStep::DropNode(NodeStepSpec::new("Account")),
+            MigrationStep::DropRelationship(RelationshipStepSpec::new("FOLLOWS")),
+            MigrationStep::AddProperty {
+                entity: EntityKind::Node,
+                label_or_type: "Account".to_string(),
+                property: "nickname".to_string(),
+                spec: PropertyStepSpec::new()
+                    .with_type_name("STRING")
+                    .with_nullable(false)
+                    .with_unique(true)
+                    .with_indexed(true)
+                    .with_type_constraint(true),
+            },
+            MigrationStep::AddProperty {
+                entity: EntityKind::Node,
+                label_or_type: "Account".to_string(),
+                property: "ext_pk".to_string(),
+                spec: PropertyStepSpec::new()
+                    .with_type_name("STRING")
+                    .with_primary_key(true),
+            },
+            MigrationStep::AddProperty {
+                entity: EntityKind::Node,
+                label_or_type: "Account".to_string(),
+                property: "notes_fts".to_string(),
+                spec: PropertyStepSpec::new()
+                    .with_type_name("STRING")
+                    .with_indexed(true)
+                    .with_index_type("FULLTEXT"),
+            },
+            MigrationStep::AddProperty {
+                entity: EntityKind::Relationship,
+                label_or_type: "FOLLOWS".to_string(),
+                property: "tag".to_string(),
+                spec: PropertyStepSpec::new()
+                    .with_type_name("STRING")
+                    .with_nullable(false)
+                    .with_unique(true)
+                    .with_indexed(true)
+                    .with_type_constraint(true),
+            },
+            MigrationStep::DropProperty {
+                entity: EntityKind::Node,
+                label_or_type: "Account".to_string(),
+                property: "email".to_string(),
+            },
+            MigrationStep::DropProperty {
+                entity: EntityKind::Relationship,
+                label_or_type: "FOLLOWS".to_string(),
+                property: "weight".to_string(),
+            },
+        ];
+
+        for entity in [EntityKind::Node, EntityKind::Relationship] {
+            let label = match entity {
+                EntityKind::Node => "Account",
+                EntityKind::Relationship => "FOLLOWS",
+            };
+            for constraint_kind in [
+                ConstraintKind::Unique,
+                ConstraintKind::Exists,
+                ConstraintKind::Key,
+                ConstraintKind::Type,
+            ] {
+                let prop = match (entity, constraint_kind) {
+                    (EntityKind::Node, ConstraintKind::Unique) => "bio",
+                    (EntityKind::Node, _) => "email",
+                    (EntityKind::Relationship, ConstraintKind::Unique) => "note",
+                    (EntityKind::Relationship, _) => "weight",
+                };
+                representative_steps.push(MigrationStep::AddConstraint {
+                    entity,
+                    label_or_type: label.to_string(),
+                    properties: vec![prop.to_string()],
+                    constraint_kind,
+                    property_type: (constraint_kind == ConstraintKind::Type)
+                        .then(|| "STRING".to_string()),
+                    name: Some(format!("c_{label}_{constraint_kind:?}")),
+                });
+                representative_steps.push(MigrationStep::DropConstraint {
+                    entity,
+                    label_or_type: label.to_string(),
+                    properties: vec![prop.to_string()],
+                    constraint_kind,
+                    name: Some(format!("c_{label}_{constraint_kind:?}")),
+                });
+            }
+            for idx_type in ["BTREE", "TEXT", "POINT", "VECTOR", "FULLTEXT"] {
+                representative_steps.push(MigrationStep::AddIndex {
+                    entity,
+                    labels_or_types: vec![label.to_string()],
+                    properties: vec!["bio".to_string()],
+                    index_type: idx_type.to_string(),
+                    name: Some(format!("idx_{label}_{idx_type}")),
+                    options: None,
+                });
+                representative_steps.push(MigrationStep::DropIndex {
+                    entity,
+                    labels_or_types: vec![label.to_string()],
+                    properties: vec!["bio".to_string()],
+                    index_type: idx_type.to_string(),
+                    name: Some(format!("idx_{label}_{idx_type}")),
+                });
+            }
+        }
+
+        let mut observed: BTreeMap<DeclarativeStepKind, BTreeSet<DeclarativeStatementKind>> =
+            BTreeMap::new();
+
+        for &engine in &all_engines {
+            for step in &representative_steps {
+                let before_snapshot = EntitySnapshot::capture(&base_state, step);
+                let mut state_after = base_state.clone();
+                state_after.apply_step(step);
+                let step_kind = DeclarativeStepKind::from_step(step).unwrap();
+                let compiled = match compile_single_step(
+                    0,
+                    step,
+                    &empty_files,
+                    &before_snapshot,
+                    &state_after,
+                    engine,
+                    &opts,
+                ) {
+                    Ok(compiled) => compiled,
+                    Err(Error::UnsupportedFeature { .. } | Error::UnsupportedDialect { .. }) => {
+                        continue;
+                    }
+                    Err(other) => {
+                        panic!("unexpected compile error on {engine:?} / {step_kind:?}: {other}")
+                    }
+                };
+                for stmt in &compiled.statements {
+                    let classified = classify_declarative_statement(stmt, engine);
+                    let stmt_kind = classified.unwrap_or_else(|| {
+                        panic!(
+                            "unclassified declarative statement for {engine:?} / {step_kind:?}: {stmt}"
+                        )
+                    });
+                    observed.entry(step_kind).or_default().insert(stmt_kind);
+                }
+            }
+        }
+
+        // Cover PropertyGraphSync statements emitted for PostgresPgq (rebuild, alter, drop).
+        let clauses = graph_clauses(&base_state);
+        let v_clauses: Vec<String> = clauses.vertices.values().cloned().collect();
+        let e_clauses: Vec<String> = clauses.edges.values().cloned().collect();
+        let graph_sync_samples = [
+            (
+                EngineTarget::PostgresPgq,
+                emit_pgq_property_graph_ddl_from_clauses("g_test", &v_clauses, &e_clauses),
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                emit_pgq_drop_property_graph_ddl("g_test"),
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                emit_pgq_alter_add_vertex_clauses_ddl("g_test", &v_clauses),
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                emit_pgq_alter_add_edge_clauses_ddl("g_test", &e_clauses),
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                emit_pgq_alter_drop_vertex_tables_ddl("g_test", &["Account".to_string()]),
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                emit_pgq_alter_drop_edge_tables_ddl("g_test", &["FOLLOWS".to_string()]),
+            ),
+        ];
+        for (engine, stmt) in graph_sync_samples {
+            let stmt_kind = classify_declarative_statement(&stmt, engine).unwrap_or_else(|| {
+                panic!("unclassified PropertyGraphSync statement for {engine:?}: {stmt}")
+            });
+            observed
+                .entry(DeclarativeStepKind::PropertyGraphSync)
+                .or_default()
+                .insert(stmt_kind);
+        }
+
+        let all_step_kinds = [
+            DeclarativeStepKind::CreateNode,
+            DeclarativeStepKind::DropNode,
+            DeclarativeStepKind::CreateRelationship,
+            DeclarativeStepKind::DropRelationship,
+            DeclarativeStepKind::AddProperty,
+            DeclarativeStepKind::DropProperty,
+            DeclarativeStepKind::AddConstraint,
+            DeclarativeStepKind::DropConstraint,
+            DeclarativeStepKind::AddIndex,
+            DeclarativeStepKind::DropIndex,
+            DeclarativeStepKind::PropertyGraphSync,
+        ];
+        let mut expected: BTreeMap<DeclarativeStepKind, BTreeSet<DeclarativeStatementKind>> =
+            BTreeMap::new();
+        for kind in all_step_kinds {
+            expected.insert(kind, allowed_kinds_for_step(kind).iter().copied().collect());
+        }
+        assert_eq!(
+            observed, expected,
+            "generated emitter statement kinds drifted from allowed_kinds_for_step table"
+        );
+    }
+
+    #[test]
+    fn declarative_step_validation_rejects_mismatched_and_compound_statements() {
+        assert!(!validate_declarative_step(
+            DeclarativeStepKind::CreateNode,
+            &["DROP TABLE \"User\"".to_string()],
+            EngineTarget::PostgresPgq,
+        ));
+        assert!(!validate_declarative_step(
+            DeclarativeStepKind::CreateNode,
+            &["SELECT ag_catalog.drop_graph('g', true)".to_string()],
+            EngineTarget::Age,
+        ));
+        assert!(!validate_declarative_step(
+            DeclarativeStepKind::CreateNode,
+            &["CREATE TABLE \"User\" (\"id\" TEXT); DROP TABLE \"Other\"".to_string()],
+            EngineTarget::PostgresPgq,
+        ));
+        assert!(!validate_declarative_step(
+            DeclarativeStepKind::AddProperty,
+            &["DROP CONSTRAINT c_old IF EXISTS".to_string()],
+            EngineTarget::Neo4jEnterprise,
+        ));
+        assert!(validate_declarative_step(
+            DeclarativeStepKind::AddIndex,
+            &["PRAGMA create_fts_index('User', 'id', 'bio', overwrite=1);".to_string()],
+            EngineTarget::DuckPgq,
+        ));
+        assert!(!validate_declarative_step(
+            DeclarativeStepKind::AddConstraint,
+            &["PRAGMA create_fts_index('User', 'id', 'bio', overwrite=1);".to_string()],
+            EngineTarget::DuckPgq,
+        ));
+        assert!(!validate_declarative_step(
+            DeclarativeStepKind::AddIndex,
+            &["PRAGMA create_fts_index('User', 'id', 'bio')".to_string()],
+            EngineTarget::DuckPgq,
+        ));
+    }
+
+    #[test]
+    fn raw_migration_non_destructive_admin_statements_remain_caution() {
+        let sql_caution = [
+            "COMMENT ON TABLE \"Users\" IS 'account table';",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY user_summary;",
+            "REINDEX INDEX idx_users_email;",
+            "VACUUM ANALYZE \"Users\";",
+            "ANALYZE \"Users\";",
+            "LOCK TABLE \"Users\" IN SHARE MODE;",
+            "SET search_path TO public;",
+            "CALL zz_refresh_stats();",
+            "UPDATE users SET active = true;",
+        ];
+        for stmt in sql_caution {
+            assert_eq!(
+                statement_safety_for_migration(stmt, EngineTarget::PostgresPgq, Some("sql"), true),
+                StepSafety::Caution,
+                "SQL caution statement should not escalate: {stmt}"
+            );
+        }
+
+        let cypher_caution = [
+            "CALL db.awaitIndexes(300);",
+            "CALL apoc.periodic.iterate('MATCH (n:User) RETURN n', 'RETURN count(n)', {batchSize: 100});",
+            "MATCH (n:User) SET n.flag = true",
+        ];
+        for stmt in cypher_caution {
+            assert_eq!(
+                statement_safety_for_migration(
+                    stmt,
+                    EngineTarget::Neo4jEnterprise,
+                    Some("cypher"),
+                    true
+                ),
+                StepSafety::Caution,
+                "Cypher caution statement should not escalate: {stmt}"
+            );
+        }
+
+        let must_escalate = [
+            (
+                EngineTarget::PostgresPgq,
+                Some("sql"),
+                "'DR'\n'OP' TABLE users;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                Some("sql"),
+                "DO $$ BEGIN PERFORM 1; END $$;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                Some("sql"),
+                "EXECUTE 'SELECT 1';",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                Some("sql"),
+                "UPDATE users SET active = NULL;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                Some("sql"),
+                "UPDATE users SET count = count + 1;",
+            ),
+            (
+                EngineTarget::Age,
+                Some("sql"),
+                "SELECT ag_catalog.drop_graph('zz_g', true);",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                Some("cypher"),
+                "MATCH (n:User) SET n.flag = null",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                Some("cypher"),
+                "MATCH (n:User) SET n = {}",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                Some("cypher"),
+                "CALL apoc.cypher.doIt('DET' + 'ACH DELETE n', {})",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                Some("cypher"),
+                "CALL apoc.periodic.iterate('MATCH (n:User) RETURN n', 'DETACH DELETE n', {batchSize: 10})",
+            ),
+        ];
+        for (target, label, stmt) in must_escalate {
+            assert_eq!(
+                statement_safety_for_migration(stmt, target, label, true),
+                StepSafety::Destructive,
+                "expected Destructive for {target:?}: {stmt}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_step_allow_destructive_steps_approval_handles_digest_and_formats() {
+        assert_eq!(
+            parse_destructive_step_approval("rev:with:colons:12:abcdef012345").unwrap(),
+            ("rev:with:colons", 12, "abcdef012345")
+        );
+
+        let tmp = make_tempdir();
+        let dir = tmp.path();
+        let raw_sql = "SELECT 1;\nUPDATE users SET name = NULL;\n";
+        let rev1 = MigrationRevision::new("0001_rev").with_upgrade(vec![
+            MigrationStep::Raw {
+                dialect: Some("sql".to_string()),
+                statement: Some(raw_sql.to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            },
+            MigrationStep::Raw {
+                dialect: Some("sql".to_string()),
+                statement: Some("DELETE FROM users;".to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            },
+        ]);
+        let path1 = dir.join("0001_rev.json");
+        std::fs::write(&path1, serde_json::to_string_pretty(&rev1).unwrap()).unwrap();
+        let chain = load_migrations_dir(dir).unwrap();
+
+        let base_plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::PostgresPgq,
+            &CompileMigrationOptions::default(),
+        )
+        .unwrap();
+        let d0 = step_statements_digest(&base_plan.revisions[0].steps[0].statements);
+        let d1 = step_statements_digest(&base_plan.revisions[0].steps[1].statements);
+        assert_eq!(d0.len(), 12);
+        assert_ne!(d0, d1);
+
+        // Partial approval: step 0 approved, step 1 still blocks protected run.
+        let partial_opts = CompileMigrationOptions::default()
+            .with_protected(true)
+            .with_allowed_destructive_steps(vec![format!("0001_rev:0:{d0}")]);
+        let partial_plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::PostgresPgq,
+            &partial_opts,
+        )
+        .unwrap();
+        let partial_err = check_plan_guardrails(&partial_plan, &partial_opts).unwrap_err();
+        assert_eq!(partial_err.code(), ErrorCode::MigrationGuardrailBlocked);
+
+        // Full per-step approval allows protected run.
+        let full_opts = CompileMigrationOptions::default()
+            .with_protected(true)
+            .with_allowed_destructive_steps(vec![
+                format!("0001_rev:0:{d0}"),
+                format!("0001_rev:1:{d1}"),
+            ]);
+        let full_plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::PostgresPgq,
+            &full_opts,
+        )
+        .unwrap();
+        check_plan_guardrails(&full_plan, &full_opts).unwrap();
+
+        // Digest mismatch must fail cleanly.
+        let bad_digest_opts = CompileMigrationOptions::default()
+            .with_protected(true)
+            .with_allowed_destructive_steps(vec![
+                "0001_rev:0:000000000000".to_string(),
+                format!("0001_rev:1:{d1}"),
+            ]);
+        let bad_digest_plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::PostgresPgq,
+            &bad_digest_opts,
+        )
+        .unwrap();
+        let mismatch_err = check_plan_guardrails(&bad_digest_plan, &bad_digest_opts).unwrap_err();
+        assert_eq!(mismatch_err.code(), ErrorCode::MigrationGuardrailBlocked);
+        assert!(
+            mismatch_err.to_string().contains("digest mismatch"),
+            "{mismatch_err}"
+        );
+
+        // Malformed format fails with MigrationGuardrailBlocked.
+        for bad in ["missingcolons", "0001_rev:abc:0123456789ab"] {
+            let bad_opts = CompileMigrationOptions::default()
+                .with_allowed_destructive_steps(vec![bad.to_string()]);
+            let bad_plan = compile_plan(
+                &chain,
+                MigrationDirection::Upgrade,
+                None,
+                None,
+                EngineTarget::PostgresPgq,
+                &bad_opts,
+            )
+            .unwrap();
+            assert_eq!(
+                check_plan_guardrails(&bad_plan, &bad_opts)
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::MigrationGuardrailBlocked,
+                "bad approval token {bad}"
+            );
+        }
+
+        // Unknown step fails with MigrationGuardrailBlocked.
+        let unknown_opts = CompileMigrationOptions::default()
+            .with_allowed_destructive_steps(vec!["missing:0:0123456789ab".to_string()]);
+        let unknown_plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::PostgresPgq,
+            &unknown_opts,
+        )
+        .unwrap();
+        let unknown_err = check_plan_guardrails(&unknown_plan, &unknown_opts).unwrap_err();
+        assert_eq!(unknown_err.code(), ErrorCode::MigrationGuardrailBlocked);
+        assert!(
+            unknown_err.to_string().contains("does not match any step"),
+            "{unknown_err}"
+        );
+    }
+
+    #[test]
+    fn scs_off_reclassification_catches_backslash_escaped_quote_raw_sql() {
+        let tmp = make_tempdir();
+        let dir = tmp.path();
+        // With scs=on this is two string literals joined with ||;
+        // with scs=off the backslash escapes the closing quote, exposing drop_graph.
+        let stmt = "SELECT 'a\\' || ' , ag_catalog.drop_graph($$zz_g$$, true) -- '";
+        let rev = MigrationRevision::new("0001_scs").with_upgrade(vec![MigrationStep::Raw {
+            dialect: Some("age".to_string()),
+            statement: Some(stmt.to_string()),
+            statements: Vec::new(),
+            statements_by_dialect: BTreeMap::new(),
+            safety: None,
+        }]);
+        std::fs::write(
+            dir.join("0001_scs.json"),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+        let chain = load_migrations_dir(dir).unwrap();
+        let opts = CompileMigrationOptions::default().with_protected(true);
+        let mut plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Age,
+            &opts,
+        )
+        .unwrap();
+        let initial_hash = plan.plan_hash.clone();
+        assert_eq!(plan.revisions[0].steps[0].safety, StepSafety::Caution);
+
+        reclassify_plan_for_scs(&mut plan, &chain, MigrationDirection::Upgrade, false, &opts)
+            .unwrap();
+        assert_eq!(plan.revisions[0].steps[0].safety, StepSafety::Destructive);
+        assert!(plan.has_destructive);
+        assert_ne!(plan.plan_hash, initial_hash);
+        assert_eq!(
+            check_plan_guardrails(&plan, &opts).unwrap_err().code(),
+            ErrorCode::MigrationGuardrailBlocked
+        );
+    }
+
+    #[test]
+    fn pg_and_age_string_quoters_reject_backslashes_in_ddl() {
+        let pg_err = crate::emitters::ddl::pgq_add_unique_constraint_ddl(
+            "User\\x",
+            "uq_user_name",
+            &["name"],
+        )
+        .unwrap_err();
+        assert_eq!(pg_err.code(), ErrorCode::InvalidInput);
+
+        let age_node = NodeSchema::new("Doc", vec!["Doc".to_string()]).with_fulltext_index(
+            crate::schema::FullTextIndexConfig::new("doc_ft", vec!["body\\k".to_string()]),
+        );
+        assert_eq!(
+            emit_node_index_ddl_with_graph(&age_node, "age", Some("g"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidInput
+        );
+    }
 
     #[test]
     fn migration_age_scanner_pins_quoted_uescape_and_concat_bodies() {
@@ -3781,5 +6303,303 @@ mod tests {
         let spans = age_cypher_body_spans_for_safety(&tokens, src);
         assert_eq!(spans.len(), 3);
         assert!(spans.iter().all(|(_, quoted)| *quoted));
+    }
+
+    #[test]
+    fn raw_migration_combined_a5_carveouts_escalate_to_destructive() {
+        // apoc.periodic.iterate alone or paired with pure READ clauses stays Caution.
+        let safe_iterate = [
+            "CALL apoc.periodic.iterate('MATCH (n:User) RETURN n', 'RETURN count(n)', {batchSize: 100})",
+            "CALL apoc.periodic.iterate('MATCH (n:User) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches RETURN batches",
+            "MATCH (n:User) CALL apoc.periodic.iterate('MATCH (m:User) RETURN m', 'RETURN 1', {batchSize: 100}) YIELD batches RETURN count(n)",
+            "CALL db.awaitIndexes(300) CALL apoc.periodic.iterate('MATCH (n:User) RETURN n', 'RETURN 1', {batchSize: 100})",
+        ];
+        for stmt in safe_iterate {
+            assert!(
+                !crate::governance::classify_raw_migration_statement(
+                    stmt,
+                    GovernanceTarget::CypherNeo4j,
+                ),
+                "expected Caution for read-only iterate wrapper: {stmt}"
+            );
+            assert_eq!(
+                statement_safety_for_migration(
+                    stmt,
+                    EngineTarget::Neo4jEnterprise,
+                    Some("cypher"),
+                    true,
+                ),
+                StepSafety::Caution,
+                "expected Caution for {stmt}"
+            );
+        }
+
+        // apoc.periodic.iterate combined with any non-read or destructive clause must be Destructive.
+        let destructive_iterate = [
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n = {}",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n.p = null",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n += {p: null}",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) REMOVE n.p",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) DELETE n",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) DETACH DELETE n",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches DROP CONSTRAINT c_old IF EXISTS",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches CREATE (n:Tmp)",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n.flag = true",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches CALL custom.mutate()",
+            r"CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) \u0053ET n = {}",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}); MATCH (n) SET n = {}",
+        ];
+        for stmt in destructive_iterate {
+            assert!(
+                crate::governance::classify_raw_migration_statement(
+                    stmt,
+                    GovernanceTarget::CypherNeo4j,
+                ),
+                "classify_raw_migration_statement must escalate: {stmt}"
+            );
+            assert_eq!(
+                statement_safety_for_migration(
+                    stmt,
+                    EngineTarget::Neo4jEnterprise,
+                    Some("cypher"),
+                    true,
+                ),
+                StepSafety::Destructive,
+                "statement_safety_for_migration must escalate: {stmt}"
+            );
+        }
+        assert!(
+            crate::governance::classify_decoded_cypher_migration_statement(
+                "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n = {}",
+                GovernanceTarget::CypherNeo4j,
+            )
+        );
+
+        // db.awaitIndexes combined with destructive clauses.
+        for stmt in [
+            "CALL db.awaitIndexes(300) MATCH (n) SET n = {}",
+            "CALL db.awaitIndexes(300) MATCH (n) SET n.p = null",
+            "CALL db.awaitIndexes(300) MATCH (n) SET n += {p: null}",
+            "CALL db.awaitIndexes(300) MATCH (n) REMOVE n.p",
+            "CALL db.awaitIndexes(300) MATCH (n) DELETE n",
+            "CALL db.awaitIndexes(300) MATCH (n) DETACH DELETE n",
+        ] {
+            assert!(
+                crate::governance::classify_raw_migration_statement(
+                    stmt,
+                    GovernanceTarget::CypherNeo4j,
+                ),
+                "expected Destructive for combined db.awaitIndexes: {stmt}"
+            );
+        }
+
+        // All SQL A5 carve-outs combined with destructive statements or same-statement clauses.
+        let sql_combined = [
+            "COMMENT ON TABLE \"Users\" IS 'ok'; DROP TABLE \"Users\";",
+            "COMMENT ON TABLE \"Users\" IS 'ok' UPDATE \"Users\" SET email = NULL",
+            "REFRESH MATERIALIZED VIEW user_summary; DELETE FROM \"Users\";",
+            "REFRESH MATERIALIZED VIEW user_summary UPDATE \"Users\" SET email = NULL",
+            "REINDEX INDEX idx_users_email; TRUNCATE \"Users\";",
+            "REINDEX INDEX idx_users_email UPDATE \"Users\" SET email = NULL",
+            "VACUUM \"Users\"; UPDATE \"Users\" SET email = NULL;",
+            "VACUUM \"Users\" UPDATE \"Users\" SET email = NULL",
+            "ANALYZE \"Users\"; DROP TABLE \"Users\";",
+            "ANALYZE \"Users\" UPDATE \"Users\" SET email = NULL",
+            "LOCK TABLE \"Users\" IN SHARE MODE; DELETE FROM \"Users\";",
+            "LOCK TABLE \"Users\" IN SHARE MODE UPDATE \"Users\" SET email = NULL",
+            "SET search_path TO public; DROP TABLE \"Users\";",
+            "SET search_path TO public UPDATE \"Users\" SET email = NULL",
+            "CALL zz_refresh_stats(); UPDATE \"Users\" SET email = NULL;",
+            "CALL zz_refresh_stats() UPDATE \"Users\" SET email = NULL",
+        ];
+        for stmt in sql_combined {
+            assert!(
+                crate::governance::classify_raw_migration_statement(
+                    stmt,
+                    GovernanceTarget::PostgresPgq {
+                        standard_conforming_strings: true,
+                    },
+                ),
+                "expected Destructive for combined SQL A5 statement: {stmt}"
+            );
+        }
+    }
+
+    #[test]
+    fn declarative_classifier_rejects_trailing_tokens_and_forbidden_idents() {
+        let rejected = [
+            // SqlCreatePropertyGraph trailing tokens / invalid clauses
+            (
+                EngineTarget::PostgresPgq,
+                "CREATE PROPERTY GRAPH g VERTEX TABLES (user_tbl LABEL User) DROP TABLE user_tbl;",
+            ),
+            (EngineTarget::PostgresPgq, "CREATE PROPERTY GRAPH g;"),
+            // SqlAlterPropertyGraph trailing tokens and DROP inside ADD
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER PROPERTY GRAPH g ADD VERTEX TABLES (user_tbl LABEL User) EXTRA;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER PROPERTY GRAPH g ADD VERTEX TABLES (user_tbl LABEL DROP);",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER PROPERTY GRAPH g DROP VERTEX TABLES (user_tbl) EXTRA;",
+            ),
+            // SqlAlterTableAddColumn / DropColumn / AddConstraint / DropConstraint / AlterColumn
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS \"bio\" TEXT DEFAULT (SELECT 1);",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER TABLE \"user\" DROP COLUMN IF EXISTS \"bio\" EXTRA;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER TABLE \"user\" ADD CONSTRAINT \"uq\" UNIQUE (\"bio\") EXTRA;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER TABLE \"user\" DROP CONSTRAINT IF EXISTS \"uq\" EXTRA;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "ALTER TABLE \"user\" ALTER COLUMN \"bio\" TYPE TEXT USING bio::text;",
+            ),
+            // SqlCreateTable / SqlCreateIndex / SqlDrop* trailing tokens
+            (
+                EngineTarget::PostgresPgq,
+                "CREATE TABLE IF NOT EXISTS \"user\" (\"id\" BIGINT) TABLESPACE pg_default;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "CREATE INDEX IF NOT EXISTS idx ON \"user\" (\"id\") WHERE id > 0;",
+            ),
+            (
+                EngineTarget::PostgresPgq,
+                "DROP TABLE IF EXISTS \"user\" CASCADE EXTRA;",
+            ),
+            (EngineTarget::PostgresPgq, "DROP INDEX IF EXISTS idx EXTRA;"),
+            (
+                EngineTarget::PostgresPgq,
+                "DROP PROPERTY GRAPH IF EXISTS g CASCADE EXTRA;",
+            ),
+            // DuckDb FTS trailing tokens
+            (
+                EngineTarget::DuckPgq,
+                "PRAGMA create_fts_index('user', 'id', 'bio', overwrite=1) EXTRA;",
+            ),
+            (
+                EngineTarget::DuckPgq,
+                "PRAGMA drop_fts_index('user') EXTRA;",
+            ),
+            // CypherCreateIndex / CypherCreateConstraint / CypherDrop* trailing tokens and : / . forbidden idents
+            (
+                EngineTarget::Neo4jEnterprise,
+                "CREATE INDEX idx_u IF NOT EXISTS FOR (n:User) ON (n.id) EXTRA",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                "CREATE INDEX idx_u IF NOT EXISTS FOR (n:Match) ON (n.id)",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                "CREATE INDEX idx_u IF NOT EXISTS FOR (n:User) ON (n.Set)",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                "CREATE CONSTRAINT c_u IF NOT EXISTS FOR (n:User) REQUIRE n.id IS UNIQUE EXTRA",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                "DROP INDEX idx_u IF EXISTS EXTRA",
+            ),
+            (
+                EngineTarget::Neo4jEnterprise,
+                "DROP CONSTRAINT c_u IF EXISTS EXTRA",
+            ),
+            (EngineTarget::Memgraph, "CREATE INDEX ON :User(id) EXTRA;"),
+            (
+                EngineTarget::Memgraph,
+                "CREATE CONSTRAINT ON (n:User) ASSERT n.id IS UNIQUE EXTRA;",
+            ),
+            (EngineTarget::Memgraph, "DROP INDEX ON :User(id) EXTRA;"),
+            (
+                EngineTarget::Memgraph,
+                "DROP CONSTRAINT ON (n:User) ASSERT n.id IS UNIQUE EXTRA;",
+            ),
+            // FalkorDB constraints with disallowed characters or forbidden idents
+            (
+                EngineTarget::FalkorDb,
+                "GRAPH.CONSTRAINT CREATE voyager_graph UNIQUE NODE $User PROPERTIES 1 id",
+            ),
+            (
+                EngineTarget::FalkorDb,
+                "GRAPH.CONSTRAINT DROP voyager_graph UNIQUE NODE User PROPERTIES 1 prop@1",
+            ),
+            (
+                EngineTarget::FalkorDb,
+                "GRAPH.CONSTRAINT CREATE voyager_graph UNIQUE NODE User PROPERTIES 1 prop[0]",
+            ),
+            (
+                EngineTarget::FalkorDb,
+                "CREATE INDEX FOR (n:User) ON (n.id) EXTRA",
+            ),
+            (
+                EngineTarget::FalkorDb,
+                "DROP INDEX FOR (n:User) ON (n.id) EXTRA",
+            ),
+        ];
+        for (target, stmt) in rejected {
+            assert_eq!(
+                classify_declarative_statement(stmt, target),
+                None,
+                "expected None for malformed declarative statement on {target:?}: {stmt}"
+            );
+        }
+    }
+
+    #[test]
+    fn scs_off_reclassification_replaces_single_body_statements() {
+        let tmp = make_tempdir();
+        let dir = tmp.path();
+        let stmt = "SELECT 'a\\' ; SELECT 1 -- '";
+        let rev = MigrationRevision::new("0001_scs_split").with_upgrade(vec![MigrationStep::Raw {
+            dialect: Some("sql".to_string()),
+            statement: Some(stmt.to_string()),
+            statements: Vec::new(),
+            statements_by_dialect: BTreeMap::new(),
+            safety: None,
+        }]);
+        std::fs::write(
+            dir.join("0001_scs_split.json"),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+        let chain = load_migrations_dir(dir).unwrap();
+        let opts = CompileMigrationOptions::default().with_protected(true);
+        let mut plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::PostgresPgq,
+            &opts,
+        )
+        .unwrap();
+        let initial_hash = plan.plan_hash.clone();
+        assert_eq!(plan.revisions[0].steps[0].statements.len(), 2);
+        assert_eq!(plan.revisions[0].steps[0].safety, StepSafety::Caution);
+
+        reclassify_plan_for_scs(&mut plan, &chain, MigrationDirection::Upgrade, false, &opts)
+            .unwrap();
+        assert_eq!(
+            plan.revisions[0].steps[0].statements,
+            vec![stmt.to_string()]
+        );
+        assert_eq!(plan.revisions[0].steps[0].safety, StepSafety::Caution);
+        assert_ne!(plan.plan_hash, initial_hash);
     }
 }

@@ -634,10 +634,16 @@ fn raw_file_with_bom_loads_like_the_same_file_without_bom() {
     assert_eq!(bom_chain.revisions.len(), 1);
     assert_eq!(bom_chain.revisions[0].revision.id, "0001_bom");
 
-    let statements = match &bom_chain.revisions[0].revision.upgrade[0] {
-        MigrationStep::Raw { statements, .. } => statements,
-        other => panic!("expected raw step, got {other:?}"),
-    };
+    let bom_plan = compile_plan(
+        &bom_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Age,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("compile bom plan");
+    let statements = &bom_plan.revisions[0].steps[0].statements;
     assert_eq!(statements.len(), 1, "{statements:#?}");
     assert!(
         statements[0].starts_with("CREATE TABLE"),
@@ -3015,19 +3021,25 @@ fn cypher_loader_treats_dash_dash_dollar_and_nested_comments_per_engine() {
     )
     .unwrap();
     let chain = load_migrations_dir(ok_tmp.path()).expect("valid cypher file loads");
-    let MigrationStep::Raw { statements, .. } = &chain.revisions[0].revision.upgrade[0] else {
-        panic!("expected raw step");
-    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("compile cypher plan");
     assert_eq!(
-        statements,
-        &vec![
+        plan.revisions[0].steps[0].statements,
+        vec![
             "MATCH (a:Person)--(b:Person) RETURN count(a)".to_string(),
             "RETURN 1".to_string(),
         ]
     );
 
-    // 9. A standalone Cypher file is split exactly as written; the whole body's
-    // decoded reading still records the hidden clause as destructive.
+    // 9. A standalone Cypher file is split at compile time as written; the whole
+    // body's decoded reading still records the hidden clause as destructive.
     let boundary_tmp = tempdir().expect("tempdir");
     let boundary_body = "// @voyager id: 0001_boundary\n// @voyager dialect: cypher\nMATCH (n:zz) // note \\u000aDELETE n\n";
     fs::write(
@@ -3036,14 +3048,27 @@ fn cypher_loader_treats_dash_dash_dollar_and_nested_comments_per_engine() {
     )
     .unwrap();
     let chain = load_migrations_dir(boundary_tmp.path()).expect("load boundary file");
-    let MigrationStep::Raw {
-        statements, safety, ..
-    } = &chain.revisions[0].revision.upgrade[0]
-    else {
+    let MigrationStep::Raw { safety, .. } = &chain.revisions[0].revision.upgrade[0] else {
         panic!("expected raw step");
     };
-    assert_eq!(statements, &vec!["MATCH (n:zz)".to_string()]);
     assert_eq!(*safety, Some(StepSafety::Destructive));
+    let boundary_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("compile boundary plan");
+    assert_eq!(
+        boundary_plan.revisions[0].steps[0].statements,
+        vec!["MATCH (n:zz)".to_string()]
+    );
+    assert_eq!(
+        boundary_plan.revisions[0].steps[0].safety,
+        StepSafety::Destructive
+    );
 }
 
 #[test]
@@ -3687,35 +3712,11 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked, "{stmt}");
     }
 
-    let caution = [
+    let sql_do_blocks = [
         (
             "sql",
             r"DO E'BEGIN RAISE NOTICE ''café''; END'",
             EngineTarget::PostgresPgq,
-        ),
-        (
-            "sql",
-            r"DO U&'BEGIN \\0044ROP TABLE zz_mig1_t; END'",
-            EngineTarget::PostgresPgq,
-        ),
-        ("sql", r"SELECT U&'d\0061ta'", EngineTarget::PostgresPgq),
-        ("sql", r"SELECT U&'\ZZZZ'", EngineTarget::PostgresPgq),
-        ("sql", r"SELECT U&'\004'", EngineTarget::PostgresPgq),
-        (
-            "age",
-            "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) SET a.x = null $$) AS (v agtype)",
-            EngineTarget::Age,
-        ),
-        (
-            "age",
-            "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) /* DROP */ RETURN a $$) AS (v agtype)",
-            EngineTarget::Age,
-        ),
-        ("age", "SELECT \"cypher\" FROM t", EngineTarget::Age),
-        (
-            "age",
-            "SELECT * FROM U&\"cypher\"('g', $$ MATCH (a)--(b) RETURN a $$) AS (v agtype)",
-            EngineTarget::Age,
         ),
         (
             "sql",
@@ -3728,7 +3729,7 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
             EngineTarget::Age,
         ),
         // A `UESCAPE` value that does not decode to exactly one character keeps
-        // the previous default, so the body is not decoded with `!`.
+        // the previous default, and user SQL `DO` blocks remain destructive.
         (
             "sql",
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'##'",
@@ -3739,12 +3740,61 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
             r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $q$$q$",
             EngineTarget::PostgresPgq,
         ),
-        // Benign Cypher text keeps its previous verdict after the decoded scan.
+        // Quoted `"cypher"` non-AGE dollar bodies are scanned by the unified classifier
+        // and refuse `SET a.x = null`.
+        (
+            "age",
+            "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) SET a.x = null $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        // `apoc.cypher.doIt` is treated as destructive even with benign literal args.
         (
             "cypher",
             "CALL apoc.cypher.doIt('MATCH (n:L) RETURN n', {})",
             EngineTarget::Neo4jCommunity,
         ),
+        (
+            "cypher",
+            r#"CALL apoc.cypher.doIt('RETURN "C:\\users" AS p', {})"#,
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r#"CALL apoc.cypher.doIt('RETURN "\\\\u00e9" AS s', {})"#,
+            EngineTarget::Neo4jCommunity,
+        ),
+    ];
+    for (dialect, stmt, target) in sql_do_blocks {
+        let (plan, opts) = plan_for(dialect, stmt, target);
+        assert_eq!(
+            plan.revisions[0].steps[0].safety,
+            StepSafety::Destructive,
+            "{stmt}"
+        );
+        assert_eq!(
+            check_plan_guardrails(&plan, &opts)
+                .expect_err("DO / apoc.cypher.doIt must be blocked in protected mode")
+                .code(),
+            ErrorCode::MigrationGuardrailBlocked
+        );
+    }
+
+    let caution = [
+        ("sql", r"SELECT U&'d\0061ta'", EngineTarget::PostgresPgq),
+        ("sql", r"SELECT U&'\ZZZZ'", EngineTarget::PostgresPgq),
+        ("sql", r"SELECT U&'\004'", EngineTarget::PostgresPgq),
+        (
+            "age",
+            "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) /* DROP */ RETURN a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        ("age", "SELECT \"cypher\" FROM t", EngineTarget::Age),
+        (
+            "age",
+            "SELECT * FROM U&\"cypher\"('g', $$ MATCH (a)--(b) RETURN a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        // Benign Cypher text keeps its previous verdict after the decoded scan.
         (
             "cypher",
             "CREATE (:A {name: 'café'})",
@@ -3776,16 +3826,6 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         (
             "cypher",
             r"RETURN '\\\\u00e9' AS s",
-            EngineTarget::Neo4jCommunity,
-        ),
-        (
-            "cypher",
-            r#"CALL apoc.cypher.doIt('RETURN "C:\\users" AS p', {})"#,
-            EngineTarget::Neo4jCommunity,
-        ),
-        (
-            "cypher",
-            r#"CALL apoc.cypher.doIt('RETURN "\\\\u00e9" AS s', {})"#,
             EngineTarget::Neo4jCommunity,
         ),
     ];
@@ -3912,7 +3952,7 @@ fn compiler_reads_comment_boundary_escapes_in_the_whole_step() {
     }
 
     // One decode only: the decoded form of this text still contains a literal
-    // `\u0044`, so the plan takes the same single-decode verdict as exec.
+    // `\u0044`, so the plan takes the single-decode Caution verdict.
     let stmt = r"MATCH (n) \u005cu0044ELETE n";
     let (plan, opts) = plan_for(stmt);
     assert_eq!(plan.revisions[0].steps[0].safety, StepSafety::Caution);

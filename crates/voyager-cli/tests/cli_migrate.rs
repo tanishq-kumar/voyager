@@ -1807,3 +1807,318 @@ fn migrate_plan_offline_uses_voyager_uri_without_active_profile() {
     );
     assert_eq!(pg_env["plan_hash"], pg_explicit["plan_hash"]);
 }
+
+#[test]
+fn migrate_plan_prints_destructive_step_approval_digest_and_cli_exposes_flag() {
+    let tmp = tempdir().unwrap();
+    let mig_dir = tmp.path().join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+    let rev = json!({
+        "schema_version": 1,
+        "id": "0001_cleanup",
+        "parent": null,
+        "upgrade": [
+            {
+                "kind": "raw",
+                "dialect": "sql",
+                "statement": "COMMENT ON TABLE users IS 'ok';\nDROP TABLE legacy_users;"
+            }
+        ],
+        "downgrade": []
+    });
+    std::fs::write(
+        mig_dir.join("0001_cleanup.json"),
+        serde_json::to_string_pretty(&rev).unwrap(),
+    )
+    .unwrap();
+
+    let plan_text = Command::new(bin())
+        .current_dir(tmp.path())
+        .args([
+            "migrate",
+            "plan",
+            "--dir",
+            mig_dir.to_str().unwrap(),
+            "--dialect",
+            "postgres_pgq",
+            "--format",
+            "text",
+        ])
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+        .output()
+        .unwrap();
+    assert!(plan_text.status.success(), "{}", stderr(&plan_text));
+    let stdout = String::from_utf8_lossy(&plan_text.stdout);
+    assert!(
+        stdout.contains("approval: 0001_cleanup:0:"),
+        "missing approval token line in plan text:\n{stdout}"
+    );
+    let approval_line = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("approval: "))
+        .expect("approval line");
+    let token = approval_line.trim_start().trim_start_matches("approval: ");
+    let digest = token.rsplit(':').next().expect("digest");
+    assert_eq!(digest.len(), 12);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    for subcmd in ["apply", "downgrade"] {
+        let help = Command::new(bin())
+            .args(["migrate", subcmd, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success(), "{subcmd}: {}", stderr(&help));
+        let help_out = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            help_out.contains("--allow-destructive-steps"),
+            "{subcmd} --help missing --allow-destructive-steps:\n{help_out}"
+        );
+    }
+}
+
+#[test]
+fn migrate_plan_protected_rejects_combined_a5_carveouts_and_allows_standalone() {
+    let caution_cases = [
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n:ZzGov) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches RETURN batches",
+        ),
+        ("neo4j_community", "cypher", "CALL db.awaitIndexes(300)"),
+        (
+            "postgres_pgq",
+            "sql",
+            "COMMENT ON TABLE \"Users\" IS 'account table';",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY user_summary;",
+        ),
+        ("postgres_pgq", "sql", "REINDEX INDEX idx_users_email;"),
+        ("postgres_pgq", "sql", "VACUUM ANALYZE \"Users\";"),
+        ("postgres_pgq", "sql", "ANALYZE \"Users\";"),
+        ("postgres_pgq", "sql", "LOCK TABLE \"Users\" IN SHARE MODE;"),
+        ("postgres_pgq", "sql", "SET search_path TO public;"),
+        ("postgres_pgq", "sql", "CALL zz_refresh_stats();"),
+    ];
+
+    for (idx, (dialect, label, stmt)) in caution_cases.iter().enumerate() {
+        let tmp = tempdir().unwrap();
+        let mig_dir = tmp.path().join("migrations");
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        let rev = json!({
+            "schema_version": 1,
+            "id": format!("0001_caution_{idx}"),
+            "parent": null,
+            "upgrade": [{
+                "kind": "raw",
+                "dialect": label,
+                "statement": stmt
+            }],
+            "downgrade": []
+        });
+        std::fs::write(
+            mig_dir.join(format!("0001_caution_{idx}.json")),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+
+        let out = Command::new(bin())
+            .current_dir(tmp.path())
+            .args([
+                "migrate",
+                "plan",
+                "--dir",
+                mig_dir.to_str().unwrap(),
+                "--dialect",
+                dialect,
+                "--protected",
+                "--format",
+                "json",
+            ])
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "caution case {idx} failed: {}",
+            stderr(&out)
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(payload["max_safety"], "caution", "{idx}: {payload}");
+        assert_eq!(payload["has_destructive"], false, "{idx}: {payload}");
+    }
+
+    let destructive_cases = [
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n = {}",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n.p = null",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) SET n += {p: null}",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) REMOVE n.p",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) DELETE n",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches MATCH (n) DETACH DELETE n",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches DROP CONSTRAINT c_old IF EXISTS",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'RETURN 1', {batchSize: 100}) YIELD batches CREATE (n:Tmp)",
+        ),
+        (
+            "neo4j_community",
+            "cypher",
+            "CALL db.awaitIndexes(300) MATCH (n) SET n = {}",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "COMMENT ON TABLE \"Users\" IS 'ok'; DROP TABLE \"Users\";",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "REFRESH MATERIALIZED VIEW user_summary; DELETE FROM \"Users\";",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "REINDEX INDEX idx_users_email; TRUNCATE \"Users\";",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "VACUUM \"Users\"; UPDATE \"Users\" SET email = NULL;",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "ANALYZE \"Users\" UPDATE \"Users\" SET email = NULL",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "LOCK TABLE \"Users\" IN SHARE MODE; DELETE FROM \"Users\";",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "SET search_path TO public; DROP TABLE \"Users\";",
+        ),
+        (
+            "postgres_pgq",
+            "sql",
+            "CALL zz_refresh_stats(); UPDATE \"Users\" SET email = NULL;",
+        ),
+    ];
+
+    for (idx, (dialect, label, stmt)) in destructive_cases.iter().enumerate() {
+        let tmp = tempdir().unwrap();
+        let mig_dir = tmp.path().join("migrations");
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        let rev = json!({
+            "schema_version": 1,
+            "id": format!("0001_destr_{idx}"),
+            "parent": null,
+            "upgrade": [{
+                "kind": "raw",
+                "dialect": label,
+                "statement": stmt
+            }],
+            "downgrade": []
+        });
+        std::fs::write(
+            mig_dir.join(format!("0001_destr_{idx}.json")),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+
+        let plan_unprot = Command::new(bin())
+            .current_dir(tmp.path())
+            .args([
+                "migrate",
+                "plan",
+                "--dir",
+                mig_dir.to_str().unwrap(),
+                "--dialect",
+                dialect,
+                "--format",
+                "json",
+            ])
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+            .output()
+            .unwrap();
+        assert!(
+            plan_unprot.status.success(),
+            "unprotected plan failed for {idx}: {}",
+            stderr(&plan_unprot)
+        );
+        let plan_payload: serde_json::Value = serde_json::from_slice(&plan_unprot.stdout).unwrap();
+        assert_eq!(
+            plan_payload["max_safety"], "destructive",
+            "{idx}: {plan_payload}"
+        );
+        assert_eq!(
+            plan_payload["has_destructive"], true,
+            "{idx}: {plan_payload}"
+        );
+
+        let prot = Command::new(bin())
+            .current_dir(tmp.path())
+            .args([
+                "migrate",
+                "plan",
+                "--dir",
+                mig_dir.to_str().unwrap(),
+                "--dialect",
+                dialect,
+                "--protected",
+                "--format",
+                "json",
+            ])
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+            .output()
+            .unwrap();
+        assert!(
+            !prot.status.success(),
+            "combined destructive case {idx} unexpectedly succeeded under --protected: {stmt}\nstdout={}",
+            String::from_utf8_lossy(&prot.stdout)
+        );
+        let err_payload: serde_json::Value =
+            serde_json::from_str(&stderr(&prot)).expect("blocked error json");
+        assert_eq!(
+            err_payload["code"], "MIGRATION_GUARDRAIL_BLOCKED",
+            "{idx}: {err_payload}"
+        );
+    }
+}

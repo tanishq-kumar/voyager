@@ -14,7 +14,8 @@ pub use checksum::{
 pub use compiler::{
     CompileMigrationOptions, GraphSyncMode, MigrationPlan, PlannedRevision, PlannedStep,
     TargetIdentity, check_plan_guardrails, compile_plan, compute_plan_hash,
-    default_database_for_target, resolve_plan_database, resolve_target_identity_for_engine,
+    default_database_for_target, reclassify_plan_for_scs, resolve_plan_database,
+    resolve_target_identity_for_engine, step_statements_digest,
 };
 pub use loader::{
     VOYAGER_SUM_FILENAME, lint_migrations, lint_migrations_with_sum, load_migrations_dir,

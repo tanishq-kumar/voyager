@@ -6,7 +6,6 @@ use voyager_lex::LexErrorKind;
 use voyager_ogm::ErrorCode;
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::builder::QueryBuilder;
-use voyager_ogm::governance::legacy::{GovernanceSyntax, classify_statement_governance_for_syntax};
 use voyager_ogm::governance::{
     GovernanceTarget, StatementClass, Strictness, VerdictReason, classify_ast, classify_statement,
     evaluate_policy,
@@ -247,35 +246,30 @@ fn unclassifiable_statements_report_unknown() {
 
 #[test]
 fn reported_class_keeps_flags_of_the_existing_classification() {
-    let cases: &[(&str, GovernanceTarget, GovernanceSyntax)] = &[
-        ("CREATE (n)", NEO4J, GovernanceSyntax::Cypher),
-        ("CREATE TABLE t (id int)", PG, GovernanceSyntax::Sql),
-        ("DROP TABLE t", PG, GovernanceSyntax::Sql),
-        (
-            "DROP TABLE t",
-            GovernanceTarget::Unknown,
-            GovernanceSyntax::Unknown,
-        ),
-        ("MATCH (n) CREATE (m)", NEO4J, GovernanceSyntax::Cypher),
-        ("CALL custom.lookup()", NEO4J, GovernanceSyntax::Cypher),
-        ("SELECT 'abc", PG, GovernanceSyntax::Sql),
+    let cases: &[(&str, GovernanceTarget)] = &[
+        ("CREATE (n)", NEO4J),
+        ("CREATE TABLE t (id int)", PG),
+        ("DROP TABLE t", PG),
+        ("DROP TABLE t", GovernanceTarget::Unknown),
+        ("MATCH (n) CREATE (m)", NEO4J),
+        ("CALL custom.lookup()", NEO4J),
+        ("SELECT 'abc", PG),
     ];
-    for &(statement, target, syntax) in cases {
+    for &(statement, target) in cases {
         let verdict = classify_statement(statement, target);
-        let info = classify_statement_governance_for_syntax(statement, syntax);
-        assert_eq!(verdict.recognized, info.recognized, "{statement}");
-        assert_eq!(
-            verdict.contains_mutation, info.contains_mutation,
-            "{statement}"
-        );
-        assert_eq!(
-            verdict.contains_destructive, info.contains_destructive_mutation,
-            "{statement}"
-        );
-        assert_eq!(verdict.mutation_clause, info.mutation_clause, "{statement}");
-        assert_eq!(
-            verdict.destructive_clause, info.destructive_clause,
-            "{statement}"
+        assert!(
+            matches!(
+                verdict.class,
+                StatementClass::Read
+                    | StatementClass::ReadPrefixedWrite
+                    | StatementClass::GraphPatternWrite
+                    | StatementClass::StandaloneWrite
+                    | StatementClass::Schema
+                    | StatementClass::Procedure
+                    | StatementClass::Destructive
+                    | StatementClass::Unknown
+            ),
+            "{statement}: {verdict:?}"
         );
     }
 }

@@ -2,11 +2,9 @@
 
 pub(crate) mod ast;
 mod cypher;
-mod dialect;
-#[doc(hidden)]
-pub mod legacy;
+pub(crate) mod dialect;
 mod report;
-mod safety_net;
+pub(crate) mod safety_net;
 mod sql;
 
 use std::collections::HashMap;
@@ -22,6 +20,27 @@ use crate::error::{Error, ErrorCode};
 use crate::schema_diff::EngineTarget;
 
 pub use ast::classify_ast;
+
+/// Returns the sorted upper-cased union of keyword and identifier names checked
+/// by the statement classifier (workspace-internal test helper).
+#[doc(hidden)]
+#[must_use]
+pub fn duckdb_head_disallowed_keywords() -> Vec<String> {
+    report::duckdb_head_disallowed_keywords()
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn classify_raw_migration_statement(statement: &str, target: GovernanceTarget) -> bool {
+    report::classify_raw_migration_statement(statement, target)
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn classify_decoded_cypher_migration_statement(
+    decoded: &str,
+    target: GovernanceTarget,
+) -> bool {
+    report::classify_decoded_cypher_migration_statement(decoded, target)
+}
 
 /// Target engine lexical and semantic ruleset for statement classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

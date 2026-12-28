@@ -746,7 +746,8 @@ voyager migrate progress clear [OPTIONS]
 | `--plan-hash <HASH>` | `apply`, `downgrade`: require the computed SHA-256 plan hash to match |
 | `--resume` | `apply`, `downgrade`: resume an interrupted or failed run from recorded step progress |
 | `--read-only` / `--no-read-only` | `apply`, `downgrade`, `unlock`, `progress clear`: refuse all database changes or override a profile's `read_only = true` |
-| `--protected` / `--no-protected`, `--allow-destructive` / `--no-allow-destructive`, `--allow-unsupported` / `--no-allow-unsupported` | `plan`, `apply`, `downgrade`: guardrail overrides for destructive or engine-unsupported steps |
+| `--protected` / `--no-protected`, `--allow-destructive` / `--no-allow-destructive`, `--allow-unsupported` / `--no-allow-unsupported` | `plan`, `apply`, `downgrade`: guardrail overrides |
+| `--allow-destructive-steps <SPEC>` | `apply`, `downgrade`: approve individual destructive steps printed by `migrate plan` (`<REV>:<IDX>:<DIGEST12>`, repeatable) |
 | `--lock-ttl <LOCK_TTL>` | `apply`, `downgrade`: lease lock TTL in seconds |
 | `--schema <PATH>`, `--trust-schema-command`, `--sample-size <N>`, `--label-prefix <PREFIX>` | `status`, `drift`: declared schema input (`-` for stdin or `[project] schema_command` where applicable), one-command trust, drift sampling and label filter |
 | `--check` | `status`, `drift`: exit non-zero when pending migrations, checksum/manifest/in-progress problems, or drift exist |

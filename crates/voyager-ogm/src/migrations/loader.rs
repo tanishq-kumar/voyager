@@ -309,15 +309,24 @@ fn unterminated_migration_error(src: &str, kind: LexErrorKind, offset: u32) -> E
     ))
 }
 
+pub(super) fn dialect_config_for_engine_target(
+    target: EngineTarget,
+    standard_conforming_strings: bool,
+) -> DialectConfig {
+    match target {
+        EngineTarget::FalkorDb => DialectConfig::CYPHER_FALKORDB,
+        EngineTarget::Memgraph => DialectConfig::CYPHER_MEMGRAPH,
+        EngineTarget::Neo4jCommunity | EngineTarget::Neo4jEnterprise => DialectConfig::CYPHER_NEO4J,
+        EngineTarget::DuckPgq => DialectConfig::SQL_DUCKDB,
+        EngineTarget::PostgresPgq => DialectConfig::sql_postgres(standard_conforming_strings),
+        EngineTarget::Age => DialectConfig::sql_postgres_age(standard_conforming_strings),
+    }
+}
+
 pub(super) fn dialect_config_for_raw(dialect: Option<&str>) -> DialectConfig {
     match dialect.and_then(|raw| EngineTarget::parse(raw, None).ok()) {
-        Some(EngineTarget::FalkorDb) => DialectConfig::CYPHER_FALKORDB,
-        Some(EngineTarget::Memgraph) => DialectConfig::CYPHER_MEMGRAPH,
-        Some(EngineTarget::Neo4jCommunity | EngineTarget::Neo4jEnterprise) => {
-            DialectConfig::CYPHER_NEO4J
-        }
-        Some(EngineTarget::DuckPgq) => DialectConfig::SQL_DUCKDB,
-        Some(EngineTarget::PostgresPgq | EngineTarget::Age) | None => DialectConfig::SQL_POSTGRES,
+        Some(target) => dialect_config_for_engine_target(target, true),
+        None => DialectConfig::SQL_POSTGRES,
     }
 }
 
@@ -326,12 +335,27 @@ enum FileOffsetOrigin<'a> {
     Bom(&'a str, usize),
 }
 
+pub(super) fn split_raw_statements_with_config(
+    text: &str,
+    cfg: DialectConfig,
+) -> Result<Vec<String>> {
+    split_raw_statements_with_config_and_offset(text, cfg, None)
+}
+
 fn split_raw_statements_for_dialect_with_offset(
     text: &str,
     dialect: Option<&str>,
     offset_map: Option<FileOffsetOrigin<'_>>,
 ) -> Result<Vec<String>> {
     let cfg = dialect_config_for_raw(dialect);
+    split_raw_statements_with_config_and_offset(text, cfg, offset_map)
+}
+
+fn split_raw_statements_with_config_and_offset(
+    text: &str,
+    cfg: DialectConfig,
+    offset_map: Option<FileOffsetOrigin<'_>>,
+) -> Result<Vec<String>> {
     let mut stmts_text = Vec::new();
     let mut current_text = String::new();
 
@@ -639,7 +663,7 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
                 Some(FileOffsetOrigin::Header(&part.file_content, &part.header)),
             );
             let (statement, stmts) = match split_result {
-                Ok(stmts) => (None, stmts),
+                Ok(_stmts) => (Some(part.header.body.clone()), Vec::new()),
                 Err(Error::MigrationError(_)) if whole_destructive => {
                     // The written body does not split, but its decoded reading is
                     // destructive. Keep the body on the step so the compiler can

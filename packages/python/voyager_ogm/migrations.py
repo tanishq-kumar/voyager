@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Sequence
 from typing import Any
 
 from voyager_ogm._voyager_rs import (
@@ -267,8 +268,8 @@ class MigrationRunner:
         source: Any,
         migrations_dir: str | os.PathLike[str] = "migrations",
         *,
-        read_only: bool = False,
-        protected: bool = False,
+        read_only: bool | None = None,
+        protected: bool | None = None,
         allow_destructive: bool = False,
         allow_unsupported: bool = False,
         graph_name: str | None = None,
@@ -285,11 +286,32 @@ class MigrationRunner:
             )
         self._uri = _introspection_uri(source)
         self._migrations_dir = os.fspath(migrations_dir)
-        # A read-only source (Session or NativeClient) keeps its guardrail: never
-        # silently reopen the URI read-write for apply/downgrade.
+        # A read-only or protected source (Session / NativeClient) keeps its
+        # guardrails: never silently loosen them when constructing a runner.
         self._source_read_only = bool(getattr(source, "read_only", False))
-        self._read_only = bool(read_only) or self._source_read_only
-        self._protected = protected
+        if self._source_read_only and read_only is False:
+            raise ReadOnlyViolation(
+                "Cannot construct MigrationRunner with read_only=False from a read-only source",
+                code="READ_ONLY_VIOLATION",
+                context={"layer": "migration"},
+            )
+        self._read_only = (
+            self._source_read_only
+            if read_only is None
+            else (bool(read_only) or self._source_read_only)
+        )
+        self._source_protected = bool(getattr(source, "protected", False))
+        if self._source_protected and protected is False and not allow_destructive:
+            raise VoyagerError(
+                "Cannot construct MigrationRunner with protected=False from a protected source without allow_destructive=True",
+                code="MIGRATION_GUARDRAIL_BLOCKED",
+                context={"layer": "migration"},
+            )
+        self._protected = (
+            self._source_protected
+            if protected is None
+            else (bool(protected) or self._source_protected)
+        )
         self._allow_destructive = allow_destructive
         self._allow_unsupported = allow_unsupported
         self._graph_name = _resolve_graph_name(source, graph_name)
@@ -337,7 +359,10 @@ class MigrationRunner:
 
         The signature matches ``Session.from_profile`` and ``AsyncSession.from_profile``:
         the optional positional argument is the profile name and ``path`` is keyword-only.
-        Explicit keyword arguments always override values from the project config or profile.
+        Explicit keyword arguments override non-guardrail values from the project config or
+        profile; ``read_only`` and ``protected`` may tighten guardrails from the profile or
+        ``source``, but never loosen them (``protected=False`` requires
+        ``allow_destructive=True``).
         """
         start_dir = os.fspath(path) if path is not None else None
         env_path = os.fspath(env_file) if env_file is not None else None
@@ -361,6 +386,34 @@ class MigrationRunner:
             else dialect
         )
 
+        profile_ro = bool(effective["read_only"])
+        source_ro = bool(getattr(source, "read_only", False)) if source is not None else False
+        if (profile_ro or source_ro) and read_only is False:
+            raise ReadOnlyViolation(
+                "Cannot loosen read_only=True from profile or source with read_only=False",
+                code="READ_ONLY_VIOLATION",
+                context={"layer": "migration"},
+            )
+        profile_protected = bool(effective["protected"])
+        source_protected = (
+            bool(getattr(source, "protected", False)) if source is not None else False
+        )
+        effective_allow_destructive = (
+            bool(effective["allow_destructive"])
+            if allow_destructive is None
+            else bool(allow_destructive)
+        )
+        if (
+            (profile_protected or source_protected)
+            and protected is False
+            and not effective_allow_destructive
+        ):
+            raise VoyagerError(
+                "Cannot loosen protected=True from profile or source with protected=False without allow_destructive=True",
+                code="MIGRATION_GUARDRAIL_BLOCKED",
+                context={"layer": "migration"},
+            )
+
         return cls(
             target_source,
             migrations_dir=mig["directory"] if migrations_dir is None else migrations_dir,
@@ -368,13 +421,15 @@ class MigrationRunner:
             default_target=(
                 mig.get("default_target") if default_target is None else default_target
             ),
-            read_only=bool(effective["read_only"]) if read_only is None else read_only,
-            protected=bool(effective["protected"]) if protected is None else protected,
-            allow_destructive=(
-                bool(effective["allow_destructive"])
-                if allow_destructive is None
-                else allow_destructive
+            read_only=(profile_ro or source_ro)
+            if read_only is None
+            else (bool(read_only) or profile_ro or source_ro),
+            protected=(
+                (profile_protected or source_protected)
+                if protected is None
+                else (bool(protected) or profile_protected or source_protected)
             ),
+            allow_destructive=effective_allow_destructive,
             allow_unsupported=(
                 bool(effective["allow_unsupported"])
                 if allow_unsupported is None
@@ -434,14 +489,24 @@ class MigrationRunner:
             if to is None and direction.strip().lower() in ("upgrade", "up")
             else to
         )
+        effective_allow_destructive = (
+            self._allow_destructive if allow_destructive is None else bool(allow_destructive)
+        )
+        if self._protected and protected is False and not effective_allow_destructive:
+            raise VoyagerError(
+                "Cannot loosen protected=True runner guardrail in plan(protected=False) without allow_destructive=True",
+                code="MIGRATION_GUARDRAIL_BLOCKED",
+                context={"direction": direction, "layer": "migration"},
+            )
+        effective_protected = (
+            self._protected if protected is None else (bool(protected) or self._protected)
+        )
         options = {
             "direction": direction,
             "to": effective_to,
             "dry_run": True,
-            "protected": self._protected if protected is None else protected,
-            "allow_destructive": (
-                self._allow_destructive if allow_destructive is None else allow_destructive
-            ),
+            "protected": effective_protected,
+            "allow_destructive": effective_allow_destructive,
             "allow_unsupported": (
                 self._allow_unsupported if allow_unsupported is None else allow_unsupported
             ),
@@ -467,10 +532,17 @@ class MigrationRunner:
         read_only: bool | None,
         protected: bool | None,
         allow_destructive: bool | None,
+        allow_destructive_steps: Sequence[str] | None,
         allow_unsupported: bool | None,
         owner_id: str | None,
     ) -> dict[str, Any]:
         effective_to = self._default_target if to is None and direction == "upgrade" else to
+        if self._read_only and read_only is False:
+            raise ReadOnlyViolation(
+                f"Cannot loosen read_only=True runner guardrail in {direction}(read_only=False)",
+                code="READ_ONLY_VIOLATION",
+                context={"direction": direction, "layer": "migration"},
+            )
         effective_read_only = (
             self._read_only if read_only is None else (bool(read_only) or self._read_only)
         )
@@ -480,6 +552,28 @@ class MigrationRunner:
                 code="READ_ONLY_VIOLATION",
                 context={"direction": direction, "layer": "migration"},
             )
+        effective_allow_destructive = (
+            self._allow_destructive if allow_destructive is None else bool(allow_destructive)
+        )
+        if self._protected and protected is False and not effective_allow_destructive:
+            raise VoyagerError(
+                f"Cannot loosen protected=True runner guardrail in {direction}(protected=False) without allow_destructive=True",
+                code="MIGRATION_GUARDRAIL_BLOCKED",
+                context={"direction": direction, "layer": "migration"},
+            )
+        effective_protected = (
+            self._protected if protected is None else (bool(protected) or self._protected)
+        )
+        approved_steps: list[str] = []
+        if allow_destructive_steps is not None:
+            for item in allow_destructive_steps:
+                if not isinstance(item, str) or len(item.rsplit(":", 2)) != 3:
+                    raise VoyagerError(
+                        f"Invalid allow_destructive_steps entry {item!r}: expected '<rev>:<idx>:<digest12>'",
+                        code="MIGRATION_GUARDRAIL_BLOCKED",
+                        context={"direction": direction, "layer": "migration"},
+                    )
+                approved_steps.append(item)
         options = {
             "direction": direction,
             "to": effective_to,
@@ -487,10 +581,9 @@ class MigrationRunner:
             "plan_hash": plan_hash,
             "resume": resume,
             "read_only": effective_read_only,
-            "protected": self._protected if protected is None else protected,
-            "allow_destructive": (
-                self._allow_destructive if allow_destructive is None else allow_destructive
-            ),
+            "protected": effective_protected,
+            "allow_destructive": effective_allow_destructive,
+            "allow_destructive_steps": approved_steps,
             "allow_unsupported": (
                 self._allow_unsupported if allow_unsupported is None else allow_unsupported
             ),
@@ -519,6 +612,7 @@ class MigrationRunner:
         read_only: bool | None = None,
         protected: bool | None = None,
         allow_destructive: bool | None = None,
+        allow_destructive_steps: Sequence[str] | None = None,
         allow_unsupported: bool | None = None,
         owner_id: str | None = None,
     ) -> dict[str, Any]:
@@ -532,6 +626,7 @@ class MigrationRunner:
             read_only=read_only,
             protected=protected,
             allow_destructive=allow_destructive,
+            allow_destructive_steps=allow_destructive_steps,
             allow_unsupported=allow_unsupported,
             owner_id=owner_id,
         )
@@ -546,6 +641,7 @@ class MigrationRunner:
         read_only: bool | None = None,
         protected: bool | None = None,
         allow_destructive: bool | None = None,
+        allow_destructive_steps: Sequence[str] | None = None,
         allow_unsupported: bool | None = None,
         owner_id: str | None = None,
     ) -> dict[str, Any]:
@@ -559,6 +655,7 @@ class MigrationRunner:
             read_only=read_only,
             protected=protected,
             allow_destructive=allow_destructive,
+            allow_destructive_steps=allow_destructive_steps,
             allow_unsupported=allow_unsupported,
             owner_id=owner_id,
         )

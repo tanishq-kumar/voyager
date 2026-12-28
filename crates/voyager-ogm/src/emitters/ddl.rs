@@ -831,10 +831,6 @@ pub(crate) fn escape_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-fn escape_sql_string_literal(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
 fn escape_sql_ident_if_needed(ident: &str) -> String {
     let plain = !ident.is_empty()
         && !ident.chars().next().is_some_and(|ch| ch.is_ascii_digit())
@@ -872,7 +868,7 @@ pub(crate) fn pgq_add_unique_constraint_ddl(
     table: &str,
     constraint: &str,
     columns: &[&str],
-) -> String {
+) -> Result<String> {
     let q_table = escape_sql_ident(table);
     let q_constraint = escape_sql_ident_if_needed(constraint);
     let cols = columns
@@ -880,11 +876,11 @@ pub(crate) fn pgq_add_unique_constraint_ddl(
         .map(|column| escape_sql_ident(column))
         .collect::<Vec<_>>()
         .join(", ");
-    let table_literal = escape_sql_string_literal(&q_table);
-    let constraint_literal = escape_sql_string_literal(constraint);
-    format!(
-        "DO $voyager$\nBEGIN\n  IF NOT EXISTS (\n    SELECT 1 FROM pg_constraint\n    WHERE conname = '{constraint_literal}'\n      AND conrelid = '{table_literal}'::regclass\n  ) THEN\n    ALTER TABLE {q_table} ADD CONSTRAINT {q_constraint} UNIQUE ({cols});\n  END IF;\nEND\n$voyager$;"
-    )
+    let table_literal = crate::ident::sql_pgq::quote_string_literal(&q_table)?;
+    let constraint_literal = crate::ident::sql_pgq::quote_string_literal(constraint)?;
+    Ok(format!(
+        "DO $voyager$\nBEGIN\n  IF NOT EXISTS (\n    SELECT 1 FROM pg_constraint\n    WHERE conname = {constraint_literal}\n      AND conrelid = {table_literal}::regclass\n  ) THEN\n    ALTER TABLE {q_table} ADD CONSTRAINT {q_constraint} UNIQUE ({cols});\n  END IF;\nEND\n$voyager$;"
+    ))
 }
 
 /// Parses and validates a dialect string for SQL table DDL generation.
@@ -2053,11 +2049,15 @@ pub fn emit_node_index_ddl_with_graph(
                     Some("standard") | None | Some("") => "english",
                     Some(other) => other,
                 };
+                crate::ident::age::validate_analyzer(analyzer)?;
                 let expr = ft
                     .properties
                     .iter()
-                    .map(|p| format!("(properties->>'{p}'::text)"))
-                    .collect::<Vec<_>>()
+                    .map(|p| {
+                        let prop_literal = crate::ident::age::quote_property_key_literal(p)?;
+                        Ok(format!("(properties->>{prop_literal}::text)"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
                     .join(" || ' ' || ");
                 statements.push(format!(
                     "CREATE INDEX IF NOT EXISTS {idx_name} ON \"{target_graph}\".\"{primary_label}\" USING gin (to_tsvector('{analyzer}', {expr}));"
@@ -2100,6 +2100,7 @@ pub fn emit_node_index_ddl_with_graph(
                     Some("standard") | None | Some("") => "english",
                     Some(other) => other,
                 };
+                crate::ident::sql_pgq::validate_pg_regconfig(analyzer)?;
                 let expr = ft
                     .properties
                     .iter()
@@ -2383,6 +2384,7 @@ pub fn emit_rel_index_ddl_with_graph(
                     Some("standard") | None | Some("") => "english",
                     Some(other) => other,
                 };
+                crate::ident::sql_pgq::validate_pg_regconfig(analyzer)?;
                 let expr = ft
                     .properties
                     .iter()
@@ -2542,7 +2544,7 @@ pub fn emit_node_constraint_ddl_with_graph(
                         &table,
                         &constraint,
                         &[field.name.as_str()],
-                    ));
+                    )?);
                 }
             }
         }
@@ -2661,7 +2663,7 @@ pub fn emit_rel_constraint_ddl_with_graph(
                         &table,
                         &constraint,
                         &[field.name.as_str()],
-                    ));
+                    )?);
                 }
             }
         }

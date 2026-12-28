@@ -5,13 +5,21 @@ use super::cypher::{
     StatementCallRole, parse_statement_detach_procedure, procedure_is_destructive,
     procedure_is_mutating, scan_set_clause_destructive_with_params, statement_call_role,
 };
-use super::legacy::StatementMutationInfo;
 use super::safety_net::{
     ascii_ident_subwords, base_statement_word_subwords, has_suspicious_dollar_adjacency,
     is_valid_named_param, is_valid_unquoted_ident, token_has_lexical_anomaly,
 };
-use voyager_lex::pg_params::{AgeBodyScanOptions, age_cypher_body_spans as lex_age_cypher_spans};
 use voyager_lex::{DialectConfig, Span, Token, TokenKind};
+
+/// Internal lexical mutation scan accumulator shared with statement governance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatementMutationInfo {
+    pub(crate) contains_mutation: bool,
+    pub(crate) contains_destructive_mutation: bool,
+    pub(crate) mutation_clause: Option<&'static str>,
+    pub(crate) destructive_clause: Option<&'static str>,
+    pub(crate) recognized: bool,
+}
 
 pub(crate) fn sql_data_modifying_cte_clause(tokens: &[Token], src: &str) -> Option<&'static str> {
     let mut index = 0usize;
@@ -80,15 +88,6 @@ pub(crate) fn sql_insert_on_conflict_do_update(tokens: &[Token], src: &str) -> b
         }
     }
     false
-}
-
-/// Returns the token [`Span`]s of every dollar-quoted part of a bare AGE
-/// `cypher(<graph>, $$...$$ ...)` query argument.
-pub(crate) fn age_cypher_body_spans(tokens: &[Token], src: &str) -> Vec<Span> {
-    lex_age_cypher_spans(tokens, src, AgeBodyScanOptions::new())
-        .into_iter()
-        .map(|entry| entry.span)
-        .collect()
 }
 
 struct MutationScanState<'a> {
@@ -369,23 +368,6 @@ impl MutationScanState<'_> {
     }
 }
 
-pub(crate) fn classify_tokens_mutations(
-    tokens: &[Token],
-    src: &str,
-    dialect: DialectConfig,
-    allow_entity_replace: bool,
-    ignored_anomaly_spans: &[Span],
-) -> (StatementMutationInfo, bool) {
-    classify_tokens_mutations_with_params(
-        tokens,
-        src,
-        dialect,
-        allow_entity_replace,
-        ignored_anomaly_spans,
-        None,
-    )
-}
-
 pub(crate) fn classify_tokens_mutations_with_params(
     tokens: &[Token],
     src: &str,
@@ -456,6 +438,16 @@ pub(crate) fn classify_tokens_mutations_with_params(
 mod tests {
     use super::*;
     use voyager_lex::Lexer;
+    use voyager_lex::pg_params::{
+        AgeBodyScanOptions, age_cypher_body_spans as lex_age_cypher_spans,
+    };
+
+    fn age_cypher_body_spans(tokens: &[Token], src: &str) -> Vec<Span> {
+        lex_age_cypher_spans(tokens, src, AgeBodyScanOptions::new())
+            .into_iter()
+            .map(|entry| entry.span)
+            .collect()
+    }
 
     #[test]
     fn governance_age_scanner_pins_bare_cypher_concat_and_ignores_quoted() {

@@ -10,7 +10,7 @@ use voyager_ogm::ErrorCode;
 use voyager_ogm::governance::{
     BoundParamSafety, CompiledMetadata, CopyStreamingKind, GovernanceTarget, ParamSafetyLookup,
     StatementClass, StatementVerdict, Strictness, VerdictReason, classify_compiled,
-    classify_statement, evaluate_policy, legacy,
+    classify_statement, evaluate_policy,
 };
 
 use crate::errors::{build_py_err, make_input_value_err, prepare_err};
@@ -305,23 +305,23 @@ fn build_policy_py_err(
     build_py_err(converted)
 }
 
-/// Classifies a raw statement's mutation footprint for bulk-plan and legacy callers.
+/// Classifies a raw statement's mutation footprint for bulk-plan and compatibility callers.
 #[pyfunction]
 #[pyo3(signature = (statement))]
 pub(crate) fn classify_statement_mutations<'py>(
     statement: &str,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let info = legacy::classify_statement_mutations(statement);
+    let verdict = classify_statement(statement, GovernanceTarget::Unknown);
     let result = PyDict::new(py);
-    result.set_item("contains_mutation", info.contains_mutation)?;
+    result.set_item("contains_mutation", verdict.contains_mutation)?;
     result.set_item(
         "contains_destructive_mutation",
-        info.contains_destructive_mutation,
+        verdict.contains_destructive,
     )?;
-    result.set_item("mutation_clause", info.mutation_clause)?;
-    result.set_item("destructive_clause", info.destructive_clause)?;
-    result.set_item("recognized", info.recognized)?;
+    result.set_item("mutation_clause", verdict.mutation_clause)?;
+    result.set_item("destructive_clause", verdict.destructive_clause)?;
+    result.set_item("recognized", verdict.recognized)?;
     Ok(result)
 }
 

@@ -1,6 +1,6 @@
 //! Dialect lexing and Cypher `\uXXXX` pre-lex decoding for statement governance.
 
-use super::safety_net::{collect_cypher_backtick_spans, collect_sql_dollar_spans};
+use super::safety_net::collect_cypher_backtick_spans;
 use voyager_lex::{DialectConfig, LexErrorKind, Lexer, Span, Token, TokenKind, WhitespaceMode};
 
 /// Defensive recursion cap for nested `cypher()` governance classification.
@@ -66,12 +66,6 @@ pub(crate) fn collect_cypher_ignored_anomaly_spans(
 ) -> Vec<Span> {
     let mut spans = collect_cypher_backtick_spans(&cypher.tokens, src);
     spans.extend_from_slice(&cypher.line_comments);
-    spans
-}
-
-pub(crate) fn collect_sql_ignored_anomaly_spans(sql: &LexedStatement) -> Vec<Span> {
-    let mut spans = collect_sql_dollar_spans(&sql.tokens);
-    spans.extend_from_slice(&sql.line_comments);
     spans
 }
 

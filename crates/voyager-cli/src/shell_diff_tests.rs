@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use voyager_drivers::CompiledQueryDriverExt;
 use voyager_drivers::uri::ParsedUri;
 use voyager_lex::DialectConfig;
 use voyager_ogm::CompiledQuery;
@@ -827,6 +828,8 @@ struct CorpusEntry {
     #[serde(default)]
     statement: Option<String>,
     #[serde(default)]
+    parameters: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
     contains_mutation: Option<bool>,
     #[serde(default)]
     contains_destructive_mutation: Option<bool>,
@@ -1123,14 +1126,19 @@ fn shell_statement_count_and_governance_match_frozen_base_corpus() {
                 let Some(stmt) = entry.statement.as_deref() else {
                     continue;
                 };
-                let mut cq = CompiledQuery::new(stmt.to_string(), HashMap::new());
+                let parameters = entry
+                    .parameters
+                    .iter()
+                    .map(|(name, value)| (name.clone(), crate::exec_cmd::json_to_literal(value)))
+                    .collect();
+                let mut cq = CompiledQuery::new(stmt.to_string(), parameters);
                 cq.contains_mutation = entry.contains_mutation;
                 cq.contains_destructive_mutation = entry.contains_destructive_mutation;
                 cq.mutation_clause = entry.mutation_clause.clone();
                 cq.destructive_clause = entry.destructive_clause.clone();
                 let input = ResolvedInput {
                     statement: stmt.to_string(),
-                    params: HashMap::new(),
+                    params: cq.driver_params().unwrap_or_default(),
                     compiled: Some(cq.clone()),
                 };
                 for (name, conn) in &shell_conns {

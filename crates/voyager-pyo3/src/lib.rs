@@ -11042,6 +11042,26 @@ fn opt_u64(map: &serde_json::Map<String, serde_json::Value>, key: &str, default:
     map.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
 }
 
+fn opt_str_list(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> PyResult<Vec<String>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    errors::make_input_value_err(format!("{key} entries must be strings"))
+                })
+            })
+            .collect(),
+        _ => Err(errors::make_input_value_err(format!(
+            "{key} must be an array of strings"
+        ))),
+    }
+}
+
 fn parse_run_options(
     migrations_dir: &str,
     map: &serde_json::Map<String, serde_json::Value>,
@@ -11051,6 +11071,7 @@ fn parse_run_options(
 )> {
     let dir_str = opt_str(map, "direction").unwrap_or_else(|| "upgrade".to_string());
     let direction = parse_migration_direction_py(&dir_str)?;
+    let allow_destructive_steps = opt_str_list(map, "allow_destructive_steps")?;
     let opts = voyager_drivers::migrations::MigrationRunOptions::new()
         .with_migrations_dir(migrations_dir)
         .with_sum_file(opt_str(map, "sum_file").map(std::path::PathBuf::from))
@@ -11061,6 +11082,7 @@ fn parse_run_options(
         .with_read_only(opt_bool(map, "read_only", false))
         .with_protected(opt_bool(map, "protected", false))
         .with_allow_destructive(opt_bool(map, "allow_destructive", false))
+        .with_allow_destructive_steps(allow_destructive_steps)
         .with_allow_unsupported(opt_bool(map, "allow_unsupported", false))
         .with_graph_name(opt_str(map, "graph_name"))
         .with_database(opt_str(map, "database"))
