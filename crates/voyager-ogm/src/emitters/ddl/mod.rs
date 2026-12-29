@@ -15,7 +15,6 @@ mod sql_pgq;
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
-use crate::ident::{self, IdentKind};
 pub use crate::schema::DdlDialect;
 use crate::schema::{FieldDescriptor, FullTextIndexConfig, NodeSchema, RelationshipSchema};
 
@@ -34,10 +33,12 @@ pub use memgraph::{
     emit_memgraph_drop_node_ddl, emit_memgraph_drop_rel_ddl, emit_memgraph_node_ddl,
     emit_memgraph_rel_ddl,
 };
+#[cfg(all(feature = "migrations", test))]
+pub(crate) use sql_pgq::pgq_add_unique_constraint_ddl;
 #[cfg(feature = "migrations")]
-pub(crate) use sql_pgq::escape_sql_ident;
-#[cfg(feature = "migrations")]
-pub(crate) use sql_pgq::pgq_vertex_table_clause;
+pub(crate) use sql_pgq::{
+    emit_add_column_ddl, emit_drop_column_ddl, emit_drop_table_ddl, try_pgq_vertex_table_clause,
+};
 pub use sql_pgq::{
     emit_node_table_ddl, emit_pgq_alter_add_edge_tables_ddl, emit_pgq_alter_add_vertex_tables_ddl,
     emit_pgq_alter_drop_edge_tables_ddl, emit_pgq_alter_drop_vertex_tables_ddl,
@@ -50,7 +51,7 @@ pub use sql_pgq::{
 #[cfg(feature = "migrations")]
 pub(crate) use sql_pgq::{
     emit_pgq_alter_add_edge_clauses_ddl, emit_pgq_alter_add_vertex_clauses_ddl,
-    emit_pgq_property_graph_ddl_from_clauses, pgq_add_unique_constraint_ddl, pgq_edge_table_clause,
+    emit_pgq_property_graph_ddl_from_clauses, pgq_edge_table_clause,
 };
 pub(crate) use sql_pgq::{pgq_edge_destination_key, pgq_edge_source_key};
 
@@ -141,28 +142,6 @@ impl<'a> EntityDdlSpec<'a> {
                 resolve_edge_surrogate_key_name(rel, &src_key, &dst_key)
             })),
             None => Ok(self.primary_key.unwrap_or("id").to_string()),
-        }
-    }
-}
-
-pub(crate) fn quote_sql_object_ident_if_needed(
-    kind: IdentKind,
-    name: &str,
-    is_duckdb: bool,
-) -> Result<String> {
-    if is_duckdb {
-        ident::duckdb::validate_object_name(kind, name)?;
-        if ident::duckdb::is_plain_identifier(name) {
-            Ok(name.to_string())
-        } else {
-            ident::duckdb::quote_ident(name)
-        }
-    } else {
-        let quoted = ident::sql_pgq::quote_object_ident(kind, name)?;
-        if ident::sql_pgq::is_plain_identifier(name) {
-            Ok(name.to_string())
-        } else {
-            Ok(quoted)
         }
     }
 }
@@ -295,6 +274,171 @@ fn emit_entity_constraint_ddl_with_graph(
             Err(age_constraint_unsupported_error(op))
         }
     }
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) struct SingleConstraintDdlRequest<'a> {
+    pub entity: crate::schema_ir::EntityKind,
+    pub label_or_type: &'a str,
+    pub properties: &'a [String],
+    pub kind: crate::schema_ir::ConstraintKind,
+    pub property_type: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub is_drop: bool,
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) struct SingleIndexDdlRequest<'a> {
+    pub entity: crate::schema_ir::EntityKind,
+    pub labels_or_types: &'a [String],
+    pub properties: &'a [String],
+    pub index_type: &'a str,
+    pub name: Option<&'a str>,
+    pub options: Option<&'a serde_json::Value>,
+    pub is_drop: bool,
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_single_constraint_ddl(
+    req: &SingleConstraintDdlRequest<'_>,
+    ddl_dialect: DdlDialect,
+    graph_name: Option<&str>,
+    unsupported: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    match ddl_dialect {
+        DdlDialect::Cypher => cypher::emit_cypher_single_constraint_ddl(req),
+        DdlDialect::Memgraph => memgraph::emit_memgraph_single_constraint_ddl(req, unsupported),
+        DdlDialect::FalkorDb => {
+            falkordb::emit_falkordb_single_constraint_ddl(req, graph_name, unsupported)
+        }
+        DdlDialect::Sql => sql_pgq::emit_sql_single_constraint_ddl(req, unsupported),
+        DdlDialect::DuckDb => duckdb::emit_duckdb_single_constraint_ddl(req, unsupported),
+        DdlDialect::Age => age::emit_age_single_constraint_ddl(req, graph_name, unsupported),
+    }
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_single_index_ddl(
+    req: &SingleIndexDdlRequest<'_>,
+    dialect_str: &str,
+    ddl_dialect: DdlDialect,
+    graph_name: Option<&str>,
+) -> Result<Vec<String>> {
+    use crate::schema::{
+        FieldType, IndexType, RelationshipSchema, VectorSimilarity, canonical_fulltext_index_name,
+    };
+    use crate::schema_ir::EntityKind;
+
+    let Some(owner) = req.labels_or_types.first() else {
+        return Err(Error::MigrationError(
+            "Index step requires at least one label or relationship type".to_string(),
+        ));
+    };
+    let entity_kind = match req.entity {
+        EntityKind::Node => EntityDdlKind::Node,
+        EntityKind::Relationship => EntityDdlKind::Relationship,
+    };
+    let rel_for_duckdb = (entity_kind == EntityDdlKind::Relationship
+        && ddl_dialect == DdlDialect::DuckDb)
+        .then(|| RelationshipSchema::new(owner, owner));
+
+    if req.index_type.eq_ignore_ascii_case("FULLTEXT") {
+        let idx_name = req
+            .name
+            .map(str::to_string)
+            .unwrap_or_else(|| canonical_fulltext_index_name(owner, req.properties, ddl_dialect));
+        let analyzer = req
+            .options
+            .and_then(|o| o.get("analyzer"))
+            .and_then(serde_json::Value::as_str);
+        let mut ft = FullTextIndexConfig::new(idx_name, req.properties.to_vec());
+        if let Some(a) = analyzer {
+            ft = ft.with_analyzer(a.to_string());
+        }
+        let fields = BTreeMap::new();
+        let fulltext = [ft];
+        let spec = EntityDdlSpec {
+            kind: entity_kind,
+            label_or_type: owner,
+            fields: &fields,
+            fulltext_indexes: &fulltext,
+            primary_key: None,
+            rel_for_duckdb_pk: rel_for_duckdb.as_ref(),
+        };
+        return emit_entity_index_ddl_with_graph(&spec, dialect_str, graph_name, req.is_drop);
+    }
+
+    let Some(prop) = req.properties.first() else {
+        return Err(Error::MigrationError(
+            "Index step requires at least one property".to_string(),
+        ));
+    };
+
+    if req.properties.len() > 1 && req.index_type.eq_ignore_ascii_case("BTREE") {
+        match ddl_dialect {
+            DdlDialect::Cypher => {
+                return cypher::emit_cypher_multi_btree_index_ddl(
+                    req.entity,
+                    owner,
+                    req.properties,
+                    req.name,
+                    req.is_drop,
+                );
+            }
+            DdlDialect::Sql | DdlDialect::DuckDb => {
+                return sql_pgq::emit_sql_multi_btree_index_ddl(
+                    req.entity,
+                    owner,
+                    req.properties,
+                    req.name,
+                    matches!(ddl_dialect, DdlDialect::DuckDb),
+                    req.is_drop,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let parsed_kind = IndexType::parse_str(req.index_type).unwrap_or(IndexType::BTree);
+    if parsed_kind != IndexType::Vector
+        && ddl_dialect == DdlDialect::Cypher
+        && let Some(explicit) = req.name
+    {
+        return cypher::emit_cypher_named_single_index_ddl(
+            req.entity,
+            owner,
+            prop,
+            parsed_kind,
+            explicit,
+            req.is_drop,
+        );
+    }
+
+    let mut fd = FieldDescriptor::new(prop, FieldType::Any).with_index_type(parsed_kind);
+    if parsed_kind == IndexType::Vector {
+        let dims = req
+            .options
+            .and_then(|o| o.get("dimensions"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(crate::schema::DEFAULT_VECTOR_DIMENSIONS as u64) as usize;
+        let sim = req
+            .options
+            .and_then(|o| o.get("similarity"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(VectorSimilarity::parse_str)
+            .unwrap_or(VectorSimilarity::Cosine);
+        fd = fd.with_vector_index(dims, sim, req.name.map(str::to_string));
+    }
+    let fields = BTreeMap::from([(prop.clone(), fd)]);
+    let spec = EntityDdlSpec {
+        kind: entity_kind,
+        label_or_type: owner,
+        fields: &fields,
+        fulltext_indexes: &[],
+        primary_key: None,
+        rel_for_duckdb_pk: rel_for_duckdb.as_ref(),
+    };
+    emit_entity_index_ddl_with_graph(&spec, dialect_str, graph_name, req.is_drop)
 }
 
 /// Emits CREATE INDEX DDL statements for a single node across dialects, using default graph targeting.

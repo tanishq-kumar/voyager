@@ -4987,3 +4987,542 @@ fn statements_by_dialect_prefers_canonical_postgres_pgq_and_duck_pgq_over_legacy
         );
     }
 }
+
+#[test]
+fn consolidated_migration_ddl_quotes_non_plain_and_rejects_invalid_identifiers() {
+    let tmp = tempdir().expect("tempdir");
+
+    // 1. Non-plain Cypher/Memgraph/SQL/DuckDB constraint & index steps quote consistently.
+    let non_plain_rev = MigrationRevision::new("0001_quote").with_upgrade(vec![
+        MigrationStep::AddConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User-Profile".to_string(),
+            properties: vec!["e-mail".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Unique,
+            property_type: None,
+            name: Some("uq-user email".to_string()),
+        },
+        MigrationStep::DropConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User-Profile".to_string(),
+            properties: vec!["e-mail".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Unique,
+            name: None,
+        },
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User-Profile".to_string()],
+            properties: vec!["first-name".to_string(), "last-name".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("idx-user full".to_string()),
+            options: None,
+        },
+        MigrationStep::DropIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User-Profile".to_string()],
+            properties: vec!["first-name".to_string(), "last-name".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("idx-user full".to_string()),
+        },
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User-Profile".to_string()],
+            properties: vec!["nick-name".to_string()],
+            index_type: "TEXT".to_string(),
+            name: Some("idx-nick".to_string()),
+            options: None,
+        },
+        MigrationStep::DropIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User-Profile".to_string()],
+            properties: vec!["nick-name".to_string()],
+            index_type: "TEXT".to_string(),
+            name: Some("idx-nick".to_string()),
+        },
+    ]);
+    let quote_dir = tmp.path().join("quote");
+    fs::create_dir_all(&quote_dir).unwrap();
+    write_json(&quote_dir, "0001_quote.json", &non_plain_rev);
+    let chain = load_migrations_dir(&quote_dir).unwrap();
+
+    let neo4j_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jEnterprise,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    let neo_stmts = neo4j_plan.all_statements();
+    assert_eq!(
+        neo_stmts,
+        vec![
+            "CREATE CONSTRAINT `uq-user email` IF NOT EXISTS FOR (n:`User-Profile`) REQUIRE n.`e-mail` IS UNIQUE",
+            "DROP CONSTRAINT `constraint_user-profile_e-mail_unique` IF EXISTS",
+            "CREATE INDEX `idx-user full` IF NOT EXISTS FOR (n:`User-Profile`) ON (n.`first-name`, n.`last-name`)",
+            "DROP INDEX `idx-user full` IF EXISTS",
+            "CREATE TEXT INDEX `idx-nick` IF NOT EXISTS FOR (n:`User-Profile`) ON (n.`nick-name`)",
+            "DROP INDEX `idx-nick` IF EXISTS",
+        ]
+    );
+
+    let mg_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Memgraph,
+        &CompileMigrationOptions {
+            allow_unsupported: true,
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    let mg_stmts = mg_plan.all_statements();
+    assert!(
+        mg_stmts.contains(&"CREATE CONSTRAINT ON (n:`User-Profile`) ASSERT n.`e-mail` IS UNIQUE;")
+    );
+    assert!(
+        mg_stmts.contains(&"DROP CONSTRAINT ON (n:`User-Profile`) ASSERT n.`e-mail` IS UNIQUE;")
+    );
+
+    let pg_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::PostgresPgq,
+        &CompileMigrationOptions {
+            allow_unsupported: true,
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    let pg_stmts = pg_plan.all_statements();
+    assert!(pg_stmts[0].contains("ADD CONSTRAINT \"uq-user email\" UNIQUE (\"e-mail\")"));
+    assert_eq!(
+        pg_stmts[1],
+        "ALTER TABLE \"user-profile\" DROP CONSTRAINT IF EXISTS \"uq_user-profile_e-mail\";"
+    );
+    assert_eq!(
+        pg_stmts[2],
+        "CREATE INDEX IF NOT EXISTS \"idx-user full\" ON \"user-profile\" (\"first-name\", \"last-name\");"
+    );
+    assert_eq!(pg_stmts[3], "DROP INDEX IF EXISTS \"idx-user full\";");
+
+    // 2. Plain SQL constraint names match emitters::ddl (unquoted plain ASCII constraint name).
+    let plain_sql_rev = MigrationRevision::new("0001_plain_sql").with_upgrade(vec![
+        MigrationStep::AddConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User".to_string(),
+            properties: vec!["id".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Key,
+            property_type: None,
+            name: None,
+        },
+        MigrationStep::DropConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User".to_string(),
+            properties: vec!["email".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Unique,
+            name: None,
+        },
+    ]);
+    let plain_dir = tmp.path().join("plain_sql");
+    fs::create_dir_all(&plain_dir).unwrap();
+    write_json(&plain_dir, "0001_plain_sql.json", &plain_sql_rev);
+    let plain_plan = compile_plan(
+        &load_migrations_dir(&plain_dir).unwrap(),
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::PostgresPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        plain_plan.all_statements(),
+        vec![
+            "ALTER TABLE \"user\" ADD CONSTRAINT user_pkey PRIMARY KEY (\"id\");",
+            "ALTER TABLE \"user\" DROP CONSTRAINT IF EXISTS uq_user_email;",
+        ]
+    );
+
+    // 3. Invalid identifiers (newlines / NUL) are rejected with ErrorCode::InvalidInput.
+    let bad_rev = MigrationRevision::new("0001_bad").with_upgrade(vec![MigrationStep::DropNode(
+        NodeStepSpec::new("Bad\0Node"),
+    )]);
+    let bad_dir = tmp.path().join("bad");
+    fs::create_dir_all(&bad_dir).unwrap();
+    write_json(&bad_dir, "0001_bad.json", &bad_rev);
+    let err = compile_plan(
+        &load_migrations_dir(&bad_dir).unwrap(),
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::PostgresPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+}
+
+#[test]
+fn sql_and_duckdb_migrations_quote_mixed_case_and_reserved_object_names() {
+    let tmp = tempdir().unwrap();
+    let rev = MigrationRevision::new("0001_obj_quoting").with_upgrade(vec![
+        MigrationStep::AddConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User".to_string(),
+            properties: vec!["email".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Unique,
+            property_type: None,
+            name: None,
+        },
+        MigrationStep::AddConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User".to_string(),
+            properties: vec!["firstName".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Unique,
+            property_type: None,
+            name: None,
+        },
+        MigrationStep::DropConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User".to_string(),
+            properties: vec!["firstName".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Unique,
+            name: None,
+        },
+        MigrationStep::AddConstraint {
+            entity: EntityKind::Node,
+            label_or_type: "User".to_string(),
+            properties: vec!["id".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Key,
+            property_type: None,
+            name: Some("user".to_string()),
+        },
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["nickName".to_string()],
+            index_type: "BTREE".to_string(),
+            name: None,
+            options: None,
+        },
+        MigrationStep::DropIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["nickName".to_string()],
+            index_type: "BTREE".to_string(),
+            name: None,
+        },
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["firstName".to_string(), "lastName".to_string()],
+            index_type: "BTREE".to_string(),
+            name: None,
+            options: None,
+        },
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["bio".to_string(), "tag".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("select".to_string()),
+            options: None,
+        },
+        MigrationStep::DropIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["bio".to_string(), "tag".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("select".to_string()),
+        },
+    ]);
+    write_json(tmp.path(), "0001_obj_quoting.json", &rev);
+    let chain = load_migrations_dir(tmp.path()).unwrap();
+
+    let pg_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::PostgresPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    let pg_stmts = pg_plan.all_statements();
+    assert!(pg_stmts[0].contains("WHERE conname = 'uq_user_email'"));
+    assert!(pg_stmts[0].contains("ADD CONSTRAINT uq_user_email UNIQUE (\"email\")"));
+    assert!(pg_stmts[1].contains("WHERE conname = 'uq_user_firstName'"));
+    assert!(pg_stmts[1].contains("ADD CONSTRAINT \"uq_user_firstName\" UNIQUE (\"firstName\")"));
+    assert_eq!(
+        pg_stmts[2],
+        "ALTER TABLE \"user\" DROP CONSTRAINT IF EXISTS \"uq_user_firstName\";"
+    );
+    assert_eq!(
+        pg_stmts[3],
+        "ALTER TABLE \"user\" ADD CONSTRAINT \"user\" PRIMARY KEY (\"id\");"
+    );
+    assert_eq!(
+        pg_stmts[4],
+        "CREATE INDEX IF NOT EXISTS \"idx_user_nickName\" ON \"user\" (\"nickName\");"
+    );
+    assert_eq!(pg_stmts[5], "DROP INDEX IF EXISTS \"idx_user_nickName\";");
+    assert_eq!(
+        pg_stmts[6],
+        "CREATE INDEX IF NOT EXISTS \"idx_user_firstName_lastName\" ON \"user\" (\"firstName\", \"lastName\");"
+    );
+    assert_eq!(
+        pg_stmts[7],
+        "CREATE INDEX IF NOT EXISTS \"select\" ON \"user\" (\"bio\", \"tag\");"
+    );
+    assert_eq!(pg_stmts[8], "DROP INDEX IF EXISTS \"select\";");
+    for step in &pg_plan.revisions[0].steps {
+        assert!(step.warnings.is_empty(), "{step:?}");
+    }
+
+    let duck_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::DuckPgq,
+        &CompileMigrationOptions {
+            allow_unsupported: true,
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    let duck_stmts = duck_plan.all_statements();
+    assert_eq!(
+        duck_stmts,
+        vec![
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_email ON \"user\" (\"email\");",
+            "CREATE UNIQUE INDEX IF NOT EXISTS \"uq_user_firstName\" ON \"user\" (\"firstName\");",
+            "DROP INDEX IF EXISTS \"uq_user_firstName\";",
+            "CREATE INDEX IF NOT EXISTS \"idx_user_nickName\" ON \"user\" (\"nickName\");",
+            "DROP INDEX IF EXISTS \"idx_user_nickName\";",
+            "CREATE INDEX IF NOT EXISTS \"idx_user_firstName_lastName\" ON \"user\" (\"firstName\", \"lastName\");",
+            "CREATE INDEX IF NOT EXISTS \"select\" ON \"user\" (\"bio\", \"tag\");",
+            "DROP INDEX IF EXISTS \"select\";",
+        ]
+    );
+
+    // DuckDB-specific reserved keyword ("pivot") and AGE fulltext mixed-case/reserved explicit names.
+    let extra_tmp = tempdir().unwrap();
+    let extra_rev = MigrationRevision::new("0001_extra_quoting").with_upgrade(vec![
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["bio".to_string(), "tag".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some("pivot".to_string()),
+            options: None,
+        },
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["firstName".to_string()],
+            index_type: "FULLTEXT".to_string(),
+            name: Some("idx_User_firstName_fts".to_string()),
+            options: None,
+        },
+        MigrationStep::DropIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["User".to_string()],
+            properties: vec!["firstName".to_string()],
+            index_type: "FULLTEXT".to_string(),
+            name: Some("idx_User_firstName_fts".to_string()),
+        },
+    ]);
+    write_json(extra_tmp.path(), "0001_extra_quoting.json", &extra_rev);
+    let extra_chain = load_migrations_dir(extra_tmp.path()).unwrap();
+
+    let duck_pivot = compile_plan(
+        &extra_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::DuckPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        duck_pivot.all_statements()[0],
+        "CREATE INDEX IF NOT EXISTS \"pivot\" ON \"user\" (\"bio\", \"tag\");"
+    );
+
+    let age_ft = compile_plan(
+        &extra_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Age,
+        &CompileMigrationOptions {
+            allow_unsupported: true,
+            graph_name: Some("zz_age_graph".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    let age_stmts = age_ft.all_statements();
+    assert!(
+        age_stmts[0].starts_with(
+            "CREATE INDEX IF NOT EXISTS \"idx_User_firstName_fts\" ON \"zz_age_graph\".\"User\" USING gin"
+        ),
+        "{age_stmts:?}"
+    );
+    assert_eq!(
+        age_stmts[1],
+        "DROP INDEX IF EXISTS \"zz_age_graph\".\"idx_User_firstName_fts\";"
+    );
+}
+
+#[test]
+fn sql_and_duckdb_migrations_quote_unreserved_keyword_object_names_and_keep_caution() {
+    let pg_keywords = [
+        "update", "delete", "copy", "merge", "set", "alter", "truncate", "execute", "call",
+        "match", "return",
+    ];
+    let duck_keywords = [
+        "update", "delete", "copy", "merge", "set", "alter", "truncate", "execute", "call", "match",
+    ];
+
+    let mut pg_steps = Vec::new();
+    for (idx, kw) in pg_keywords.iter().enumerate() {
+        let label = format!("User{idx}");
+        pg_steps.push(MigrationStep::AddConstraint {
+            entity: EntityKind::Node,
+            label_or_type: label.clone(),
+            properties: vec!["id".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Key,
+            property_type: None,
+            name: Some(kw.to_string()),
+        });
+        pg_steps.push(MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec![label.clone()],
+            properties: vec!["email".to_string(), "tag".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some(kw.to_string()),
+            options: None,
+        });
+        pg_steps.push(MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec![label],
+            properties: vec!["email".to_string()],
+            index_type: "FULLTEXT".to_string(),
+            name: Some(kw.to_string()),
+            options: None,
+        });
+    }
+
+    let tmp = tempdir().unwrap();
+    let pg_rev = MigrationRevision::new("0001_pg_kw_names").with_upgrade(pg_steps);
+    write_json(tmp.path(), "0001_pg_kw_names.json", &pg_rev);
+    let pg_chain = load_migrations_dir(tmp.path()).unwrap();
+    let pg_plan = compile_plan(
+        &pg_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::PostgresPgq,
+        &CompileMigrationOptions::default().with_protected(true),
+    )
+    .unwrap();
+    for (idx, kw) in pg_keywords.iter().enumerate() {
+        let table = format!("user{idx}");
+        let base = idx * 3;
+        let key_step = &pg_plan.revisions[0].steps[base];
+        assert_eq!(key_step.safety, StepSafety::Caution, "{key_step:?}");
+        assert!(key_step.warnings.is_empty(), "{key_step:?}");
+        assert_eq!(
+            key_step.statements,
+            vec![format!(
+                "ALTER TABLE \"{table}\" ADD CONSTRAINT \"{kw}\" PRIMARY KEY (\"id\");"
+            )]
+        );
+
+        let btree_step = &pg_plan.revisions[0].steps[base + 1];
+        assert_eq!(btree_step.safety, StepSafety::Safe, "{btree_step:?}");
+        assert!(btree_step.warnings.is_empty(), "{btree_step:?}");
+        assert_eq!(
+            btree_step.statements,
+            vec![format!(
+                "CREATE INDEX IF NOT EXISTS \"{kw}\" ON \"{table}\" (\"email\", \"tag\");"
+            )]
+        );
+
+        let fts_step = &pg_plan.revisions[0].steps[base + 2];
+        assert_eq!(fts_step.safety, StepSafety::Safe, "{fts_step:?}");
+        assert!(fts_step.warnings.is_empty(), "{fts_step:?}");
+        assert_eq!(
+            fts_step.statements,
+            vec![format!(
+                "CREATE INDEX IF NOT EXISTS \"{kw}\" ON \"{table}\" USING gin (to_tsvector('english', \"email\"));"
+            )]
+        );
+    }
+
+    let duck_dir = tmp.path().join("duck");
+    fs::create_dir_all(&duck_dir).unwrap();
+    let mut duck_steps = Vec::new();
+    for (idx, kw) in duck_keywords.iter().enumerate() {
+        let label = format!("User{idx}");
+        duck_steps.push(MigrationStep::AddConstraint {
+            entity: EntityKind::Node,
+            label_or_type: label.clone(),
+            properties: vec!["email".to_string()],
+            constraint_kind: crate::schema_ir::ConstraintKind::Unique,
+            property_type: None,
+            name: Some(kw.to_string()),
+        });
+        duck_steps.push(MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec![label],
+            properties: vec!["email".to_string(), "tag".to_string()],
+            index_type: "BTREE".to_string(),
+            name: Some(kw.to_string()),
+            options: None,
+        });
+    }
+    let duck_rev = MigrationRevision::new("0001_duck_kw_names").with_upgrade(duck_steps);
+    write_json(&duck_dir, "0001_duck_kw_names.json", &duck_rev);
+    let duck_chain = load_migrations_dir(&duck_dir).unwrap();
+    let duck_plan = compile_plan(
+        &duck_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::DuckPgq,
+        &CompileMigrationOptions::default().with_protected(true),
+    )
+    .unwrap();
+    for (idx, kw) in duck_keywords.iter().enumerate() {
+        let table = format!("user{idx}");
+        let base = idx * 2;
+        let uq_step = &duck_plan.revisions[0].steps[base];
+        assert_eq!(uq_step.safety, StepSafety::Caution, "{uq_step:?}");
+        assert!(uq_step.warnings.is_empty(), "{uq_step:?}");
+        assert_eq!(
+            uq_step.statements,
+            vec![format!(
+                "CREATE UNIQUE INDEX IF NOT EXISTS \"{kw}\" ON \"{table}\" (\"email\");"
+            )]
+        );
+
+        let btree_step = &duck_plan.revisions[0].steps[base + 1];
+        assert_eq!(btree_step.safety, StepSafety::Safe, "{btree_step:?}");
+        assert!(btree_step.warnings.is_empty(), "{btree_step:?}");
+        assert_eq!(
+            btree_step.statements,
+            vec![format!(
+                "CREATE INDEX IF NOT EXISTS \"{kw}\" ON \"{table}\" (\"email\", \"tag\");"
+            )]
+        );
+    }
+}

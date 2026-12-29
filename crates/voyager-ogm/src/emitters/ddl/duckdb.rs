@@ -1,6 +1,6 @@
 //! DuckDB / DuckPGQ DDL validation and index/constraint emitters.
 
-use super::{EntityDdlSpec, is_pure_index_field, quote_sql_object_ident_if_needed};
+use super::{EntityDdlSpec, is_pure_index_field};
 use crate::error::Result;
 use crate::ident::{self, IdentKind};
 use crate::schema::{DdlDialect, IndexType, VectorSimilarity, canonical_vector_index_name};
@@ -38,7 +38,7 @@ pub(crate) fn emit_duckdb_entity_index_ddl(
                 format!("idx_{table}_{}", field.name)
             }
         });
-        let q_idx = quote_sql_object_ident_if_needed(IdentKind::Index, &idx_name, true)?;
+        let q_idx = ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, &idx_name)?;
         if is_drop {
             statements.push(format!("DROP INDEX IF EXISTS {q_idx};"));
         } else if field.index_type == Some(IndexType::Vector) {
@@ -80,6 +80,44 @@ pub(crate) fn emit_duckdb_entity_index_ddl(
     Ok(statements)
 }
 
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_duckdb_single_constraint_ddl(
+    req: &super::SingleConstraintDdlRequest<'_>,
+    unsupported: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    use crate::schema_ir::ConstraintKind;
+
+    let table = super::sql_pgq::pgq_entity_table_name(req.entity, req.label_or_type);
+    let q_table = ident::duckdb::quote_ident(&table)?;
+    if req.kind == ConstraintKind::Unique {
+        let props_slug = req.properties.join("_");
+        let idx_name = req
+            .name
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("uq_{table}_{props_slug}"));
+        let q_idx = ident::duckdb::quote_object_ident_if_needed(IdentKind::Constraint, &idx_name)?;
+        let cols_joined = req
+            .properties
+            .iter()
+            .map(|p| ident::duckdb::quote_ident(p))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        if req.is_drop {
+            Ok(vec![format!("DROP INDEX IF EXISTS {q_idx};")])
+        } else {
+            Ok(vec![format!(
+                "CREATE UNIQUE INDEX IF NOT EXISTS {q_idx} ON {q_table} ({cols_joined});"
+            )])
+        }
+    } else {
+        unsupported.push(format!(
+            "DuckDB does not support altering {:?} constraints after table creation",
+            req.kind
+        ));
+        Ok(Vec::new())
+    }
+}
+
 pub(crate) fn emit_duckdb_entity_constraint_ddl(
     spec: &EntityDdlSpec<'_>,
     is_drop: bool,
@@ -91,7 +129,8 @@ pub(crate) fn emit_duckdb_entity_constraint_ddl(
         if field.unique && !field.primary_key {
             let q_col = ident::duckdb::quote_ident(&field.name)?;
             let idx_name = format!("uq_{table}_{}", field.name);
-            let q_idx = quote_sql_object_ident_if_needed(IdentKind::Constraint, &idx_name, true)?;
+            let q_idx =
+                ident::duckdb::quote_object_ident_if_needed(IdentKind::Constraint, &idx_name)?;
             if is_drop {
                 statements.push(format!("DROP INDEX IF EXISTS {q_idx};"));
             } else {

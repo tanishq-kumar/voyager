@@ -8,22 +8,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::emitters::ddl::{
-    cypher_constraint_name, cypher_index_name, cypher_rel_constraint_name, cypher_rel_index_name,
-    emit_node_constraint_ddl_with_graph, emit_node_drop_constraint_ddl_with_graph,
-    emit_node_drop_index_ddl_with_graph, emit_node_index_ddl_with_graph, emit_node_table_ddl,
-    emit_pgq_alter_add_edge_clauses_ddl, emit_pgq_alter_add_vertex_clauses_ddl,
-    emit_pgq_alter_drop_edge_tables_ddl, emit_pgq_alter_drop_vertex_tables_ddl,
-    emit_pgq_drop_property_graph_ddl, emit_pgq_property_graph_ddl_from_clauses,
-    emit_rel_constraint_ddl_with_graph, emit_rel_drop_constraint_ddl_with_graph,
-    emit_rel_drop_index_ddl_with_graph, emit_rel_index_ddl_with_graph, emit_rel_table_ddl,
-    escape_sql_ident, field_type_to_neo4j, field_type_to_pgq, field_type_to_sql_field,
-    pgq_add_unique_constraint_ddl, pgq_edge_table_clause, pgq_edge_table_name,
-    pgq_vertex_table_clause, pgq_vertex_table_name,
+    SingleConstraintDdlRequest, SingleIndexDdlRequest, emit_add_column_ddl, emit_drop_column_ddl,
+    emit_drop_table_ddl, emit_node_constraint_ddl_with_graph,
+    emit_node_drop_constraint_ddl_with_graph, emit_node_drop_index_ddl_with_graph,
+    emit_node_index_ddl_with_graph, emit_node_table_ddl, emit_pgq_alter_add_edge_clauses_ddl,
+    emit_pgq_alter_add_vertex_clauses_ddl, emit_pgq_alter_drop_edge_tables_ddl,
+    emit_pgq_alter_drop_vertex_tables_ddl, emit_pgq_drop_property_graph_ddl,
+    emit_pgq_property_graph_ddl_from_clauses, emit_rel_constraint_ddl_with_graph,
+    emit_rel_drop_constraint_ddl_with_graph, emit_rel_drop_index_ddl_with_graph,
+    emit_rel_index_ddl_with_graph, emit_rel_table_ddl, emit_single_constraint_ddl,
+    emit_single_index_ddl, pgq_edge_table_clause, pgq_edge_table_name, pgq_vertex_table_name,
+    try_pgq_vertex_table_clause,
 };
 use crate::error::{Error, Result};
 use crate::schema::{
     DdlDialect, FieldDescriptor, FieldType, FullTextIndexConfig, NodeSchema, RelationshipSchema,
-    VectorSimilarity, canonical_fulltext_index_name, canonical_vector_index_name,
+    VectorSimilarity,
 };
 use crate::schema_diff::{EngineCapabilities, EngineTarget, SchemaDiff};
 use crate::schema_ir::{
@@ -3272,506 +3272,69 @@ fn filter_neo4j_community_statements(
     kept
 }
 
-struct ConstraintDdlRequest<'a> {
-    entity: EntityKind,
-    label_or_type: &'a str,
-    properties: &'a [String],
-    kind: ConstraintKind,
-    property_type: Option<&'a str>,
-    name: Option<&'a str>,
-    is_drop: bool,
-}
-
-fn compile_constraint_ddl(
-    req: &ConstraintDdlRequest<'_>,
+fn compile_constraint_step(
+    req: &SingleConstraintDdlRequest<'_>,
     target: EngineTarget,
     graph_name: Option<&str>,
     unsupported: &mut Vec<String>,
 ) -> Result<Vec<String>> {
-    let ConstraintDdlRequest {
-        entity,
-        label_or_type,
-        properties,
-        kind,
-        property_type,
-        name,
-        is_drop,
-    } = *req;
     let caps = EngineCapabilities::for_engine(target);
     let check_entry = ConstraintEntry {
-        entity,
-        label_or_type: label_or_type.to_string(),
-        properties: properties.to_vec(),
-        kind,
-        property_type: property_type.map(str::to_string),
-        name: name.map(str::to_string),
+        entity: req.entity,
+        label_or_type: req.label_or_type.to_string(),
+        properties: req.properties.to_vec(),
+        kind: req.kind,
+        property_type: req.property_type.map(str::to_string),
+        name: req.name.map(str::to_string),
         engine_type: String::new(),
         confidence: None,
     };
-    if !is_drop && !caps.supports_constraint(&check_entry) {
+    if !req.is_drop && !caps.supports_constraint(&check_entry) {
         unsupported.push(format!(
-            "Engine '{target}' does not support {:?} constraint on '{label_or_type}({})'",
-            kind,
-            properties.join(", ")
+            "Engine '{target}' does not support {:?} constraint on '{}({})'",
+            req.kind,
+            req.label_or_type,
+            req.properties.join(", ")
         ));
         return Ok(Vec::new());
     }
-
-    let (dialect_str, ddl_dialect) = ddl_dialect_for_engine(target);
-    let mut stmts = Vec::new();
-
-    match ddl_dialect {
-        DdlDialect::Cypher => {
-            for prop in properties {
-                let kind_tag = match kind {
-                    ConstraintKind::Unique => "unique",
-                    ConstraintKind::Exists => "not_null",
-                    ConstraintKind::Key => "key",
-                    ConstraintKind::Type => "type",
-                };
-                let c_name = name.map(str::to_string).unwrap_or_else(|| match entity {
-                    EntityKind::Node => cypher_constraint_name(label_or_type, prop, kind_tag),
-                    EntityKind::Relationship => {
-                        cypher_rel_constraint_name(label_or_type, prop, kind_tag)
-                    }
-                });
-                if is_drop {
-                    stmts.push(format!("DROP CONSTRAINT {c_name} IF EXISTS"));
-                } else {
-                    let pattern = match entity {
-                        EntityKind::Node => format!("(n:{label_or_type}) REQUIRE n.{prop}"),
-                        EntityKind::Relationship => {
-                            format!("()-[r:{label_or_type}]-() REQUIRE r.{prop}")
-                        }
-                    };
-                    let clause = match kind {
-                        ConstraintKind::Unique => "IS UNIQUE".to_string(),
-                        ConstraintKind::Exists => "IS NOT NULL".to_string(),
-                        ConstraintKind::Key => match entity {
-                            EntityKind::Node => "IS NODE KEY".to_string(),
-                            EntityKind::Relationship => "IS RELATIONSHIP KEY".to_string(),
-                        },
-                        ConstraintKind::Type => {
-                            let ft = property_type
-                                .map(FieldType::parse_str)
-                                .unwrap_or(FieldType::String);
-                            format!(":: {}", field_type_to_neo4j(&ft))
-                        }
-                    };
-                    stmts.push(format!(
-                        "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR {pattern} {clause}"
-                    ));
-                }
-            }
-        }
-        DdlDialect::Memgraph => {
-            if entity == EntityKind::Relationship {
-                unsupported.push(format!(
-                    "Memgraph does not support relationship constraints on '{label_or_type}'"
-                ));
-                return Ok(Vec::new());
-            }
-            for prop in properties {
-                let verb = if is_drop { "DROP" } else { "CREATE" };
-                match kind {
-                    ConstraintKind::Unique => stmts.push(format!(
-                        "{verb} CONSTRAINT ON (n:{label_or_type}) ASSERT n.{prop} IS UNIQUE;"
-                    )),
-                    ConstraintKind::Exists => stmts.push(format!(
-                        "{verb} CONSTRAINT ON (n:{label_or_type}) ASSERT EXISTS (n.{prop});"
-                    )),
-                    ConstraintKind::Type => {
-                        let ft = property_type
-                            .map(FieldType::parse_str)
-                            .unwrap_or(FieldType::String);
-                        let mg_type = field_type_to_neo4j(&ft);
-                        stmts.push(format!(
-                            "{verb} CONSTRAINT ON (n:{label_or_type}) ASSERT n.{prop} IS TYPED {mg_type};"
-                        ));
-                    }
-                    ConstraintKind::Key => {
-                        unsupported.push(format!(
-                            "Memgraph does not support composite/key constraint on '{label_or_type}({prop})'"
-                        ));
-                    }
-                }
-            }
-        }
-        DdlDialect::FalkorDb => {
-            let mut node_or_rel = NodeSchema::new(label_or_type, vec![label_or_type.to_string()]);
-            let mut rel_schema = RelationshipSchema::new(label_or_type, label_or_type);
-            for prop in properties {
-                let mut fd = FieldDescriptor::new(prop, FieldType::String);
-                match kind {
-                    ConstraintKind::Unique => fd.unique = true,
-                    ConstraintKind::Exists => {
-                        fd.nullable = false;
-                        fd.nullable_explicit = Some(false);
-                    }
-                    ConstraintKind::Key | ConstraintKind::Type => {
-                        unsupported.push(format!(
-                            "FalkorDB does not support {:?} constraint on '{label_or_type}({prop})'",
-                            kind
-                        ));
-                        continue;
-                    }
-                }
-                match entity {
-                    EntityKind::Node => node_or_rel = node_or_rel.with_field(fd),
-                    EntityKind::Relationship => rel_schema = rel_schema.with_field(fd),
-                }
-            }
-            let generated = if is_drop {
-                match entity {
-                    EntityKind::Node => emit_node_drop_constraint_ddl_with_graph(
-                        &node_or_rel,
-                        dialect_str,
-                        false,
-                        graph_name,
-                    )?,
-                    EntityKind::Relationship => emit_rel_drop_constraint_ddl_with_graph(
-                        &rel_schema,
-                        dialect_str,
-                        false,
-                        graph_name,
-                    )?,
-                }
-            } else {
-                match entity {
-                    EntityKind::Node => emit_node_constraint_ddl_with_graph(
-                        &node_or_rel,
-                        dialect_str,
-                        false,
-                        graph_name,
-                    )?,
-                    EntityKind::Relationship => emit_rel_constraint_ddl_with_graph(
-                        &rel_schema,
-                        dialect_str,
-                        false,
-                        graph_name,
-                    )?,
-                }
-            };
-            stmts.extend(generated);
-        }
-        DdlDialect::Sql => {
-            let table = match entity {
-                EntityKind::Node => pgq_vertex_table_name(label_or_type),
-                EntityKind::Relationship => pgq_edge_table_name(label_or_type),
-            };
-            let q_table = escape_sql_ident(&table);
-            let cols_joined = properties
-                .iter()
-                .map(|p| escape_sql_ident(p))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let props_slug = properties.join("_");
-            match kind {
-                ConstraintKind::Unique => {
-                    let c_name = name
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("uq_{table}_{props_slug}"));
-                    let q_c = escape_sql_ident(&c_name);
-                    if is_drop {
-                        stmts.push(format!(
-                            "ALTER TABLE {q_table} DROP CONSTRAINT IF EXISTS {q_c};"
-                        ));
-                    } else {
-                        let columns: Vec<&str> = properties.iter().map(String::as_str).collect();
-                        stmts.push(pgq_add_unique_constraint_ddl(&table, &c_name, &columns)?);
-                    }
-                }
-                ConstraintKind::Exists => {
-                    for prop in properties {
-                        let q_col = escape_sql_ident(prop);
-                        if is_drop {
-                            stmts.push(format!(
-                                "ALTER TABLE {q_table} ALTER COLUMN {q_col} DROP NOT NULL;"
-                            ));
-                        } else {
-                            stmts.push(format!(
-                                "ALTER TABLE {q_table} ALTER COLUMN {q_col} SET NOT NULL;"
-                            ));
-                        }
-                    }
-                }
-                ConstraintKind::Key => {
-                    let c_name = name
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("{table}_pkey"));
-                    let q_c = escape_sql_ident(&c_name);
-                    if is_drop {
-                        stmts.push(format!(
-                            "ALTER TABLE {q_table} DROP CONSTRAINT IF EXISTS {q_c};"
-                        ));
-                    } else {
-                        stmts.push(format!(
-                            "ALTER TABLE {q_table} ADD CONSTRAINT {q_c} PRIMARY KEY ({cols_joined});"
-                        ));
-                    }
-                }
-                ConstraintKind::Type => {
-                    if is_drop {
-                        unsupported.push(format!(
-                            "PostgreSQL cannot drop a column TYPE constraint on '{label_or_type}({})' without specifying a target column type",
-                            properties.join(", ")
-                        ));
-                    } else {
-                        let sql_type = property_type
-                            .map(|pt| field_type_to_pgq(&FieldType::parse_str(pt)))
-                            .unwrap_or("TEXT");
-                        for prop in properties {
-                            let q_col = escape_sql_ident(prop);
-                            stmts.push(format!(
-                                "ALTER TABLE {q_table} ALTER COLUMN {q_col} TYPE {sql_type};"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        DdlDialect::DuckDb => {
-            let table = match entity {
-                EntityKind::Node => pgq_vertex_table_name(label_or_type),
-                EntityKind::Relationship => pgq_edge_table_name(label_or_type),
-            };
-            let q_table = escape_sql_ident(&table);
-            if kind == ConstraintKind::Unique {
-                let props_slug = properties.join("_");
-                let idx_name = name
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("uq_{table}_{props_slug}"));
-                let cols_joined = properties
-                    .iter()
-                    .map(|p| escape_sql_ident(p))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if is_drop {
-                    stmts.push(format!("DROP INDEX IF EXISTS {idx_name};"));
-                } else {
-                    stmts.push(format!(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS {idx_name} ON {q_table} ({cols_joined});"
-                    ));
-                }
-            } else {
-                unsupported.push(format!(
-                    "DuckDB does not support altering {kind:?} constraints after table creation"
-                ));
-            }
-        }
-        DdlDialect::Age => {
-            unsupported.push(format!(
-                "Apache AGE does not support portable constraint DDL on '{label_or_type}'"
-            ));
-        }
-    }
-
-    Ok(stmts)
+    let (_, ddl_dialect) = ddl_dialect_for_engine(target);
+    emit_single_constraint_ddl(req, ddl_dialect, graph_name, unsupported)
 }
 
-struct IndexDdlRequest<'a> {
-    entity: EntityKind,
-    labels_or_types: &'a [String],
-    properties: &'a [String],
-    index_type: &'a str,
-    name: Option<&'a str>,
-    options: Option<&'a Value>,
-    is_drop: bool,
-}
-
-fn compile_index_ddl(
-    req: &IndexDdlRequest<'_>,
+fn compile_index_step(
+    req: &SingleIndexDdlRequest<'_>,
     target: EngineTarget,
     graph_name: Option<&str>,
     unsupported: &mut Vec<String>,
 ) -> Result<Vec<String>> {
-    let IndexDdlRequest {
-        entity,
-        labels_or_types,
-        properties,
-        index_type,
-        name,
-        options,
-        is_drop,
-    } = *req;
-    let Some(owner) = labels_or_types.first() else {
+    let Some(owner) = req.labels_or_types.first() else {
         return Err(Error::MigrationError(
             "Index step requires at least one label or relationship type".to_string(),
         ));
     };
     let caps = EngineCapabilities::for_engine(target);
     let check_entry = IndexEntry {
-        entity,
-        labels_or_types: labels_or_types.to_vec(),
-        properties: properties.to_vec(),
-        index_type: index_type.to_string(),
-        name: name.map(str::to_string),
+        entity: req.entity,
+        labels_or_types: req.labels_or_types.to_vec(),
+        properties: req.properties.to_vec(),
+        index_type: req.index_type.to_string(),
+        name: req.name.map(str::to_string),
         owning_constraint: None,
-        engine_type: index_type.to_string(),
-        options: options.cloned(),
+        engine_type: req.index_type.to_string(),
+        options: req.options.cloned(),
         confidence: None,
     };
-    if !is_drop && !caps.supports_index(&check_entry) {
+    if !req.is_drop && !caps.supports_index(&check_entry) {
         unsupported.push(format!(
-            "Engine '{target}' does not support {index_type} index on '{owner}({})'",
-            properties.join(", ")
+            "Engine '{target}' does not support {} index on '{owner}({})'",
+            req.index_type,
+            req.properties.join(", ")
         ));
         return Ok(Vec::new());
     }
-
     let (dialect_str, ddl_dialect) = ddl_dialect_for_engine(target);
-    if index_type.eq_ignore_ascii_case("FULLTEXT") {
-        let idx_name = name
-            .map(str::to_string)
-            .unwrap_or_else(|| canonical_fulltext_index_name(owner, properties, ddl_dialect));
-        let analyzer = options
-            .and_then(|o| o.get("analyzer"))
-            .and_then(Value::as_str);
-        let mut ft = FullTextIndexConfig::new(idx_name, properties.to_vec());
-        if let Some(a) = analyzer {
-            ft = ft.with_analyzer(a.to_string());
-        }
-        return match entity {
-            EntityKind::Node => {
-                let node = NodeSchema::new(owner, vec![owner.clone()]).with_fulltext_index(ft);
-                if is_drop {
-                    emit_node_drop_index_ddl_with_graph(&node, dialect_str, graph_name)
-                } else {
-                    emit_node_index_ddl_with_graph(&node, dialect_str, graph_name)
-                }
-            }
-            EntityKind::Relationship => {
-                let rel = RelationshipSchema::new(owner, owner).with_fulltext_index(ft);
-                if is_drop {
-                    emit_rel_drop_index_ddl_with_graph(&rel, dialect_str, graph_name)
-                } else {
-                    emit_rel_index_ddl_with_graph(&rel, dialect_str, graph_name)
-                }
-            }
-        };
-    }
-
-    let Some(prop) = properties.first() else {
-        return Err(Error::MigrationError(
-            "Index step requires at least one property".to_string(),
-        ));
-    };
-
-    // Multi-property BTREE index support on Neo4j / PG19.
-    if properties.len() > 1 && index_type.eq_ignore_ascii_case("BTREE") {
-        match ddl_dialect {
-            DdlDialect::Cypher => {
-                let props_slug = properties.join("_");
-                let i_name = name.map(str::to_string).unwrap_or_else(|| match entity {
-                    EntityKind::Node => cypher_index_name(owner, &props_slug),
-                    EntityKind::Relationship => cypher_rel_index_name(owner, &props_slug),
-                });
-                if is_drop {
-                    return Ok(vec![format!("DROP INDEX {i_name} IF EXISTS")]);
-                }
-                let on_clause = match entity {
-                    EntityKind::Node => {
-                        let cols = properties
-                            .iter()
-                            .map(|p| format!("n.{p}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("FOR (n:{owner}) ON ({cols})")
-                    }
-                    EntityKind::Relationship => {
-                        let cols = properties
-                            .iter()
-                            .map(|p| format!("r.{p}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("FOR ()-[r:{owner}]-() ON ({cols})")
-                    }
-                };
-                return Ok(vec![format!(
-                    "CREATE INDEX {i_name} IF NOT EXISTS {on_clause}"
-                )]);
-            }
-            DdlDialect::Sql | DdlDialect::DuckDb => {
-                let table = match entity {
-                    EntityKind::Node => pgq_vertex_table_name(owner),
-                    EntityKind::Relationship => pgq_edge_table_name(owner),
-                };
-                let i_name = name
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("idx_{table}_{}", properties.join("_")));
-                if is_drop {
-                    return Ok(vec![format!("DROP INDEX IF EXISTS {i_name};")]);
-                }
-                let cols = properties
-                    .iter()
-                    .map(|p| escape_sql_ident(p))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Ok(vec![format!(
-                    "CREATE INDEX IF NOT EXISTS {i_name} ON {} ({cols});",
-                    escape_sql_ident(&table)
-                )]);
-            }
-            _ => {}
-        }
-    }
-
-    let parsed_kind =
-        crate::schema::IndexType::parse_str(index_type).unwrap_or(crate::schema::IndexType::BTree);
-    let mut fd = FieldDescriptor::new(prop, FieldType::Any).with_index_type(parsed_kind);
-    if parsed_kind == crate::schema::IndexType::Vector {
-        let dims = options
-            .and_then(|o| o.get("dimensions"))
-            .and_then(Value::as_u64)
-            .unwrap_or(1536) as usize;
-        let sim = options
-            .and_then(|o| o.get("similarity"))
-            .and_then(Value::as_str)
-            .and_then(VectorSimilarity::parse_str)
-            .unwrap_or(VectorSimilarity::Cosine);
-        fd = fd.with_vector_index(dims, sim, name.map(str::to_string));
-    } else if let Some(explicit) = name
-        && ddl_dialect == DdlDialect::Cypher
-        && !is_drop
-    {
-        let on_clause = match entity {
-            EntityKind::Node => format!("FOR (n:{owner}) ON (n.{prop})"),
-            EntityKind::Relationship => format!("FOR ()-[r:{owner}]-() ON (r.{prop})"),
-        };
-        let kw = match parsed_kind {
-            crate::schema::IndexType::Text => "TEXT INDEX",
-            crate::schema::IndexType::Point => "POINT INDEX",
-            _ => "INDEX",
-        };
-        return Ok(vec![format!(
-            "CREATE {kw} {explicit} IF NOT EXISTS {on_clause}"
-        )]);
-    } else if let Some(explicit) = name
-        && ddl_dialect == DdlDialect::Cypher
-        && is_drop
-    {
-        return Ok(vec![format!("DROP INDEX {explicit} IF EXISTS")]);
-    }
-
-    let _ = canonical_vector_index_name;
-    match entity {
-        EntityKind::Node => {
-            let node = NodeSchema::new(owner, vec![owner.clone()]).with_field(fd);
-            if is_drop {
-                emit_node_drop_index_ddl_with_graph(&node, dialect_str, graph_name)
-            } else {
-                emit_node_index_ddl_with_graph(&node, dialect_str, graph_name)
-            }
-        }
-        EntityKind::Relationship => {
-            let rel = RelationshipSchema::new(owner, owner).with_field(fd);
-            if is_drop {
-                emit_rel_drop_index_ddl_with_graph(&rel, dialect_str, graph_name)
-            } else {
-                emit_rel_index_ddl_with_graph(&rel, dialect_str, graph_name)
-            }
-        }
-    }
+    emit_single_index_ddl(req, dialect_str, ddl_dialect, graph_name)
 }
 
 fn raw_dialect_matches_target(filter: &str, target: EngineTarget) -> bool {
@@ -3960,11 +3523,11 @@ fn compile_single_step(
                     .iter()
                     .any(|(e, owner, _)| *e == EntityKind::Node && owner == label);
             if matches!(ddl_dialect, DdlDialect::Sql | DdlDialect::DuckDb) {
-                let table = pgq_vertex_table_name(label);
-                statements.push(format!(
-                    "DROP TABLE IF EXISTS {} CASCADE;",
-                    escape_sql_ident(&table)
-                ));
+                statements.push(emit_drop_table_ddl(
+                    EntityKind::Node,
+                    label,
+                    ddl_dialect == DdlDialect::DuckDb,
+                )?);
             } else {
                 let drop_c =
                     emit_or_skip_unsupported(opts.allow_unsupported, &mut unsupported, || {
@@ -4044,11 +3607,11 @@ fn compile_single_step(
                     .iter()
                     .any(|(e, owner, _)| *e == EntityKind::Relationship && owner == type_name);
             if matches!(ddl_dialect, DdlDialect::Sql | DdlDialect::DuckDb) {
-                let table = pgq_edge_table_name(type_name);
-                statements.push(format!(
-                    "DROP TABLE IF EXISTS {} CASCADE;",
-                    escape_sql_ident(&table)
-                ));
+                statements.push(emit_drop_table_ddl(
+                    EntityKind::Relationship,
+                    type_name,
+                    ddl_dialect == DdlDialect::DuckDb,
+                )?);
             } else {
                 let drop_c =
                     emit_or_skip_unsupported(opts.allow_unsupported, &mut unsupported, || {
@@ -4080,19 +3643,14 @@ fn compile_single_step(
         } => {
             let fd = spec.to_field_descriptor(property);
             if matches!(ddl_dialect, DdlDialect::Sql | DdlDialect::DuckDb) {
-                let table = match entity {
-                    EntityKind::Node => pgq_vertex_table_name(label_or_type),
-                    EntityKind::Relationship => pgq_edge_table_name(label_or_type),
-                };
-                let sql_type = field_type_to_sql_field(&fd, ddl_dialect, property)?;
-                let nullability = if !spec.nullable { " NOT NULL" } else { "" };
-                statements.push(format!(
-                    "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {sql_type}{nullability};",
-                    escape_sql_ident(&table),
-                    escape_sql_ident(property)
-                ));
+                statements.push(emit_add_column_ddl(
+                    *entity,
+                    label_or_type,
+                    &fd,
+                    ddl_dialect,
+                )?);
                 if spec.unique || spec.primary_key {
-                    let req = ConstraintDdlRequest {
+                    let req = SingleConstraintDdlRequest {
                         entity: *entity,
                         label_or_type,
                         properties: std::slice::from_ref(property),
@@ -4105,7 +3663,7 @@ fn compile_single_step(
                         name: None,
                         is_drop: false,
                     };
-                    statements.extend(compile_constraint_ddl(
+                    statements.extend(compile_constraint_step(
                         &req,
                         target,
                         graph_name,
@@ -4115,7 +3673,7 @@ fn compile_single_step(
                 if spec.indexed && !spec.unique && !spec.primary_key {
                     let idx_type = spec.index_type.as_deref().unwrap_or("BTREE");
                     let labels = [label_or_type.to_string()];
-                    let req = IndexDdlRequest {
+                    let req = SingleIndexDdlRequest {
                         entity: *entity,
                         labels_or_types: &labels,
                         properties: std::slice::from_ref(property),
@@ -4124,7 +3682,7 @@ fn compile_single_step(
                         options: None,
                         is_drop: false,
                     };
-                    statements.extend(compile_index_ddl(
+                    statements.extend(compile_index_step(
                         &req,
                         target,
                         graph_name,
@@ -4196,15 +3754,12 @@ fn compile_single_step(
             property,
         } => {
             if matches!(ddl_dialect, DdlDialect::Sql | DdlDialect::DuckDb) {
-                let table = match entity {
-                    EntityKind::Node => pgq_vertex_table_name(label_or_type),
-                    EntityKind::Relationship => pgq_edge_table_name(label_or_type),
-                };
-                statements.push(format!(
-                    "ALTER TABLE {} DROP COLUMN IF EXISTS {};",
-                    escape_sql_ident(&table),
-                    escape_sql_ident(property)
-                ));
+                statements.push(emit_drop_column_ddl(
+                    *entity,
+                    label_or_type,
+                    property,
+                    ddl_dialect == DdlDialect::DuckDb,
+                )?);
             } else {
                 let maybe_fd = match entity {
                     EntityKind::Node => before_snapshot
@@ -4290,7 +3845,7 @@ fn compile_single_step(
             property_type,
             name,
         } => {
-            let req = ConstraintDdlRequest {
+            let req = SingleConstraintDdlRequest {
                 entity: *entity,
                 label_or_type,
                 properties,
@@ -4299,7 +3854,7 @@ fn compile_single_step(
                 name: name.as_deref(),
                 is_drop: false,
             };
-            statements.extend(compile_constraint_ddl(
+            statements.extend(compile_constraint_step(
                 &req,
                 target,
                 graph_name,
@@ -4313,7 +3868,7 @@ fn compile_single_step(
             constraint_kind,
             name,
         } => {
-            let req = ConstraintDdlRequest {
+            let req = SingleConstraintDdlRequest {
                 entity: *entity,
                 label_or_type,
                 properties,
@@ -4322,7 +3877,7 @@ fn compile_single_step(
                 name: name.as_deref(),
                 is_drop: true,
             };
-            statements.extend(compile_constraint_ddl(
+            statements.extend(compile_constraint_step(
                 &req,
                 target,
                 graph_name,
@@ -4337,7 +3892,7 @@ fn compile_single_step(
             name,
             options,
         } => {
-            let req = IndexDdlRequest {
+            let req = SingleIndexDdlRequest {
                 entity: *entity,
                 labels_or_types,
                 properties,
@@ -4346,7 +3901,7 @@ fn compile_single_step(
                 options: options.as_ref(),
                 is_drop: false,
             };
-            statements.extend(compile_index_ddl(
+            statements.extend(compile_index_step(
                 &req,
                 target,
                 graph_name,
@@ -4360,7 +3915,7 @@ fn compile_single_step(
             index_type,
             name,
         } => {
-            let req = IndexDdlRequest {
+            let req = SingleIndexDdlRequest {
                 entity: *entity,
                 labels_or_types,
                 properties,
@@ -4369,7 +3924,7 @@ fn compile_single_step(
                 options: None,
                 is_drop: true,
             };
-            statements.extend(compile_index_ddl(
+            statements.extend(compile_index_step(
                 &req,
                 target,
                 graph_name,
@@ -4648,7 +4203,7 @@ fn compile_revision_with_graph(
             .as_deref()
             .is_some_and(|g| !g.trim().is_empty());
     let before = if track_graph {
-        graph_clauses(state)
+        graph_clauses(state)?
     } else {
         GraphClauses::default()
     };
@@ -4665,7 +4220,7 @@ fn compile_revision_with_graph(
     graph_states.push(RevisionGraphState {
         before,
         after: if track_graph {
-            graph_clauses(state)
+            graph_clauses(state)?
         } else {
             GraphClauses::default()
         },
@@ -4710,36 +4265,14 @@ fn recreated_graph_tables(steps: &[MigrationStep]) -> (BTreeSet<String>, BTreeSe
     (recreated_vertices, recreated_edges)
 }
 
-fn pgq_vertex_clauses(state: &SchemaState) -> BTreeMap<String, String> {
-    state
-        .nodes
-        .values()
-        .map(|node| {
-            (
-                pgq_vertex_table_name(node.primary_label()),
-                pgq_vertex_table_clause(node, false),
-            )
-        })
-        .collect()
-}
-
-fn rel_endpoint_tables(rel: &RelationshipSchema) -> BTreeSet<String> {
-    let mut endpoints = BTreeSet::new();
-    if let Some(src) = rel.source_labels.first().filter(|s| !s.is_empty()) {
-        endpoints.insert(pgq_vertex_table_name(src));
+fn graph_clauses(state: &SchemaState) -> Result<GraphClauses> {
+    let mut vertices = BTreeMap::new();
+    for node in state.nodes.values() {
+        vertices.insert(
+            pgq_vertex_table_name(node.primary_label()),
+            try_pgq_vertex_table_clause(node, false)?,
+        );
     }
-    if let Some(tgt) = rel.target_labels.first().filter(|s| !s.is_empty()) {
-        endpoints.insert(pgq_vertex_table_name(tgt));
-    }
-    endpoints
-}
-
-/// Rendered graph elements for a cumulative schema.
-///
-/// An edge element only exists when both of its endpoint vertex tables exist, so a
-/// relationship left dangling by a node drop is not part of the graph.
-fn graph_clauses(state: &SchemaState) -> GraphClauses {
-    let vertices = pgq_vertex_clauses(state);
     let vertex_tables: BTreeSet<&String> = vertices.keys().collect();
     let nodes: Vec<&NodeSchema> = state.nodes.values().collect();
     let mut edges = BTreeMap::new();
@@ -4755,11 +4288,22 @@ fn graph_clauses(state: &SchemaState) -> GraphClauses {
             edge_endpoints.insert(table, endpoints);
         }
     }
-    GraphClauses {
+    Ok(GraphClauses {
         vertices,
         edges,
         edge_endpoints,
+    })
+}
+
+fn rel_endpoint_tables(rel: &RelationshipSchema) -> BTreeSet<String> {
+    let mut endpoints = BTreeSet::new();
+    if let Some(src) = rel.source_labels.first().filter(|s| !s.is_empty()) {
+        endpoints.insert(pgq_vertex_table_name(src));
     }
+    if let Some(tgt) = rel.target_labels.first().filter(|s| !s.is_empty()) {
+        endpoints.insert(pgq_vertex_table_name(tgt));
+    }
+    endpoints
 }
 
 /// Plans property-graph synchronization across a compiled revision run.
@@ -5296,7 +4840,7 @@ fn compile_plan_with_states(
         .iter()
         .any(|rev| rev.graph_mode == Some(GraphSyncMode::InPlace));
     if has_in_place && let Some(graph) = plan.graph_name.as_deref() {
-        let repair_clauses = graph_clauses(&from_state);
+        let repair_clauses = graph_clauses(&from_state)?;
         if !repair_clauses.vertices.is_empty() {
             let vertex_clauses: Vec<String> = repair_clauses.vertices.values().cloned().collect();
             let edge_clauses: Vec<String> = repair_clauses.edges.values().cloned().collect();
@@ -5883,7 +5427,7 @@ mod tests {
         }
 
         // Cover PropertyGraphSync statements emitted for PostgresPgq (rebuild, alter, drop).
-        let clauses = graph_clauses(&base_state);
+        let clauses = graph_clauses(&base_state).unwrap();
         let v_clauses: Vec<String> = clauses.vertices.values().cloned().collect();
         let e_clauses: Vec<String> = clauses.edges.values().cloned().collect();
         let graph_sync_samples = [

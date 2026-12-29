@@ -2,7 +2,7 @@
 
 use super::{
     EntityDdlSpec, emit_node_constraint_ddl, emit_node_index_ddl, emit_rel_constraint_ddl,
-    emit_rel_index_ddl, is_pure_index_field, quote_sql_object_ident_if_needed,
+    emit_rel_index_ddl, is_pure_index_field,
 };
 use crate::error::{Error, Result};
 use crate::ident::{self, IdentKind};
@@ -12,9 +12,174 @@ use crate::schema::{
 };
 
 #[cfg(feature = "migrations")]
-pub(crate) fn escape_sql_ident(ident_str: &str) -> String {
-    ident::sql_pgq::quote_ident(ident_str)
-        .unwrap_or_else(|_| format!("\"{}\"", ident_str.replace('"', "\"\"")))
+pub(crate) fn pgq_entity_table_name(
+    entity: crate::schema_ir::EntityKind,
+    label_or_type: &str,
+) -> String {
+    match entity {
+        crate::schema_ir::EntityKind::Node => pgq_vertex_table_name(label_or_type),
+        crate::schema_ir::EntityKind::Relationship => pgq_edge_table_name(label_or_type),
+    }
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_drop_table_ddl(
+    entity: crate::schema_ir::EntityKind,
+    label_or_type: &str,
+    is_duckdb: bool,
+) -> Result<String> {
+    let table = pgq_entity_table_name(entity, label_or_type);
+    let q_table = quote_rel_ident(&table, is_duckdb)?;
+    Ok(format!("DROP TABLE IF EXISTS {q_table} CASCADE;"))
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_add_column_ddl(
+    entity: crate::schema_ir::EntityKind,
+    label_or_type: &str,
+    field: &FieldDescriptor,
+    ddl_dialect: DdlDialect,
+) -> Result<String> {
+    let is_duckdb = matches!(ddl_dialect, DdlDialect::DuckDb);
+    let table = pgq_entity_table_name(entity, label_or_type);
+    let q_table = quote_rel_ident(&table, is_duckdb)?;
+    let q_col = quote_rel_ident(&field.name, is_duckdb)?;
+    let sql_type = field_type_to_sql_field(field, ddl_dialect, &field.name)?;
+    let nullability = if !field.nullable { " NOT NULL" } else { "" };
+    Ok(format!(
+        "ALTER TABLE {q_table} ADD COLUMN IF NOT EXISTS {q_col} {sql_type}{nullability};"
+    ))
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_drop_column_ddl(
+    entity: crate::schema_ir::EntityKind,
+    label_or_type: &str,
+    property: &str,
+    is_duckdb: bool,
+) -> Result<String> {
+    let table = pgq_entity_table_name(entity, label_or_type);
+    let q_table = quote_rel_ident(&table, is_duckdb)?;
+    let q_col = quote_rel_ident(property, is_duckdb)?;
+    Ok(format!(
+        "ALTER TABLE {q_table} DROP COLUMN IF EXISTS {q_col};"
+    ))
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_sql_multi_btree_index_ddl(
+    entity: crate::schema_ir::EntityKind,
+    owner: &str,
+    properties: &[String],
+    name: Option<&str>,
+    is_duckdb: bool,
+    is_drop: bool,
+) -> Result<Vec<String>> {
+    let table = pgq_entity_table_name(entity, owner);
+    let i_name = name
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("idx_{table}_{}", properties.join("_")));
+    let q_idx = if is_duckdb {
+        ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, &i_name)?
+    } else {
+        ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, &i_name)?
+    };
+    let q_table = quote_rel_ident(&table, is_duckdb)?;
+    let cols = properties
+        .iter()
+        .map(|p| quote_rel_ident(p, is_duckdb))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    if is_drop {
+        Ok(vec![format!("DROP INDEX IF EXISTS {q_idx};")])
+    } else {
+        Ok(vec![format!(
+            "CREATE INDEX IF NOT EXISTS {q_idx} ON {q_table} ({cols});"
+        )])
+    }
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_sql_single_constraint_ddl(
+    req: &super::SingleConstraintDdlRequest<'_>,
+    unsupported: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    use crate::schema_ir::ConstraintKind;
+
+    let table = pgq_entity_table_name(req.entity, req.label_or_type);
+    let q_table = ident::sql_pgq::quote_ident(&table)?;
+    let cols_joined = req
+        .properties
+        .iter()
+        .map(|p| ident::sql_pgq::quote_ident(p))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    let props_slug = req.properties.join("_");
+    let mut stmts = Vec::new();
+    match req.kind {
+        ConstraintKind::Unique => {
+            let c_name = req
+                .name
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("uq_{table}_{props_slug}"));
+            if req.is_drop {
+                stmts.push(emit_sql_drop_constraint_stmt(&q_table, &c_name)?);
+            } else {
+                let columns: Vec<&str> = req.properties.iter().map(String::as_str).collect();
+                stmts.push(pgq_add_unique_constraint_ddl(&table, &c_name, &columns)?);
+            }
+        }
+        ConstraintKind::Exists => {
+            for prop in req.properties {
+                let q_col = ident::sql_pgq::quote_ident(prop)?;
+                if req.is_drop {
+                    stmts.push(format!(
+                        "ALTER TABLE {q_table} ALTER COLUMN {q_col} DROP NOT NULL;"
+                    ));
+                } else {
+                    stmts.push(format!(
+                        "ALTER TABLE {q_table} ALTER COLUMN {q_col} SET NOT NULL;"
+                    ));
+                }
+            }
+        }
+        ConstraintKind::Key => {
+            let c_name = req
+                .name
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{table}_pkey"));
+            if req.is_drop {
+                stmts.push(emit_sql_drop_constraint_stmt(&q_table, &c_name)?);
+            } else {
+                let q_c =
+                    ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Constraint, &c_name)?;
+                stmts.push(format!(
+                    "ALTER TABLE {q_table} ADD CONSTRAINT {q_c} PRIMARY KEY ({cols_joined});"
+                ));
+            }
+        }
+        ConstraintKind::Type => {
+            if req.is_drop {
+                unsupported.push(format!(
+                    "PostgreSQL cannot drop a column TYPE constraint on '{}({})' without specifying a target column type",
+                    req.label_or_type,
+                    req.properties.join(", ")
+                ));
+            } else {
+                let sql_type = req
+                    .property_type
+                    .map(|pt| field_type_to_pgq(&FieldType::parse_str(pt)))
+                    .unwrap_or("TEXT");
+                for prop in req.properties {
+                    let q_col = ident::sql_pgq::quote_ident(prop)?;
+                    stmts.push(format!(
+                        "ALTER TABLE {q_table} ALTER COLUMN {q_col} TYPE {sql_type};"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(stmts)
 }
 
 fn quote_rel_ident(value: &str, is_duckdb: bool) -> Result<String> {
@@ -115,7 +280,8 @@ pub(crate) fn pgq_add_unique_constraint_ddl(
     columns: &[&str],
 ) -> Result<String> {
     let q_table = ident::sql_pgq::quote_ident(table)?;
-    let q_constraint = quote_sql_object_ident_if_needed(IdentKind::Constraint, constraint, false)?;
+    let q_constraint =
+        ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Constraint, constraint)?;
     let cols = columns
         .iter()
         .map(|column| ident::sql_pgq::quote_ident(column))
@@ -510,7 +676,8 @@ pub fn emit_rel_table_ddl(
         let surrogate_col_def = match ddl_dialect {
             DdlDialect::DuckDb => {
                 let seq_name = pgq_edge_sequence_name(&rel.type_name, &surrogate_name);
-                let q_seq = quote_sql_object_ident_if_needed(IdentKind::Sequence, &seq_name, true)?;
+                let q_seq =
+                    ident::duckdb::quote_object_ident_if_needed(IdentKind::Sequence, &seq_name)?;
                 let seq_lit = ident::duckdb::quote_string_literal(&q_seq)?;
                 format!("{q_surrogate} BIGINT DEFAULT nextval({seq_lit}) PRIMARY KEY")
             }
@@ -588,7 +755,8 @@ pub fn emit_table_ddl(
                 let tgt_key = pgq_edge_destination_key(tgt_ref_col);
                 let surrogate_name = resolve_edge_surrogate_key_name(rel, &src_key, &tgt_key);
                 let seq_name = pgq_edge_sequence_name(&rel.type_name, &surrogate_name);
-                let q_seq = quote_sql_object_ident_if_needed(IdentKind::Sequence, &seq_name, true)?;
+                let q_seq =
+                    ident::duckdb::quote_object_ident_if_needed(IdentKind::Sequence, &seq_name)?;
                 statements.push(format!("CREATE SEQUENCE IF NOT EXISTS {q_seq};"));
             }
         }
@@ -703,17 +871,12 @@ pub(crate) fn try_pgq_vertex_table_clause(node: &NodeSchema, is_duckdb: bool) ->
     }
 }
 
-#[cfg(feature = "migrations")]
-pub(crate) fn pgq_vertex_table_clause(node: &NodeSchema, is_duckdb: bool) -> String {
-    try_pgq_vertex_table_clause(node, is_duckdb).unwrap_or_else(|_| {
-        let primary_label = node.primary_label();
-        let table_name = pgq_vertex_table_name(primary_label);
-        format!(
-            "    {} LABEL {}",
-            escape_sql_ident(&table_name),
-            escape_sql_ident(primary_label)
-        )
-    })
+fn emit_sql_drop_constraint_stmt(q_table: &str, constraint: &str) -> Result<String> {
+    let q_constraint =
+        ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Constraint, constraint)?;
+    Ok(format!(
+        "ALTER TABLE {q_table} DROP CONSTRAINT IF EXISTS {q_constraint};"
+    ))
 }
 
 pub(crate) fn pgq_edge_table_clause(
@@ -986,7 +1149,7 @@ pub(crate) fn emit_sql_entity_index_ddl(
                 format!("idx_{table}_{}", field.name)
             }
         });
-        let q_idx = quote_sql_object_ident_if_needed(IdentKind::Index, &idx_name, false)?;
+        let q_idx = ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, &idx_name)?;
         if is_drop {
             statements.push(format!("DROP INDEX IF EXISTS {q_idx};"));
         } else if field.index_type == Some(IndexType::Vector) {
@@ -1011,7 +1174,7 @@ pub(crate) fn emit_sql_entity_index_ddl(
         } else {
             ft.name.clone()
         };
-        let q_idx = quote_sql_object_ident_if_needed(IdentKind::Index, &idx_name, false)?;
+        let q_idx = ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, &idx_name)?;
         if is_drop {
             statements.push(format!("DROP INDEX IF EXISTS {q_idx};"));
         } else {
@@ -1048,11 +1211,7 @@ pub(crate) fn emit_sql_entity_constraint_ddl(
         if field.unique && !field.primary_key {
             let constraint = format!("uq_{table}_{}", field.name);
             if is_drop {
-                let q_constraint =
-                    quote_sql_object_ident_if_needed(IdentKind::Constraint, &constraint, false)?;
-                statements.push(format!(
-                    "ALTER TABLE {q_table} DROP CONSTRAINT IF EXISTS {q_constraint};"
-                ));
+                statements.push(emit_sql_drop_constraint_stmt(&q_table, &constraint)?);
             } else {
                 statements.push(pgq_add_unique_constraint_ddl(
                     &table,
