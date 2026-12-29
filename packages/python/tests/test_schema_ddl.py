@@ -1511,6 +1511,44 @@ def test_falkordb_bridge_constraint_polling_and_errors_unit() -> None:
     )
 
 
+def test_falkordb_unconstrained_non_plain_label_create_all_and_generate_constraint_ddl() -> None:
+    """Non-plain FalkorDB entities without constraints emit no constraint DDL and still apply indexes."""
+
+    @node(label="User-Profile")
+    class UserProfile(Node):
+        tag: Mapped[str] = Field(index=True)
+
+    @relationship(type_name="WORKS-AT", source_node=UserProfile, target_node=UserProfile)
+    class WorksAt(Relationship):
+        since: Mapped[int] = Field(index=True)
+
+    assert (
+        SchemaManager.generate_constraint_ddl(
+            UserProfile, WorksAt, dialect="falkordb", graph_name="zz_falkor_mock"
+        )
+        == []
+    )
+    assert (
+        SchemaManager.generate_drop_constraint_ddl(
+            UserProfile, WorksAt, dialect="falkordb", graph_name="zz_falkor_mock"
+        )
+        == []
+    )
+
+    falkor_mock = MockBridge(graph_name="zz_falkor_mock")
+    falkor_session = Session(bridge=falkor_mock, dialect="falkordb")
+    created = SchemaManager.create_all(falkor_session, UserProfile, WorksAt)
+    assert created == [
+        "CREATE INDEX FOR (n:`User-Profile`) ON (n.tag)",
+        "CREATE INDEX FOR ()-[r:`WORKS-AT`]-() ON (r.since)",
+    ]
+    dropped = SchemaManager.drop_all(falkor_session, UserProfile, WorksAt)
+    assert dropped == [
+        "DROP INDEX FOR (n:`User-Profile`) ON (n.tag)",
+        "DROP INDEX FOR ()-[r:`WORKS-AT`]-() ON (r.since)",
+    ]
+
+
 def test_dict_spec_routing_in_schema_manager():
     """Verify SchemaManager correctly routes schema dicts for nodes and relationships."""
     node_spec = {

@@ -2007,21 +2007,21 @@ impl SchemaRegistry {
     }
 
     /// Generates openCypher constraint and index creation statements for all registered entities.
-    pub fn generate_cypher_ddl(&self, include_type_constraints: bool) -> Vec<String> {
+    pub fn generate_cypher_ddl(&self, include_type_constraints: bool) -> Result<Vec<String>> {
         let mut statements = Vec::new();
         for node in self.node_schemas() {
             statements.extend(crate::emitters::ddl::emit_cypher_node_ddl(
                 &node,
                 include_type_constraints,
-            ));
+            )?);
         }
         for rel in self.relationship_schemas() {
             statements.extend(crate::emitters::ddl::emit_cypher_rel_ddl(
                 &rel,
                 include_type_constraints,
-            ));
+            )?);
         }
-        statements
+        Ok(statements)
     }
 
     /// Generates openCypher DDL for a single node by model name or label.
@@ -2029,14 +2029,17 @@ impl SchemaRegistry {
         &self,
         node_name: &str,
         include_type_constraints: bool,
-    ) -> Option<Vec<String>> {
-        let node = self
+    ) -> Result<Option<Vec<String>>> {
+        let Some(node) = self
             .get_node(node_name)
-            .or_else(|| self.get_node_by_label(node_name))?;
-        Some(crate::emitters::ddl::emit_cypher_node_ddl(
+            .or_else(|| self.get_node_by_label(node_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_cypher_node_ddl(
             &node,
             include_type_constraints,
-        ))
+        )?))
     }
 
     /// Generates openCypher DDL for a single relationship by model name or type.
@@ -2044,32 +2047,35 @@ impl SchemaRegistry {
         &self,
         rel_name: &str,
         include_type_constraints: bool,
-    ) -> Option<Vec<String>> {
-        let rel = self
+    ) -> Result<Option<Vec<String>>> {
+        let Some(rel) = self
             .get_relationship(rel_name)
-            .or_else(|| self.get_relationship_by_type(rel_name))?;
-        Some(crate::emitters::ddl::emit_cypher_rel_ddl(
+            .or_else(|| self.get_relationship_by_type(rel_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_cypher_rel_ddl(
             &rel,
             include_type_constraints,
-        ))
+        )?))
     }
 
     /// Generates openCypher DROP statements for all registered entities.
-    pub fn generate_cypher_drop_ddl(&self, include_type_constraints: bool) -> Vec<String> {
+    pub fn generate_cypher_drop_ddl(&self, include_type_constraints: bool) -> Result<Vec<String>> {
         let mut statements = Vec::new();
         for node in self.node_schemas() {
             statements.extend(crate::emitters::ddl::emit_cypher_drop_node_ddl(
                 &node,
                 include_type_constraints,
-            ));
+            )?);
         }
         for rel in self.relationship_schemas() {
             statements.extend(crate::emitters::ddl::emit_cypher_drop_rel_ddl(
                 &rel,
                 include_type_constraints,
-            ));
+            )?);
         }
-        statements
+        Ok(statements)
     }
 
     /// Generates openCypher DROP DDL for a single node by model name or label.
@@ -2077,14 +2083,17 @@ impl SchemaRegistry {
         &self,
         node_name: &str,
         include_type_constraints: bool,
-    ) -> Option<Vec<String>> {
-        let node = self
+    ) -> Result<Option<Vec<String>>> {
+        let Some(node) = self
             .get_node(node_name)
-            .or_else(|| self.get_node_by_label(node_name))?;
-        Some(crate::emitters::ddl::emit_cypher_drop_node_ddl(
+            .or_else(|| self.get_node_by_label(node_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_cypher_drop_node_ddl(
             &node,
             include_type_constraints,
-        ))
+        )?))
     }
 
     /// Generates openCypher DROP DDL for a single relationship by model name or type.
@@ -2092,74 +2101,93 @@ impl SchemaRegistry {
         &self,
         rel_name: &str,
         include_type_constraints: bool,
-    ) -> Option<Vec<String>> {
-        let rel = self
+    ) -> Result<Option<Vec<String>>> {
+        let Some(rel) = self
             .get_relationship(rel_name)
-            .or_else(|| self.get_relationship_by_type(rel_name))?;
-        Some(crate::emitters::ddl::emit_cypher_drop_rel_ddl(
+            .or_else(|| self.get_relationship_by_type(rel_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_cypher_drop_rel_ddl(
             &rel,
             include_type_constraints,
-        ))
+        )?))
     }
 
     /// Generates Memgraph DDL statements (constraints and indexes) for all registered entities.
-    pub fn generate_memgraph_ddl(&self) -> Vec<String> {
+    pub fn generate_memgraph_ddl(&self) -> Result<Vec<String>> {
         let mut statements = Vec::new();
         for node in self.node_schemas() {
-            statements.extend(crate::emitters::ddl::emit_memgraph_node_ddl(&node));
+            statements.extend(crate::emitters::ddl::emit_memgraph_node_ddl(&node)?);
         }
         for rel in self.relationship_schemas() {
-            statements.extend(crate::emitters::ddl::emit_memgraph_rel_ddl(&rel));
+            statements.extend(crate::emitters::ddl::emit_memgraph_rel_ddl(&rel)?);
         }
-        statements
+        Ok(statements)
     }
 
     /// Generates Memgraph DDL for a single node by model name or label.
-    pub fn generate_node_memgraph_ddl(&self, node_name: &str) -> Option<Vec<String>> {
-        let node = self
+    pub fn generate_node_memgraph_ddl(&self, node_name: &str) -> Result<Option<Vec<String>>> {
+        let Some(node) = self
             .get_node(node_name)
-            .or_else(|| self.get_node_by_label(node_name))?;
-        Some(crate::emitters::ddl::emit_memgraph_node_ddl(&node))
+            .or_else(|| self.get_node_by_label(node_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_memgraph_node_ddl(&node)?))
     }
 
     /// Generates Memgraph DDL for a single relationship by model name or type.
-    pub fn generate_rel_memgraph_ddl(&self, rel_name: &str) -> Option<Vec<String>> {
-        let rel = self
+    pub fn generate_rel_memgraph_ddl(&self, rel_name: &str) -> Result<Option<Vec<String>>> {
+        let Some(rel) = self
             .get_relationship(rel_name)
-            .or_else(|| self.get_relationship_by_type(rel_name))?;
-        Some(crate::emitters::ddl::emit_memgraph_rel_ddl(&rel))
+            .or_else(|| self.get_relationship_by_type(rel_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_memgraph_rel_ddl(&rel)?))
     }
 
     /// Generates Memgraph DROP statements for all registered entities.
-    pub fn generate_memgraph_drop_ddl(&self) -> Vec<String> {
+    pub fn generate_memgraph_drop_ddl(&self) -> Result<Vec<String>> {
         let mut statements = Vec::new();
         for node in self.node_schemas() {
-            statements.extend(crate::emitters::ddl::emit_memgraph_drop_node_ddl(&node));
+            statements.extend(crate::emitters::ddl::emit_memgraph_drop_node_ddl(&node)?);
         }
         for rel in self.relationship_schemas() {
-            statements.extend(crate::emitters::ddl::emit_memgraph_drop_rel_ddl(&rel));
+            statements.extend(crate::emitters::ddl::emit_memgraph_drop_rel_ddl(&rel)?);
         }
-        statements
+        Ok(statements)
     }
 
     /// Generates Memgraph DROP DDL for a single node by model name or label.
-    pub fn generate_node_memgraph_drop_ddl(&self, node_name: &str) -> Option<Vec<String>> {
-        let node = self
+    pub fn generate_node_memgraph_drop_ddl(&self, node_name: &str) -> Result<Option<Vec<String>>> {
+        let Some(node) = self
             .get_node(node_name)
-            .or_else(|| self.get_node_by_label(node_name))?;
-        Some(crate::emitters::ddl::emit_memgraph_drop_node_ddl(&node))
+            .or_else(|| self.get_node_by_label(node_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_memgraph_drop_node_ddl(
+            &node,
+        )?))
     }
 
     /// Generates Memgraph DROP DDL for a single relationship by model name or type.
-    pub fn generate_rel_memgraph_drop_ddl(&self, rel_name: &str) -> Option<Vec<String>> {
-        let rel = self
+    pub fn generate_rel_memgraph_drop_ddl(&self, rel_name: &str) -> Result<Option<Vec<String>>> {
+        let Some(rel) = self
             .get_relationship(rel_name)
-            .or_else(|| self.get_relationship_by_type(rel_name))?;
-        Some(crate::emitters::ddl::emit_memgraph_drop_rel_ddl(&rel))
+            .or_else(|| self.get_relationship_by_type(rel_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_memgraph_drop_rel_ddl(
+            &rel,
+        )?))
     }
 
     /// Emits an ISO GQL `CREATE GRAPH TYPE <name> AS { ... }` definition for all registered entities.
-    pub fn generate_gql_graph_type_ddl(&self, graph_type_name: &str) -> String {
+    pub fn generate_gql_graph_type_ddl(&self, graph_type_name: &str) -> Result<String> {
         let nodes = self.node_schemas();
         let rels = self.relationship_schemas();
         let node_refs: Vec<&NodeSchema> = nodes.iter().collect();
@@ -2207,7 +2235,7 @@ impl SchemaRegistry {
         &self,
         graph_type_name: &str,
         model_names: &[&str],
-    ) -> String {
+    ) -> Result<String> {
         let all_nodes = self.node_schemas();
         let all_rels = self.relationship_schemas();
         let (filtered_nodes, filtered_rels) =
@@ -2220,11 +2248,14 @@ impl SchemaRegistry {
     }
 
     /// Emits an experimental ISO GQL `ALTER CURRENT GRAPH TYPE ADD NODE TYPE` statement for a registered node.
-    pub fn generate_gql_alter_node_ddl(&self, node_name: &str) -> Option<String> {
-        let node = self
+    pub fn generate_gql_alter_node_ddl(&self, node_name: &str) -> Result<Option<String>> {
+        let Some(node) = self
             .get_node(node_name)
-            .or_else(|| self.get_node_by_label(node_name))?;
-        Some(crate::emitters::ddl::emit_gql_alter_node_ddl(&node))
+            .or_else(|| self.get_node_by_label(node_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_gql_alter_node_ddl(&node)?))
     }
 
     /// Emits an experimental ISO GQL `ALTER CURRENT GRAPH TYPE ADD RELATIONSHIP TYPE` statement for a registered relationship.
@@ -2233,24 +2264,27 @@ impl SchemaRegistry {
         rel_name: &str,
         source_label: Option<&str>,
         target_label: Option<&str>,
-    ) -> Option<String> {
-        let rel = self
+    ) -> Result<Option<String>> {
+        let Some(rel) = self
             .get_relationship(rel_name)
-            .or_else(|| self.get_relationship_by_type(rel_name))?;
-        Some(crate::emitters::ddl::emit_gql_alter_rel_ddl(
+            .or_else(|| self.get_relationship_by_type(rel_name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::emitters::ddl::emit_gql_alter_rel_ddl(
             &rel,
             source_label,
             target_label,
-        ))
+        )?))
     }
 
     /// Emits an ISO GQL `DROP GRAPH TYPE` statement.
-    pub fn generate_gql_drop_graph_type_ddl(&self, graph_type_name: &str) -> String {
+    pub fn generate_gql_drop_graph_type_ddl(&self, graph_type_name: &str) -> Result<String> {
         crate::emitters::ddl::emit_gql_drop_graph_type_ddl(graph_type_name)
     }
 
     /// Emits a Neo4j Cypher 25 `ALTER CURRENT GRAPH TYPE SET { ... }` definition for all registered entities.
-    pub fn generate_cypher25_graph_type_ddl(&self) -> String {
+    pub fn generate_cypher25_graph_type_ddl(&self) -> Result<String> {
         let nodes = self.node_schemas();
         let rels = self.relationship_schemas();
         let node_refs: Vec<&NodeSchema> = nodes.iter().collect();
@@ -2259,7 +2293,7 @@ impl SchemaRegistry {
     }
 
     /// Emits a Neo4j Cypher 25 `ALTER CURRENT GRAPH TYPE SET { ... }` definition for specified model names or labels.
-    pub fn generate_cypher25_graph_type_ddl_for(&self, model_names: &[&str]) -> String {
+    pub fn generate_cypher25_graph_type_ddl_for(&self, model_names: &[&str]) -> Result<String> {
         let all_nodes = self.node_schemas();
         let all_rels = self.relationship_schemas();
         let (filtered_nodes, filtered_rels) =
@@ -2393,7 +2427,7 @@ impl SchemaRegistry {
     }
 
     /// Emits a SQL:2023 PGQ / DuckPGQ `DROP PROPERTY GRAPH` statement.
-    pub fn generate_pgq_drop_ddl(&self, graph_name: &str) -> String {
+    pub fn generate_pgq_drop_ddl(&self, graph_name: &str) -> Result<String> {
         crate::emitters::ddl::emit_pgq_drop_property_graph_ddl(graph_name)
     }
 

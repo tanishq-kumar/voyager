@@ -1792,7 +1792,13 @@ pub(crate) fn union_output_name(
 
 /// Escapes a union output column name for a Cypher/GQL column list or `ORDER BY`.
 pub(crate) fn union_output_identifier(name: &str) -> String {
-    ddl::escape_cypher_ident(name)
+    crate::ident::cypher::quote_ident(name).unwrap_or_else(|_| {
+        if crate::ident::is_plain_identifier(name) {
+            name.to_string()
+        } else {
+            format!("`{}`", name.replace('`', "``"))
+        }
+    })
 }
 
 /// Resolves the output columns of a WITH/RETURN projection list.

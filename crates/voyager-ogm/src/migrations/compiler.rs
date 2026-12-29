@@ -4800,7 +4800,7 @@ fn apply_graph_sync(
             // any table DDL, then recreates it from the state after this revision.
             let mut before_statements = Vec::new();
             if !before_empty {
-                before_statements.push(emit_pgq_drop_property_graph_ddl(graph));
+                before_statements.push(emit_pgq_drop_property_graph_ddl(graph)?);
             }
             if after_empty {
                 attach_graph_statements(revision, before_statements, Vec::new(), target);
@@ -4862,13 +4862,13 @@ fn apply_graph_sync(
             before_statements.push(emit_pgq_alter_drop_edge_tables_ddl(
                 graph,
                 &dropped_edges.iter().cloned().collect::<Vec<_>>(),
-            ));
+            )?);
         }
         if !dropped_vertices.is_empty() {
             before_statements.push(emit_pgq_alter_drop_vertex_tables_ddl(
                 graph,
                 &dropped_vertices.iter().cloned().collect::<Vec<_>>(),
-            ));
+            )?);
         }
 
         let mut after_statements = Vec::new();
@@ -5301,7 +5301,7 @@ fn compile_plan_with_states(
             let vertex_clauses: Vec<String> = repair_clauses.vertices.values().cloned().collect();
             let edge_clauses: Vec<String> = repair_clauses.edges.values().cloned().collect();
             plan.graph_repair_ddl = vec![
-                emit_pgq_drop_property_graph_ddl(graph),
+                emit_pgq_drop_property_graph_ddl(graph)?,
                 emit_pgq_property_graph_ddl_from_clauses(graph, &vertex_clauses, &edge_clauses),
             ];
             if !validate_declarative_step(
@@ -5893,7 +5893,7 @@ mod tests {
             ),
             (
                 EngineTarget::PostgresPgq,
-                emit_pgq_drop_property_graph_ddl("g_test"),
+                emit_pgq_drop_property_graph_ddl("g_test").unwrap(),
             ),
             (
                 EngineTarget::PostgresPgq,
@@ -5905,11 +5905,11 @@ mod tests {
             ),
             (
                 EngineTarget::PostgresPgq,
-                emit_pgq_alter_drop_vertex_tables_ddl("g_test", &["Account".to_string()]),
+                emit_pgq_alter_drop_vertex_tables_ddl("g_test", &["Account".to_string()]).unwrap(),
             ),
             (
                 EngineTarget::PostgresPgq,
-                emit_pgq_alter_drop_edge_tables_ddl("g_test", &["FOLLOWS".to_string()]),
+                emit_pgq_alter_drop_edge_tables_ddl("g_test", &["FOLLOWS".to_string()]).unwrap(),
             ),
         ];
         for (engine, stmt) in graph_sync_samples {
