@@ -1095,8 +1095,10 @@ def validate_graph_name(graph_name: str, dialect: str | None = None) -> str:
     Graph names are interpolated into SQL, Cypher wrappers or text commands, so
     the whole string must match the dialect rule (no trailing newline). The
     default rule, shared by PostgreSQL SQL/PGQ and DuckPGQ, is
-    ``[A-Za-z_][A-Za-z0-9_]{0,62}``. ``age`` currently uses the same 1-63 plain
-    rule, and ``falkordb`` accepts the text-command form
+    ``[A-Za-z_][A-Za-z0-9_]{0,62}``. ``age`` accepts 3-63 ASCII characters
+    matching ``[A-Za-z_][A-Za-z0-9_.-]{2,62}`` and ending with a letter, digit,
+    or underscore (so neither a dot nor a hyphen), and
+    ``falkordb`` accepts the text-command form
     ``[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}``. Session graph keys sent as RESP
     arguments, including FalkorDB migration lock setup, are not validated by
     this helper.

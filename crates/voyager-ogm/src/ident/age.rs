@@ -4,29 +4,30 @@ use super::{IdentKind, invalid_identifier, reject_empty_or_nul, sql_pgq};
 use crate::error::Result;
 
 /// Returns `true` when `value` is a valid Apache AGE graph name.
-///
-/// The 1-63 ASCII identifier rule is the existing Apache AGE rule; the engine's
-/// 3-63 rule with dots and hyphens is applied separately.
 pub fn is_valid_graph_name(value: &str) -> bool {
     validate_graph_name(value).is_ok()
 }
 
 /// Validates an Apache AGE graph name.
+///
+/// Apache AGE accepts 3-63 ASCII bytes starting with a letter or underscore,
+/// continuing with letters, digits, underscores, dots, or hyphens, and ending
+/// with a letter, digit, or underscore.
 pub fn validate_graph_name(value: &str) -> Result<()> {
     let bytes = value.as_bytes();
-    let valid = !bytes.is_empty()
-        && bytes.len() <= 63
+    let valid = (3..=63).contains(&bytes.len())
         && (bytes[0] == b'_' || bytes[0].is_ascii_alphabetic())
-        && bytes[1..]
-            .iter()
-            .all(|byte| *byte == b'_' || byte.is_ascii_alphanumeric());
+        && bytes[1..].iter().all(|byte| {
+            *byte == b'_' || *byte == b'.' || *byte == b'-' || byte.is_ascii_alphanumeric()
+        })
+        && (bytes[bytes.len() - 1] == b'_' || bytes[bytes.len() - 1].is_ascii_alphanumeric());
     if valid {
         Ok(())
     } else {
         Err(invalid_identifier(
             IdentKind::GraphName,
             value,
-            "Apache AGE graph names must be 1-63 ASCII letters, digits, or underscores starting with a letter or underscore",
+            "Apache AGE graph names must be 3-63 ASCII letters, digits, underscores, dots, or hyphens starting with a letter or underscore and ending with a letter, digit, or underscore",
         ))
     }
 }

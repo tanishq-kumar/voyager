@@ -17,7 +17,7 @@ fn all_dialects() -> Vec<(&'static str, Dialect)> {
         (
             "age",
             Dialect::Age {
-                graph_name: "g".to_string(),
+                graph_name: "age_graph".to_string(),
             },
         ),
         ("iso_gql", Dialect::IsoGql),
@@ -36,11 +36,16 @@ fn compile_with<F: FnOnce(&mut QueryBuilder)>(
 ) -> Result<Compiled, String> {
     let mut builder = QueryBuilder::new();
     build(&mut builder);
+    let graph_name = if matches!(&dialect, Dialect::Age { .. }) {
+        "age_graph"
+    } else {
+        "g"
+    };
     let options = CompileOptions::default()
         .with_optimization_level(level)
         .with_optimization_report(true)
         .with_disabled_rules(disabled)
-        .with_graph_name("g");
+        .with_graph_name(graph_name);
     compile_with_report(builder, dialect, &options)
         .map(|(compiled, report)| (compiled.statement, compiled.parameters, report.changes))
         .map_err(|error| error.to_string())

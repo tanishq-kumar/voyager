@@ -593,7 +593,28 @@
     "layer_d|py_rs_mutations|dual|proc-024",
     "layer_d|py_rs_mutations|dual|proc-026",
     "layer_d|py_rs_mutations|dual|into-001",
-    "layer_d|py_rs_mutations|dual|into-002"
+    "layer_d|py_rs_mutations|dual|into-002",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-006",
+    "layer_a|rust_ddl_graph_name|age|id-006",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-007",
+    "layer_a|rust_ddl_graph_name|age|id-007",
+    "layer_a|rust_ddl_graph_name|falkordb|id-007",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-008",
+    "layer_a|rust_ddl_graph_name|age|id-008",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-009",
+    "layer_a|rust_ddl_graph_name|age|id-009",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-010",
+    "layer_a|rust_ddl_graph_name|age|id-010",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-022",
+    "layer_a|rust_ddl_graph_name|age|id-022",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-023",
+    "layer_a|rust_ddl_graph_name|age|id-023",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-024",
+    "layer_a|rust_ddl_graph_name|age|id-024",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-033",
+    "layer_a|rust_ddl_graph_name|age|id-033",
+    "layer_a|rust_ddl_graph_name|postgres_pgq|id-034",
+    "layer_a|rust_ddl_graph_name|age|id-034"
   ],
   "looser_keys": [
     "layer_a|rust_gov_protected|cypher_memgraph|uni-021",
@@ -867,6 +888,16 @@
     "snap-0529": "(f) Python Session and Transaction raw-string governance classifies non-read statements",
     "snap-0530": "(f) Python Session and Transaction raw-string governance classifies non-read statements",
     "snap-0531": "(f) Python Session and Transaction raw-string governance classifies non-read statements",
-    "comp-028": "(d) clause context reports concrete CREATE inside AGE cypher() body instead of generic mutation"
+    "comp-028": "(d) clause context reports concrete CREATE inside AGE cypher() body instead of generic mutation",
+    "id-006": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-007": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-008": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-009": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-010": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-022": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-023": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-024": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-033": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-034": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)"
   }
 }

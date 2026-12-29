@@ -6164,13 +6164,15 @@ fn sanitize_compile_message(message: &str) -> String {
 fn map_compile_error(error: crate::error::Error) -> SpecError {
     let code = error.code();
     let message = match code {
-        // Unsupported-feature explanations are user-facing guidance, not AST
-        // debug dumps, so never truncate them.
-        ErrorCode::UnsupportedFeature | ErrorCode::UnsupportedDialect => error.to_string(),
+        // Unsupported-feature, unsupported-dialect, and invalid-input explanations
+        // are user-facing guidance, not AST debug dumps, so never truncate them.
+        ErrorCode::UnsupportedFeature | ErrorCode::UnsupportedDialect | ErrorCode::InvalidInput => {
+            error.to_string()
+        }
         _ => sanitize_compile_message(&error.to_string()),
     };
     match code {
-        ErrorCode::UnsupportedFeature | ErrorCode::UnsupportedDialect => {
+        ErrorCode::UnsupportedFeature | ErrorCode::UnsupportedDialect | ErrorCode::InvalidInput => {
             SpecError::new(error.code(), Some(String::new()), message)
         }
         _ => make_spec_err(&SpecPath::root(), message),

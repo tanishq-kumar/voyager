@@ -1,7 +1,7 @@
 """Offline unit tests verifying Apache AGE graph_name configuration and validation.
 
 Verifies:
-- Session(dialect="age", graph_name="g2") compiles match/create/merge to cypher('g2', ...)
+- Session(dialect="age", graph_name="tenant_g2") compiles match/create/merge to cypher('tenant_g2', ...)
 - Default graph name remains "age_graph" for backwards compatibility
 - Invalid graph names (SQL injection attempts, whitespace, invalid chars, empty strings) raise ValueError
 - AsyncSession behaves identically
@@ -20,9 +20,16 @@ from voyager_ogm import (
     Query,
     Relationship,
     Session,
+    VoyagerInputValueError,
     create_bridge,
 )
 from voyager_ogm.bridges import validate_graph_name
+
+
+def _assert_invalid_input(func: object, *args: object, **kwargs: object) -> None:
+    with pytest.raises(VoyagerInputValueError) as exc_info:
+        func(*args, **kwargs)  # type: ignore[operator]
+    assert exc_info.value.code == "INVALID_INPUT"
 
 
 class User(Node):
@@ -47,6 +54,18 @@ def test_validate_graph_name() -> None:
     assert validate_graph_name("Graph_123") == "Graph_123"
     assert validate_graph_name("a" * 63) == "a" * 63
 
+    # Apache AGE accepts 3-63 characters, dots, hyphens and mixed case,
+    # ending with a letter, digit, or underscore.
+    assert validate_graph_name("zz_age-a.b", dialect="age") == "zz_age-a.b"
+    assert validate_graph_name("zz_age_Mixed", dialect="age") == "zz_age_Mixed"
+    assert validate_graph_name("zz_x.a", dialect="age") == "zz_x.a"
+    assert validate_graph_name("zz_x..a", dialect="age") == "zz_x..a"
+    assert validate_graph_name("zz_x-.a", dialect="age") == "zz_x-.a"
+    assert validate_graph_name("zz_x_", dialect="age") == "zz_x_"
+    assert validate_graph_name("zz_x0", dialect="age") == "zz_x0"
+    for short_or_trailing in ["g", "g2", "ab", "graph-", "zz_x.", "graph."]:
+        _assert_invalid_input(validate_graph_name, short_or_trailing, dialect="age")
+
     # Invalid identifiers
     invalid_cases = [
         "",
@@ -63,8 +82,7 @@ def test_validate_graph_name() -> None:
         123,  # type: ignore[arg-type]
     ]
     for invalid in invalid_cases:
-        with pytest.raises(ValueError):
-            validate_graph_name(invalid)  # type: ignore[arg-type]
+        _assert_invalid_input(validate_graph_name, invalid)  # type: ignore[arg-type]
 
 
 def test_session_age_default_graph_name() -> None:
@@ -87,35 +105,34 @@ def test_session_age_default_graph_name() -> None:
 
 
 def test_session_age_custom_graph_name() -> None:
-    """Verifies that Session(dialect='age', graph_name='g2') targets 'g2'."""
-    session = Session(dialect="age", graph_name="g2")
-    assert session.graph_name == "g2"
+    """Verifies that Session(dialect='age', graph_name='tenant_g2') targets 'tenant_g2'."""
+    session = Session(dialect="age", graph_name="tenant_g2")
+    assert session.graph_name == "tenant_g2"
 
     u = User.alias("u")
     # MATCH
     q_match = Query.match(u).where(u.name == "Alice").return_(u.name)
     res_match = session.execute(q_match)
-    assert "cypher('g2'," in res_match.statement
+    assert "cypher('tenant_g2'," in res_match.statement
     assert "cypher('age_graph'," not in res_match.statement
 
     # CREATE
     q_create = Query.create(u).return_(u.name)
     res_create = session.execute(q_create)
-    assert "cypher('g2'," in res_create.statement
+    assert "cypher('tenant_g2'," in res_create.statement
     assert "cypher('age_graph'," not in res_create.statement
 
     # MERGE
     q_merge = Query.merge(u).return_(u.name)
     res_merge = session.execute(q_merge)
-    assert "cypher('g2'," in res_merge.statement
+    assert "cypher('tenant_g2'," in res_merge.statement
     assert "cypher('age_graph'," not in res_merge.statement
 
 
 def test_session_age_invalid_graph_name_raises() -> None:
-    """Verifies that passing invalid graph names to Session raises ValueError."""
-    for invalid in ["x'); DROP", "", "a b", "123abc", "a-b"]:
-        with pytest.raises(ValueError):
-            Session(dialect="age", graph_name=invalid)
+    """Verifies that passing invalid graph names to Session raises VoyagerInputValueError."""
+    for invalid in ["x'); DROP", "", "a b", "123abc", "g2", "graph-", "zz_x."]:
+        _assert_invalid_input(Session, dialect="age", graph_name=invalid)
 
 
 @pytest.mark.asyncio
@@ -135,23 +152,26 @@ async def test_async_session_age_custom_graph_name() -> None:
     assert "cypher('analytics_graph'," in res_cust.statement
 
     # Invalid
-    with pytest.raises(ValueError):
-        AsyncSession(dialect="age", graph_name="bad-name")
+    for bad_name in ("graph-", "zz_x."):
+        _assert_invalid_input(AsyncSession, dialect="age", graph_name=bad_name)
 
 
 def test_query_compile_graph_name_validation() -> None:
-    """Verifies that Query.compile validates graph_name and raises ValueError on invalid identifiers."""
+    """Verifies that Query.compile validates graph_name and raises VoyagerInputValueError."""
     u = User.alias("u")
     q = Query.match(u).return_(u.name)
 
     compiled = q.compile(dialect="age", graph_name="custom_graph")
     assert "cypher('custom_graph'," in compiled.statement
 
-    with pytest.raises(ValueError):
-        q.compile(dialect="age", graph_name="x'); DROP TABLE users; --")
+    dotted = q.compile(dialect="age", graph_name="zz_age-a.b")
+    assert "cypher('zz_age-a.b'," in dotted.statement
 
-    with pytest.raises(ValueError):
-        q.compile(dialect="age", graph_name="invalid name")
+    dotted_simple = q.compile(dialect="age", graph_name="zz_x.a")
+    assert "cypher('zz_x.a'," in dotted_simple.statement
+
+    for bad_name in ("x'); DROP TABLE users; --", "invalid name", "g2", "zz_x."):
+        _assert_invalid_input(q.compile, dialect="age", graph_name=bad_name)
 
 
 def test_precedence_and_single_source_of_truth() -> None:
@@ -261,9 +281,8 @@ def test_session_create_indexes_targets_graph_schema() -> None:
     assert len(stmts_override) == 1
     assert 'ON "tenant_delta"."Article"' in stmts_override[0]
 
-    # Invalid graph name rejected with ValueError
-    with pytest.raises(ValueError):
-        session_default.create_indexes(Article, graph_name="invalid; DROP")
+    # Invalid graph name rejected with VoyagerInputValueError
+    _assert_invalid_input(session_default.create_indexes, Article, graph_name="invalid; DROP")
 
 
 def test_session_drop_indexes_targets_graph_schema() -> None:
@@ -283,8 +302,7 @@ def test_session_drop_indexes_targets_graph_schema() -> None:
     assert dropped_override[0] == 'DROP INDEX IF EXISTS "tenant_omega".article_ft_idx;'
 
     # Invalid graph name rejected
-    with pytest.raises(ValueError):
-        session_custom.drop_indexes(Article, graph_name="bad name")
+    _assert_invalid_input(session_custom.drop_indexes, Article, graph_name="bad name")
 
 
 def test_session_apply_schema_targets_graph_schema() -> None:
@@ -311,8 +329,11 @@ async def test_async_session_ddl_targets_graph_schema() -> None:
     assert len(stmts_apply) == 1
     assert 'ON "production_graph"."Article"' in stmts_apply[0]
 
-    with pytest.raises(ValueError):
+    with pytest.raises(VoyagerInputValueError) as create_exc:
         await session_custom.create_indexes(Article, graph_name="invalid; DROP")
+    assert create_exc.value.code == "INVALID_INPUT"
 
-    with pytest.raises(ValueError):
-        await session_custom.drop_indexes(Article, graph_name="a-b")
+    for bad_name in ("graph-", "zz_x."):
+        with pytest.raises(VoyagerInputValueError) as drop_exc:
+            await session_custom.drop_indexes(Article, graph_name=bad_name)
+        assert drop_exc.value.code == "INVALID_INPUT"

@@ -422,8 +422,8 @@ fn differential_records_intentional_lexical_fixes() {
 
     // 2. AGE topology lexes outer SQL with SQL_POSTGRES and `cypher()` body with CYPHER_AGE_BODY.
     let topo_age = GraphTopology::from_query_str_for_dialect(
-        "SELECT * FROM ag_catalog.cypher('g', $$ MATCH (a:Person)--(b:Person) RETURN a, b $$) AS (a agtype, b agtype)",
-        Dialect::age("g"),
+        "SELECT * FROM ag_catalog.cypher('age_graph', $$ MATCH (a:Person)--(b:Person) RETURN a, b $$) AS (a agtype, b agtype)",
+        Dialect::age("age_graph"),
     );
     assert_eq!(topo_age.nodes.len(), 2);
     assert_eq!(topo_age.edges.len(), 1);

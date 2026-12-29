@@ -81,7 +81,7 @@ class _MockPgConnection:
 def test_age_modulo_percent_escaped_preserving_placeholder() -> None:
     """Modulo % inside $$ ... $$ is escaped to %% while trailing , %s stays intact."""
     p = _Person.alias("p")
-    compiled = Query.match(p).return_(m=(p.age % 10)).compile("age", graph_name="g")
+    compiled = Query.match(p).return_(m=(p.age % 10)).compile("age", graph_name="age_graph")
 
     conn = _MockPgConnection(fetchone_return=(1,))
     bridge = PostgresBridge(conn)
@@ -97,7 +97,7 @@ def test_age_string_literal_percent_and_percent_s_escaped() -> None:
     conn = _MockPgConnection(fetchone_return=(1,))
     bridge = PostgresBridge(conn)
     raw = (
-        "SELECT * FROM cypher('g', "
+        "SELECT * FROM cypher('age_graph', "
         "$$ MATCH (p:_Person) WHERE p.fmt = '%s %d 100%' AND p.id = $__v0 "
         'RETURN p.age % 3 $$, %s) AS ("v" agtype)'
     )
@@ -114,7 +114,7 @@ def test_async_postgres_bridge_uses_same_age_percent_escaping() -> None:
     conn = _MockPgConnection(fetchone_return=(1,))
     async_bridge = AsyncPostgresBridge(conn)
     p = _Person.alias("p")
-    compiled = Query.match(p).return_(m=(p.age % 7)).compile("age", graph_name="g")
+    compiled = Query.match(p).return_(m=(p.age % 7)).compile("age", graph_name="age_graph")
 
     stmt, params = async_bridge.sync_bridge._format_pgq_statement(
         compiled.statement, compiled.parameters

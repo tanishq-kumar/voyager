@@ -499,12 +499,7 @@ fn validate_age_node(
 
 impl AstVisitor for AgeEmitter {
     fn visit_query(&mut self, arena: &QueryAstArena, root: NodeHandle) -> Result<CompiledQuery> {
-        if crate::ident::age::validate_graph_name(&self.graph_name).is_err() {
-            return Err(crate::error::Error::EmissionError(format!(
-                "Invalid Apache AGE graph name '{}'. Graph names must be valid identifiers (alphanumeric and underscores, starting with a letter or underscore, 1 to 63 characters).",
-                self.graph_name
-            )));
-        }
+        let graph_literal = crate::ident::age::quote_graph_name_literal(&self.graph_name)?;
         validate_age_ast(arena, root)?;
 
         let mut cypher_emitter = CypherEmitter::new()
@@ -591,9 +586,9 @@ impl AstVisitor for AgeEmitter {
         };
 
         let wrapped_statement = format!(
-            "{}SELECT * FROM cypher('{}', $$ {} $${}) {}{}",
+            "{}SELECT * FROM cypher({}, $$ {} $${}) {}{}",
             prefix,
-            self.graph_name,
+            graph_literal,
             cypher_compiled.statement,
             params_arg,
             as_clause,

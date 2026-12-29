@@ -294,7 +294,7 @@ def test_compile_query_from_spec_accepts_valid_graph_names(graph_name: str, dial
 def test_compile_query_from_spec_rejects_invalid_graph_names(graph_name: str, dialect: str) -> None:
     with pytest.raises(ValueError, match="Invalid graph name") as exc_info:
         compile_query_from_spec(_base_spec(), dialect, graph_name=graph_name)
-    assert "SQL:PGQ" in str(exc_info.value)
+    assert "1-63" in str(exc_info.value)
 
 
 # ---------------------------------------------------------------------------

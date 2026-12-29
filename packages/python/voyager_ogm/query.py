@@ -2751,7 +2751,7 @@ class Query:
         if graph_name is not None:
             from voyager_ogm.bridge import validate_graph_name
 
-            validate_graph_name(graph_name)
+            validate_graph_name(graph_name, dialect=dialect)
 
         from voyager_ogm.config import get_config
 

@@ -59,7 +59,7 @@ def test_for_psycopg_matches_bridge_for_age_modulo() -> None:
         Query.match(person)
         .where(person.age % 4 == 1)
         .return_(person.name, person.age)
-        .compile("age", graph_name="g")
+        .compile("age", graph_name="age_graph")
     )
 
     statement, params = _assert_matches_bridge(compiled, "age")
@@ -76,7 +76,7 @@ def test_for_psycopg_binds_percent_and_percent_s_values_without_rewriting() -> N
         Query.match(person)
         .where(person.name == "pct%fmt%s")
         .return_(person.name)
-        .compile("age", graph_name="g")
+        .compile("age", graph_name="age_graph")
     )
 
     statement, params = _assert_matches_bridge(compiled, "age")
@@ -94,7 +94,7 @@ def test_for_psycopg_keeps_pagination_and_modulo_together() -> None:
         .return_(person.name, person.age)
         .skip(1)
         .limit(2)
-        .compile("age", graph_name="g")
+        .compile("age", graph_name="age_graph")
     )
 
     statement, params = _assert_matches_bridge(compiled, "age")
@@ -107,7 +107,7 @@ def test_for_psycopg_keeps_pagination_and_modulo_together() -> None:
 def test_for_psycopg_without_parameters_returns_the_statement_and_none() -> None:
     """A query with no bound parameters keeps its text and returns ``None`` for psycopg."""
     person = HelperPerson.alias("p")
-    compiled = Query.match(person).return_(person.name).compile("age", graph_name="g")
+    compiled = Query.match(person).return_(person.name).compile("age", graph_name="age_graph")
 
     statement, params = _assert_matches_bridge(compiled, "age")
 
@@ -166,7 +166,7 @@ def test_for_psycopg_merges_runtime_param_in_age_where() -> None:
         Query.match(person)
         .where(person.age > param("min"))
         .return_(person.name)
-        .compile("age", graph_name="g")
+        .compile("age", graph_name="age_graph")
     )
     assert compiled.parameters == {}
 
@@ -202,7 +202,7 @@ def test_for_psycopg_merges_parameterized_age_pagination() -> None:
         .order_by(person.name)
         .skip(param("off"))
         .limit(param("lim"))
-        .compile("age", graph_name="g")
+        .compile("age", graph_name="age_graph")
     )
 
     statement, params = _assert_matches_bridge(compiled, "age", {"off": 1, "lim": 2})
@@ -237,7 +237,7 @@ def test_for_psycopg_rejects_missing_runtime_parameter(dialect: str) -> None:
         Query.match(person)
         .where(person.age > param("min"))
         .return_(person.name)
-        .compile(dialect, graph_name="g")
+        .compile(dialect, graph_name="age_graph" if dialect == "age" else "g")
     )
 
     with pytest.raises(VoyagerError) as excinfo:
@@ -341,7 +341,7 @@ def test_for_psycopg_accepts_dialect_aliases(alias: str, engine: str) -> None:
         Query.match(person)
         .where(person.age % 3 == 0)
         .return_(person.name)
-        .compile(alias, graph_name="g")
+        .compile(alias, graph_name="age_graph" if engine == "age" else "g")
     )
 
     statement, params = _assert_matches_bridge(compiled, engine)

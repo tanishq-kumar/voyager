@@ -388,7 +388,7 @@ def test_bulk_merge_plan_all_explicit_matches_origin_main_statement() -> None:
 
 def test_bulk_merge_defaulted_batches_use_session_age_graph_name() -> None:
     """Every create-only batch statement targets the session's Apache AGE graph."""
-    session = Session(dialect="age", graph_name="g2")
+    session = Session(dialect="age", graph_name="tenant_g2")
     plan = session.bulk_upsert(
         Account,
         [
@@ -402,7 +402,7 @@ def test_bulk_merge_defaulted_batches_use_session_age_graph_name() -> None:
 
     assert plan.num_batches > 1
     for batch in plan.batches:
-        assert "cypher('g2'," in batch.statement
+        assert "cypher('tenant_g2'," in batch.statement
         assert "age_graph" not in batch.statement
 
 

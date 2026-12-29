@@ -50,7 +50,8 @@ def test_fn_count_distinct_emits_distinct_aggregation_across_dialects() -> None:
     expr = fn.count_distinct(p.city)
     assert isinstance(expr, AggregationExpr)
     for dialect in ("cypher", "cypher_25", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq"):
-        compiled = Query.match(p).return_(c=expr).compile(dialect, graph_name="g")
+        graph_name = "age_graph" if dialect == "age" else "g"
+        compiled = Query.match(p).return_(c=expr).compile(dialect, graph_name=graph_name)
         assert "COUNT(DISTINCT " in compiled.statement, f"{dialect}: {compiled.statement}"
         assert "count_distinct(" not in compiled.statement, f"{dialect}: {compiled.statement}"
 
@@ -72,7 +73,10 @@ def test_fn_count_distinct_supports_expressions_and_mapped_fields() -> None:
 def test_age_not_in_empty_list_inlines_empty_list() -> None:
     p = Person.alias("p")
     compiled = (
-        Query.match(p).where(p.name.not_in([])).return_(p.name).compile("age", graph_name="g")
+        Query.match(p)
+        .where(p.name.not_in([]))
+        .return_(p.name)
+        .compile("age", graph_name="age_graph")
     )
     assert "NOT (p.name IN [])" in compiled.statement, compiled.statement
     assert compiled.parameters == {}
@@ -84,7 +88,7 @@ def test_age_set_merge_inlines_map_entries() -> None:
         Query.match(w)
         .set_merge(w, {"city": "Berlin", "age": 31})
         .return_(w.name)
-        .compile("age", graph_name="g")
+        .compile("age", graph_name="age_graph")
     )
     assert "SET w += {`city`: $__v0, `age`: $__v1}" in compiled.statement, compiled.statement
     assert compiled.parameters == {"__v0": "Berlin", "__v1": 31}
@@ -92,7 +96,7 @@ def test_age_set_merge_inlines_map_entries() -> None:
 
 def test_age_set_merge_empty_and_parameter_behaviour() -> None:
     w = Person.alias("w")
-    empty = Query.match(w).set_merge(w, {}).return_(w.name).compile("age", graph_name="g")
+    empty = Query.match(w).set_merge(w, {}).return_(w.name).compile("age", graph_name="age_graph")
     assert "SET w += {}" in empty.statement, empty.statement
 
     spec_param = {
@@ -102,7 +106,7 @@ def test_age_set_merge_empty_and_parameter_behaviour() -> None:
         "projections": [["field", "w", "name", None]],
     }
     with pytest.raises(VoyagerError) as exc_info:
-        compile_query_from_spec(spec_param, "age", graph_name="g")
+        compile_query_from_spec(spec_param, "age", graph_name="age_graph")
     assert exc_info.value.code == "UNSUPPORTED_FEATURE"
 
 

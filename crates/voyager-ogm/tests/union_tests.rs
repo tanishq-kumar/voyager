@@ -72,10 +72,10 @@ fn union_emits_each_cypher_dialect() {
 
 #[test]
 fn union_emits_apache_age_as_one_wrapped_cypher_call() {
-    let expected = "SELECT * FROM cypher('g', $$ MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name AS name UNION ALL MATCH (p:Employee) WHERE p.age > $__v1 RETURN p.name AS name $$, %s) AS (\"name\" agtype)";
+    let expected = "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name AS name UNION ALL MATCH (p:Employee) WHERE p.age > $__v1 RETURN p.name AS name $$, %s) AS (\"name\" agtype)";
     let compiled = compile(
         combined(true),
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         &CompileOptions::default(),
     )
     .expect("AGE union should compile");
@@ -133,13 +133,13 @@ fn whole_union_pagination_uses_cypher_25_next_return() {
 fn whole_union_pagination_is_outer_sql_on_age_and_pgq() {
     let age = compile(
         ordered_union(),
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         &CompileOptions::default(),
     )
     .expect("AGE outer pagination should compile");
     assert_eq!(
         age.statement,
-        "SELECT * FROM cypher('g', $$ MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name AS name UNION MATCH (p:Employee) WHERE p.age > $__v1 RETURN p.name AS name $$, %s) AS (\"name\" agtype) ORDER BY \"name\" ASC LIMIT 2"
+        "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name AS name UNION MATCH (p:Employee) WHERE p.age > $__v1 RETURN p.name AS name $$, %s) AS (\"name\" agtype) ORDER BY \"name\" ASC LIMIT 2"
     );
 
     for dialect in [Dialect::SqlPgq, Dialect::DuckPgq] {
@@ -469,7 +469,7 @@ fn age_rejects_parameterised_whole_union_pagination() {
         } else {
             query.skip_param("n");
         }
-        let error = compile(query, Dialect::age("g"), &CompileOptions::default())
+        let error = compile(query, Dialect::age("age_graph"), &CompileOptions::default())
             .expect_err("AGE cannot bind a Cypher parameter in outer SQL pagination");
         match error {
             Error::UnsupportedFeature { dialect, feature } => {
@@ -595,7 +595,7 @@ fn age_rejects_a_hand_built_property_union_order_by() {
     }
     let error = compile(
         (&arena, root),
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         &CompileOptions::default(),
     )
     .expect_err("AGE cannot lower a property whole-union ORDER BY");

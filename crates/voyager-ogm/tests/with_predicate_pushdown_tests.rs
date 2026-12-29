@@ -1636,16 +1636,17 @@ fn golden_output_for_all_seven_dialects() {
         ("cypher", Dialect::Cypher),
         ("cypher_25", Dialect::Cypher25),
         ("falkordb", Dialect::FalkorDb),
-        ("age", Dialect::age("g")),
+        ("age", Dialect::age("age_graph")),
         ("iso_gql", Dialect::IsoGql),
         ("sql_pgq", Dialect::SqlPgq),
         ("duck_pgq", Dialect::DuckPgq),
     ];
     let cypher_golden = "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE b.age > $__v0 WITH a, b RETURN a.name AS a_name, b.name AS b_name";
-    let age_golden = "SELECT * FROM cypher('g', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE b.age > $__v0 WITH a, b RETURN a.name AS a_name, b.name AS b_name $$, %s) AS (\"a_name\" agtype, \"b_name\" agtype)";
+    let age_golden = "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE b.age > $__v0 WITH a, b RETURN a.name AS a_name, b.name AS b_name $$, %s) AS (\"a_name\" agtype, \"b_name\" agtype)";
     let with_unsupported = "Dialect 'sql_pgq' does not support feature: WITH clauses - SQL:PGQ GRAPH_TABLE operator does not support Cypher-style intermediate WITH projection pipelines";
     for (name, dialect) in dialects {
-        let options = CompileOptions::default().with_graph_name("g");
+        let graph_name = if name == "age" { "age_graph" } else { "g" };
+        let options = CompileOptions::default().with_graph_name(graph_name);
         let on = compile_with_rules(build_join_with_where, dialect.clone(), &options);
         let off = compile_with_rules(build_join_with_where, dialect.clone(), &without_rule());
         match name {
@@ -1664,7 +1665,7 @@ fn golden_output_for_all_seven_dialects() {
                 assert_eq!(
                     off.as_deref(),
                     Ok(
-                        "SELECT * FROM cypher('g', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WITH a, b WHERE b.age > $__v0 RETURN a.name AS a_name, b.name AS b_name $$, %s) AS (\"a_name\" agtype, \"b_name\" agtype)"
+                        "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WITH a, b WHERE b.age > $__v0 RETURN a.name AS a_name, b.name AS b_name $$, %s) AS (\"a_name\" agtype, \"b_name\" agtype)"
                     ),
                     "{name} off"
                 );
