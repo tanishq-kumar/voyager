@@ -412,7 +412,9 @@ def test_create_bridge_dialect_conflicts_fail_before_io(
             raise AssertionError("cursor() must not be called")
 
         def __getattr__(self, name: str) -> object:
-            raise AssertionError(f"connection attribute {name!r} was accessed")
+            # AttributeError keeps runtime protocol checks (hasattr probes on
+            # Python 3.11) working; any real use still surfaces as a non-input error.
+            raise AttributeError(f"connection attribute {name!r} was accessed")
 
     _assert_invalid_input(
         "expected 'age' or 'sql_pgq'",
