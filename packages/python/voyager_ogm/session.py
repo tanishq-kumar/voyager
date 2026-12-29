@@ -40,6 +40,15 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
+from voyager_ogm.bridges import (
+    _AGE_DIALECT_ALIASES,
+    _BOLT_DIALECT_ALIASES,
+    _PG_URI_SCHEMES,
+    _RELATE_DIALECT_ALIASES,
+    _SQL_PGQ_DIALECT_ALIASES,
+    _bridge_dialects_conflict,
+    _is_postgres_conn,
+)
 from voyager_ogm.bridges._governance import (
     enforce_compiled_session_policy,
     enforce_statement_policy,
@@ -1432,18 +1441,47 @@ class _SessionBase:
                         is_async=is_async,
                         graph_name=graph_name,
                         read_only=self._read_only,
+                        dialect=self._bridge_dialect_for_create(bridge),
                     )
         elif self._requested_backend == "native":
             raise ValueError(
                 f"Native backend requires a valid URI string, got: {type(bridge).__name__}"
             )
         elif bridge is None:
-            self._bridge = (
-                AsyncMockBridge(graph_name=graph_name)
-                if is_async
-                else MockBridge(graph_name=graph_name)
-            )
+            if is_async:
+                async_mock_bridge = AsyncMockBridge()
+                if graph_name is not None:
+                    async_mock_bridge.sync_mock.graph_name = graph_name
+                self._bridge = async_mock_bridge
+            else:
+                mock_bridge = MockBridge()
+                if graph_name is not None:
+                    mock_bridge.graph_name = graph_name
+                self._bridge = mock_bridge
         else:
+            if isinstance(bridge, (DatabaseBridge, AsyncDatabaseBridge)) and (
+                self._dialect_explicit and graph_name is not None
+            ):
+                validate_graph_name(graph_name, dialect=self._dialect)
+                bridge_dialect = getattr(bridge, "dialect", None)
+                if (
+                    isinstance(bridge_dialect, str)
+                    and bridge_dialect.strip()
+                    and _bridge_dialects_conflict(bridge_dialect, self._dialect)
+                ):
+                    try:
+                        validate_graph_name(graph_name, dialect=bridge_dialect)
+                    except VoyagerInputValueError as exc:
+                        raise VoyagerInputValueError(
+                            f"Graph name {graph_name!r} is invalid for existing bridge dialect "
+                            f"{bridge_dialect!r} (session dialect {self._dialect!r}): {exc}",
+                            code="INVALID_INPUT",
+                            context={
+                                "dialect": self._dialect,
+                                "bridge_dialect": bridge_dialect,
+                                "graph_name": graph_name,
+                            },
+                        ) from exc
             wrap_remote = isinstance(bridge, str) and self._uri_scheme not in _EMBEDDED_URI_SCHEMES
             self._bridge = self._create_wrapped_bridge(
                 bridge,
@@ -1452,6 +1490,7 @@ class _SessionBase:
                 graph_name=graph_name,
                 wrap_errors=wrap_remote,
                 read_only=self._read_only,
+                dialect=self._bridge_dialect_for_create(bridge),
             )
 
         if self._read_only and self._bridge is not None:
@@ -1878,6 +1917,54 @@ class _SessionBase:
             redact_dsn=True,
         )
 
+    def _bridge_dialect_for_create(self, bridge: Any) -> str | None:
+        """Selects the dialect argument forwarded to ``create_bridge`` for ``bridge``.
+
+        Explicit ``Session(..., dialect=...)`` overrides are forwarded only when
+        meaningful for the bridge target: AGE or SQL/PGQ aliases for
+        ``postgresql://``-family URIs and raw ``psycopg`` connections (other
+        query dialects such as ``"cypher"`` forward ``None`` so
+        ``PostgresBridge`` resolves its own dialect), Bolt/Relate aliases for
+        existing Bolt/Relate bridges without a fixed ``.dialect`` attribute, and
+        non-empty string dialects for ``mock://`` URIs, ``MockBridge`` /
+        ``AsyncMockBridge``, and custom bridges without a fixed ``dialect``
+        attribute. Existing bridges with a fixed ``dialect``, fixed-scheme
+        URIs, and other raw connections keep their own bridge dialect.
+        """
+        if not self._dialect_explicit:
+            return None
+        dialect = self._dialect
+        if not isinstance(dialect, str):
+            return None
+        norm_dialect = dialect.strip().lower()
+        if not norm_dialect:
+            return None
+        if bridge is None or isinstance(bridge, (MockBridge, AsyncMockBridge)):
+            return dialect
+        if isinstance(bridge, (DatabaseBridge, AsyncDatabaseBridge)):
+            bridge_dialect = getattr(bridge, "dialect", None)
+            if isinstance(bridge_dialect, str) and bridge_dialect.strip():
+                return None
+            if isinstance(bridge, (Neo4jBoltBridge, AsyncNeo4jBoltBridge)):
+                return dialect if norm_dialect in _BOLT_DIALECT_ALIASES else None
+            if isinstance(bridge, (RelateBridge, AsyncRelateBridge)):
+                return dialect if norm_dialect in _RELATE_DIALECT_ALIASES else None
+            return dialect
+        if isinstance(bridge, str):
+            scheme = _uri_scheme(bridge)
+            if scheme == "mock":
+                return dialect
+            if scheme in _PG_URI_SCHEMES:
+                if norm_dialect in (_AGE_DIALECT_ALIASES | _SQL_PGQ_DIALECT_ALIASES):
+                    return dialect
+                return None
+            return None
+        if _is_postgres_conn(bridge):
+            if norm_dialect in (_AGE_DIALECT_ALIASES | _SQL_PGQ_DIALECT_ALIASES):
+                return dialect
+            return None
+        return None
+
     def _create_wrapped_bridge(
         self,
         bridge: Any,
@@ -1887,6 +1974,7 @@ class _SessionBase:
         graph_name: str | None = None,
         wrap_errors: bool = True,
         read_only: bool = False,
+        dialect: str | None = None,
     ) -> Any:
         """Creates a bridge and raises any wrapped constructor error outside ``except``."""
         wrapped_err: VoyagerError | None = None
@@ -1897,6 +1985,7 @@ class _SessionBase:
                 fallback=fallback,
                 graph_name=graph_name,
                 read_only=read_only,
+                dialect=dialect,
             )
         except Exception as bridge_exc:
             if not wrap_errors:

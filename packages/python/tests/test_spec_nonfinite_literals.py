@@ -36,7 +36,7 @@ def test_non_finite_floats_compile_to_engine_floats(value: float, token: str) ->
     assert cypher["statement"].strip() == f"RETURN {_cypher_expression(value)} AS v"
     assert cypher["parameters"] == {}
 
-    age = compile_query_from_spec(_projection(value), "age", graph_name="g")
+    age = compile_query_from_spec(_projection(value), "age", graph_name="age_graph")
     assert f"toFloat('{token}')" in age["statement"]
     assert age["parameters"] == {}
 

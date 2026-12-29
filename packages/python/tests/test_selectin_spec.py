@@ -40,6 +40,10 @@ PG19_PORT = 5456
 PREFIX = "zz_impl294_"
 
 
+def _graph_name(dialect: str) -> str:
+    return "age_graph" if dialect in ("age", "apache_age", "postgres_age") else "g"
+
+
 def _reachable(port: int) -> bool:
     try:
         with socket.create_connection((HOST, port), timeout=1.5):
@@ -131,9 +135,9 @@ def test_pyo3_selectin_compiles_all_dialects_and_directions() -> None:
             "id(rel) AS __voyager_rel_eid"
         )
 
-        age = nb.compile(dialect="age", graph_name="g")
+        age = nb.compile(dialect="age", graph_name="age_graph")
         assert age["statement"] == (
-            f"SELECT * FROM cypher('g', $$ MATCH (src:Person){cypher_edge}(dst:Person) "
+            f"SELECT * FROM cypher('age_graph', $$ MATCH (src:Person){cypher_edge}(dst:Person) "
             "WHERE src.id IN $keys "
             "RETURN src.id AS __voyager_src_key, dst.id AS id, dst.name AS name, "
             "dst.age AS age, rel.since AS __voyager_rel_since, "
@@ -228,7 +232,7 @@ def test_pyo3_selectin_multilabel_and_validation_errors() -> None:
     assert "(dst:Person&Employee)" in nb_multi.compile(dialect="iso_gql")["statement"]
     for dialect in ("age", "sql_pgq", "duck_pgq"):
         with pytest.raises(VoyagerError) as exc_info:
-            nb_multi.compile(dialect=dialect, graph_name="g")
+            nb_multi.compile(dialect=dialect, graph_name=_graph_name(dialect))
         assert exc_info.value.code == "UNSUPPORTED_FEATURE"
 
     # Missing required key -> INVALID_SPEC
@@ -298,14 +302,14 @@ def test_pyo3_selectin_does_not_intercept_user_function_calls() -> None:
             )
         )
         for dialect in all_dialects:
-            compiled = q_fluent.compile(dialect=dialect, graph_name="g")
+            compiled = q_fluent.compile(dialect=dialect, graph_name=_graph_name(dialect))
             assert compiled.statement.count(fn_name) == 2
             assert [c.name for c in compiled.columns] == ["id", "c1", "c2"]
 
         # Sole projection in RETURN must not be dropped or raise EmissionError
         q_sole = Query().match(p).return_(fn.call(fn_name, p).as_("only_col"))
         for dialect in all_dialects:
-            compiled = q_sole.compile(dialect=dialect, graph_name="g")
+            compiled = q_sole.compile(dialect=dialect, graph_name=_graph_name(dialect))
             assert fn_name in compiled.statement
             assert [c.name for c in compiled.columns] == ["only_col"]
 
@@ -316,7 +320,7 @@ def test_pyo3_selectin_does_not_intercept_user_function_calls() -> None:
         nb.return_()
         nb.select_expr(AstExpr.function(fn_name, [AstExpr.ident("p")]), "ast_col")
         for dialect in all_dialects:
-            compiled = nb.compile(dialect=dialect, graph_name="g")
+            compiled = nb.compile(dialect=dialect, graph_name=_graph_name(dialect))
             assert fn_name in compiled["statement"]
             assert [c["name"] for c in compiled["columns"]] == ["ast_col"]
 
@@ -327,7 +331,9 @@ def test_pyo3_selectin_does_not_intercept_user_function_calls() -> None:
             "projections": [["expr", ["fn", fn_name, [["ident", "p"]]], "spec_col"]],
         }
         for dialect in all_dialects:
-            compiled = compile_query_from_spec(spec, dialect=dialect, graph_name="g")
+            compiled = compile_query_from_spec(
+                spec, dialect=dialect, graph_name=_graph_name(dialect)
+            )
             assert fn_name in compiled["statement"]
             assert [c["name"] for c in compiled["columns"]] == ["spec_col"]
 
@@ -339,7 +345,7 @@ def test_pyo3_selectin_does_not_intercept_user_function_calls() -> None:
         .return_(p.id.as_("id"))
     )
     for dialect in all_dialects:
-        compiled = q_where.compile(dialect=dialect, graph_name="g")
+        compiled = q_where.compile(dialect=dialect, graph_name=_graph_name(dialect))
         assert "__voyager_selectin_element_id" in compiled.statement
 
 
@@ -349,13 +355,13 @@ def test_pyo3_selectin_rejects_omitted_metadata_in_order_by_and_union() -> None:
     nb.order_by_expr(AstExpr.ident("__voyager_dst_eid"), True)
 
     for dialect in ("cypher", "cypher_25", "falkordb", "age"):
-        compiled = nb.compile(dialect=dialect, graph_name="g")
+        compiled = nb.compile(dialect=dialect, graph_name=_graph_name(dialect))
         assert "ORDER BY" in compiled["statement"]
         assert "__voyager_dst_eid" in compiled["statement"]
 
     for dialect in ("iso_gql", "sql_pgq", "duck_pgq"):
         with pytest.raises(VoyagerError) as exc_info:
-            nb.compile(dialect=dialect, graph_name="g")
+            nb.compile(dialect=dialect, graph_name=_graph_name(dialect))
         assert exc_info.value.code == "INVALID_CLAUSE"
 
     nb_left = NativeQueryBuilder()
@@ -366,7 +372,7 @@ def test_pyo3_selectin_rejects_omitted_metadata_in_order_by_and_union() -> None:
     nb_left.order_by_expr(AstExpr.ident("__voyager_dst_eid"), True)
     for dialect in ("iso_gql", "sql_pgq", "duck_pgq"):
         with pytest.raises(VoyagerError) as union_exc:
-            nb_left.compile(dialect=dialect, graph_name="g")
+            nb_left.compile(dialect=dialect, graph_name=_graph_name(dialect))
         assert union_exc.value.code == "INVALID_CLAUSE"
 
     nb_ok_left = NativeQueryBuilder()
@@ -376,7 +382,7 @@ def test_pyo3_selectin_rejects_omitted_metadata_in_order_by_and_union() -> None:
     nb_ok_left.union_all(nb_ok_right)
     nb_ok_left.order_by_expr(AstExpr.ident("id"), True)
     for dialect in ("iso_gql", "sql_pgq", "duck_pgq"):
-        compiled = nb_ok_left.compile(dialect=dialect, graph_name="g")
+        compiled = nb_ok_left.compile(dialect=dialect, graph_name=_graph_name(dialect))
         assert "__voyager_dst_eid" not in compiled["statement"]
         assert [c["name"] for c in compiled["columns"]] == [
             "__voyager_src_key",
@@ -408,7 +414,7 @@ def test_pyo3_selectin_multilabel_source_and_empty_labels() -> None:
     assert "(src:Person&Employee)" in nb_multi_src.compile(dialect="iso_gql")["statement"]
     for dialect in ("age", "sql_pgq", "duck_pgq"):
         with pytest.raises(VoyagerError) as exc_info:
-            nb_multi_src.compile(dialect=dialect, graph_name="g")
+            nb_multi_src.compile(dialect=dialect, graph_name=_graph_name(dialect))
         assert exc_info.value.code == "UNSUPPORTED_FEATURE"
 
     nb_empty = NativeQueryBuilder()
@@ -430,7 +436,7 @@ def test_pyo3_selectin_multilabel_source_and_empty_labels() -> None:
     for dialect in ("cypher", "cypher_25", "falkordb", "iso_gql", "age"):
         assert (
             "(src)-[rel:KNOWS]->(dst)"
-            in nb_empty.compile(dialect=dialect, graph_name="g")["statement"]
+            in nb_empty.compile(dialect=dialect, graph_name=_graph_name(dialect))["statement"]
         )
     for dialect in ("sql_pgq", "duck_pgq"):
         assert (
@@ -503,9 +509,9 @@ def test_pyo3_selectin_spec_export_refusal_and_clean_roundtrip() -> None:
         "sql_pgq",
         "duck_pgq",
     ):
-        direct = nb_clean.compile(dialect=dialect, graph_name="g", optimize=False)
+        direct = nb_clean.compile(dialect=dialect, graph_name=_graph_name(dialect), optimize=False)
         from_spec = compile_query_from_spec(
-            exported, dialect=dialect, graph_name="g", optimize=False
+            exported, dialect=dialect, graph_name=_graph_name(dialect), optimize=False
         )
         assert from_spec["statement"] == direct["statement"]
         assert from_spec["parameters"] == direct["parameters"]
@@ -550,10 +556,10 @@ def test_pyo3_selectin_mixed_union_and_call_subquery_parity() -> None:
             for dialect in ("cypher", "cypher_25", "falkordb", "age"):
                 if with_meta_order and dialect in ("cypher", "falkordb"):
                     with pytest.raises(VoyagerError) as unsup_union_exc:
-                        nb_union.compile(dialect=dialect, graph_name="g")
+                        nb_union.compile(dialect=dialect, graph_name=_graph_name(dialect))
                     assert unsup_union_exc.value.code == "UNSUPPORTED_FEATURE"
                     continue
-                compiled = nb_union.compile(dialect=dialect, graph_name="g")
+                compiled = nb_union.compile(dialect=dialect, graph_name=_graph_name(dialect))
                 assert [c["name"] for c in compiled["columns"]][-3:] == [
                     "__voyager_dst_eid",
                     "__voyager_dst_labels",
@@ -562,7 +568,7 @@ def test_pyo3_selectin_mixed_union_and_call_subquery_parity() -> None:
 
             for dialect in ("iso_gql", "sql_pgq", "duck_pgq"):
                 with pytest.raises(VoyagerError) as exc_info:
-                    nb_union.compile(dialect=dialect, graph_name="g")
+                    nb_union.compile(dialect=dialect, graph_name=_graph_name(dialect))
                 assert exc_info.value.code == "INVALID_CLAUSE"
 
     # CALL { selectin } RETURN metadata alias vs scalar alias across all 7 dialects.
@@ -579,13 +585,13 @@ def test_pyo3_selectin_mixed_union_and_call_subquery_parity() -> None:
             nb_outer.select_expr(AstExpr.ident("__voyager_dst_eid"), None)
 
         for dialect in ("cypher", "cypher_25", "falkordb"):
-            compiled = nb_outer.compile(dialect=dialect, graph_name="g")
+            compiled = nb_outer.compile(dialect=dialect, graph_name=_graph_name(dialect))
             if select_meta:
                 assert "__voyager_dst_eid" in compiled["statement"]
 
         for dialect in ("age", "sql_pgq", "duck_pgq"):
             with pytest.raises(VoyagerError) as unsup_exc:
-                nb_outer.compile(dialect=dialect, graph_name="g")
+                nb_outer.compile(dialect=dialect, graph_name=_graph_name(dialect))
             assert unsup_exc.value.code == "UNSUPPORTED_FEATURE"
 
         if select_meta:

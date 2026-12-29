@@ -143,6 +143,269 @@ def _is_relate_conn(obj: Any) -> bool:
     return False
 
 
+_AGE_DIALECT_ALIASES = frozenset({"age", "apache_age", "postgres_age"})
+_SQL_PGQ_DIALECT_ALIASES = frozenset(
+    {
+        "sql_pgq",
+        "postgres_pgq",
+        "postgres",
+        "postgresql",
+        "postgres19",
+        "postgresql19",
+        "pg19",
+        "pgq",
+        "sql",
+    }
+)
+_DUCK_PGQ_DIALECT_ALIASES = frozenset({"duck_pgq", "duckpgq", "duckdb"})
+_FALKORDB_DIALECT_ALIASES = frozenset(
+    {
+        "falkordb",
+        "falkor",
+        "falkordbs",
+        "redis",
+        "rediss",
+        "valkey",
+        "valkeys",
+        "cypher_falkordb",
+    }
+)
+_NEO4J_ONLY_DIALECT_ALIASES = frozenset(
+    {"neo4j", "neo4j_community", "neo4j_enterprise", "cypher_neo4j"}
+)
+_MEMGRAPH_ONLY_DIALECT_ALIASES = frozenset({"memgraph", "cypher_memgraph"})
+_GENERIC_CYPHER_DIALECT_ALIASES = frozenset({"cypher", "cypher_25", "opencypher"})
+_NEO4J_DIALECT_ALIASES = _GENERIC_CYPHER_DIALECT_ALIASES | _NEO4J_ONLY_DIALECT_ALIASES
+_MEMGRAPH_DIALECT_ALIASES = _GENERIC_CYPHER_DIALECT_ALIASES | _MEMGRAPH_ONLY_DIALECT_ALIASES
+_BOLT_DIALECT_ALIASES = (
+    _NEO4J_DIALECT_ALIASES
+    | _MEMGRAPH_DIALECT_ALIASES
+    | frozenset({"falkordb", "falkor", "cypher_falkordb"})
+)
+_RELATE_DIALECT_ALIASES = _GENERIC_CYPHER_DIALECT_ALIASES | frozenset({"relate", "cypher_relate"})
+
+_PG_URI_SCHEMES = frozenset(
+    {
+        "postgresql",
+        "postgres",
+        "postgresql+s",
+        "postgres+s",
+        "postgresql+ssc",
+        "postgres+ssc",
+    }
+)
+_AGE_URI_SCHEMES = frozenset({"age", "age+s", "age+ssc"})
+_FALKORDB_URI_SCHEMES = frozenset(
+    {"falkordb", "falkordbs", "falkor", "redis", "rediss", "valkey", "valkeys"}
+)
+_NEO4J_URI_SCHEMES = frozenset({"neo4j", "neo4j+s", "neo4j+ssc"})
+_MEMGRAPH_URI_SCHEMES = frozenset({"memgraph", "memgraph+s", "memgraph+ssc"})
+_BOLT_URI_SCHEMES = frozenset({"bolt", "bolt+s", "bolt+ssc"})
+_RELATE_URI_SCHEMES = frozenset({"relate", "relatedb"})
+
+
+def _normalize_bridge_dialect_arg(dialect: Any) -> str:
+    """Validates and normalizes an explicit ``dialect`` argument for ``create_bridge``."""
+    if not isinstance(dialect, str):
+        raise VoyagerInputValueError(
+            f"Invalid graph dialect: expected a string, got {type(dialect).__name__}",
+            code="INVALID_INPUT",
+        )
+    normalized = dialect.strip().lower()
+    if not normalized:
+        raise VoyagerInputValueError(
+            "Invalid dialect: expected a non-empty dialect string",
+            code="INVALID_INPUT",
+        )
+    return normalized
+
+
+def _canonical_bridge_dialect(dialect: str) -> str:
+    """Maps dialect aliases onto canonical family names for conflict checks."""
+    norm = dialect.strip().lower()
+    if norm in _AGE_DIALECT_ALIASES:
+        return "age"
+    if norm in _SQL_PGQ_DIALECT_ALIASES:
+        return "sql_pgq"
+    if norm in _DUCK_PGQ_DIALECT_ALIASES:
+        return "duck_pgq"
+    if norm in _FALKORDB_DIALECT_ALIASES:
+        return "falkordb"
+    if norm in _NEO4J_ONLY_DIALECT_ALIASES:
+        return "neo4j"
+    if norm in _MEMGRAPH_ONLY_DIALECT_ALIASES:
+        return "memgraph"
+    if norm in _GENERIC_CYPHER_DIALECT_ALIASES:
+        return "cypher"
+    if norm in {"relate", "cypher_relate"}:
+        return "relate"
+    if norm in {"iso_gql", "gql"}:
+        return "iso_gql"
+    return norm
+
+
+def _bridge_dialects_conflict(bridge_dialect: str, requested_dialect: str) -> bool:
+    """Returns True when ``requested_dialect`` conflicts with ``bridge_dialect``."""
+    return _canonical_bridge_dialect(bridge_dialect) != _canonical_bridge_dialect(requested_dialect)
+
+
+def _resolve_bridge_dialect(
+    driver_or_connection: Any,
+    dialect: str | None,
+) -> tuple[str | None, bool]:
+    """Resolves the single effective dialect for ``create_bridge`` before any I/O.
+
+    Returns ``(resolved_dialect, should_prevalidate)``. Raises
+    ``VoyagerInputValueError`` (``INVALID_INPUT``) if ``dialect`` is invalid or
+    conflicts with a fixed URI scheme, an existing bridge's dialect, or a
+    PostgreSQL target.
+    """
+    norm_dialect = _normalize_bridge_dialect_arg(dialect) if dialect is not None else None
+
+    if isinstance(driver_or_connection, str):
+        stripped_uri = _strip_uri_namespace_prefix(driver_or_connection)
+        if stripped_uri.startswith("mock://"):
+            return dialect, True
+        if "://" in stripped_uri:
+            scheme = stripped_uri.split("://", 1)[0].lower()
+            if scheme in _AGE_URI_SCHEMES:
+                if norm_dialect is not None and norm_dialect not in _AGE_DIALECT_ALIASES:
+                    raise VoyagerInputValueError(
+                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'age')",
+                        code="INVALID_INPUT",
+                    )
+                return "age", True
+            if scheme == "duckdb":
+                if norm_dialect is not None and norm_dialect not in _DUCK_PGQ_DIALECT_ALIASES:
+                    raise VoyagerInputValueError(
+                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'duck_pgq')",
+                        code="INVALID_INPUT",
+                    )
+                return "duck_pgq", True
+            if scheme in _PG_URI_SCHEMES:
+                if norm_dialect is None:
+                    return "sql_pgq", True
+                if norm_dialect in _AGE_DIALECT_ALIASES:
+                    return "age", True
+                if norm_dialect in _SQL_PGQ_DIALECT_ALIASES:
+                    return "sql_pgq", True
+                raise VoyagerInputValueError(
+                    f"Invalid dialect {dialect!r} for URI scheme '{scheme}://'; expected 'age' or 'sql_pgq'",
+                    code="INVALID_INPUT",
+                )
+            if scheme in _FALKORDB_URI_SCHEMES:
+                if norm_dialect is not None and norm_dialect not in _FALKORDB_DIALECT_ALIASES:
+                    raise VoyagerInputValueError(
+                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'falkordb')",
+                        code="INVALID_INPUT",
+                    )
+                return "falkordb", True
+            if scheme in _NEO4J_URI_SCHEMES:
+                if norm_dialect is not None and norm_dialect not in _NEO4J_DIALECT_ALIASES:
+                    raise VoyagerInputValueError(
+                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'neo4j')",
+                        code="INVALID_INPUT",
+                    )
+                return dialect or "cypher", True
+            if scheme in _MEMGRAPH_URI_SCHEMES:
+                if norm_dialect is not None and norm_dialect not in _MEMGRAPH_DIALECT_ALIASES:
+                    raise VoyagerInputValueError(
+                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'memgraph')",
+                        code="INVALID_INPUT",
+                    )
+                return dialect or "memgraph", True
+            if scheme in _BOLT_URI_SCHEMES:
+                if norm_dialect is not None and norm_dialect not in _BOLT_DIALECT_ALIASES:
+                    raise VoyagerInputValueError(
+                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (expected a Bolt Cypher dialect)",
+                        code="INVALID_INPUT",
+                    )
+                return dialect or "cypher", True
+            if scheme in _RELATE_URI_SCHEMES:
+                if norm_dialect is not None and norm_dialect not in _RELATE_DIALECT_ALIASES:
+                    raise VoyagerInputValueError(
+                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'relate')",
+                        code="INVALID_INPUT",
+                    )
+                return dialect or "relate", True
+        return dialect, True
+
+    if isinstance(driver_or_connection, (DatabaseBridge, AsyncDatabaseBridge)):
+        bridge_dialect = getattr(driver_or_connection, "dialect", None)
+        if isinstance(bridge_dialect, str) and bridge_dialect.strip():
+            if dialect is not None and _bridge_dialects_conflict(bridge_dialect, dialect):
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with existing bridge dialect {bridge_dialect!r}",
+                    code="INVALID_INPUT",
+                )
+            return bridge_dialect, True
+        if isinstance(driver_or_connection, (Neo4jBoltBridge, AsyncNeo4jBoltBridge)):
+            engine = getattr(driver_or_connection, "engine", "neo4j")
+            if norm_dialect is not None and norm_dialect not in _BOLT_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with existing {engine} Bolt bridge",
+                    code="INVALID_INPUT",
+                )
+            return dialect or engine, True
+        if isinstance(driver_or_connection, (RelateBridge, AsyncRelateBridge)):
+            if norm_dialect is not None and norm_dialect not in _RELATE_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with existing Relate bridge",
+                    code="INVALID_INPUT",
+                )
+            return dialect or "relate", True
+        return dialect, True
+
+    if _is_postgres_conn(driver_or_connection):
+        if norm_dialect is None:
+            # Raw psycopg connections resolve AGE vs SQL/PGQ inside PostgresBridge
+            # after probing the connection, while PostgresBridge.__init__ still
+            # refuses names invalid under every supported rule before touching it.
+            return None, False
+        if norm_dialect in _AGE_DIALECT_ALIASES:
+            return "age", True
+        if norm_dialect in _SQL_PGQ_DIALECT_ALIASES:
+            return "sql_pgq", True
+        raise VoyagerInputValueError(
+            f"Invalid dialect {dialect!r} for PostgreSQL connection; expected 'age' or 'sql_pgq'",
+            code="INVALID_INPUT",
+        )
+
+    if _is_duckdb_conn(driver_or_connection):
+        if norm_dialect is not None and norm_dialect not in _DUCK_PGQ_DIALECT_ALIASES:
+            raise VoyagerInputValueError(
+                f"Dialect {dialect!r} conflicts with DuckDB connection (fixed dialect 'duck_pgq')",
+                code="INVALID_INPUT",
+            )
+        return "duck_pgq", True
+
+    if _is_falkordb_conn(driver_or_connection):
+        if norm_dialect is not None and norm_dialect not in _FALKORDB_DIALECT_ALIASES:
+            raise VoyagerInputValueError(
+                f"Dialect {dialect!r} conflicts with FalkorDB connection (fixed dialect 'falkordb')",
+                code="INVALID_INPUT",
+            )
+        return "falkordb", True
+
+    if _is_neo4j_sync_driver(driver_or_connection) or _is_neo4j_async_driver(driver_or_connection):
+        if norm_dialect is not None and norm_dialect not in _BOLT_DIALECT_ALIASES:
+            raise VoyagerInputValueError(
+                f"Dialect {dialect!r} conflicts with Neo4j/Bolt driver",
+                code="INVALID_INPUT",
+            )
+        return dialect or "cypher", True
+
+    if _is_relate_conn(driver_or_connection):
+        if norm_dialect is not None and norm_dialect not in _RELATE_DIALECT_ALIASES:
+            raise VoyagerInputValueError(
+                f"Dialect {dialect!r} conflicts with Relate connection",
+                code="INVALID_INPUT",
+            )
+        return dialect or "relate", True
+
+    return dialect, True
+
+
 register_bridge(_is_neo4j_sync_driver, Neo4jBoltBridge, is_async=False)
 register_bridge(_is_neo4j_async_driver, AsyncNeo4jBoltBridge, is_async=True)
 register_bridge(_is_duckdb_conn, DuckDbBridge, is_async=False)
@@ -164,6 +427,7 @@ def create_bridge(
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
     read_only: bool = False,
+    dialect: str | None = None,
 ) -> DatabaseBridge: ...
 
 
@@ -176,6 +440,7 @@ def create_bridge(
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
     read_only: bool = False,
+    dialect: str | None = None,
 ) -> AsyncDatabaseBridge: ...
 
 
@@ -188,6 +453,7 @@ def create_bridge(
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
     read_only: bool = False,
+    dialect: str | None = None,
 ) -> DatabaseBridge | AsyncDatabaseBridge: ...
 
 
@@ -199,6 +465,7 @@ def create_bridge(
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
     read_only: bool = False,
+    dialect: str | None = None,
 ) -> DatabaseBridge | AsyncDatabaseBridge:
     """Creates or adapts a database bridge from a user-supplied driver, connection, or URI.
 
@@ -231,28 +498,50 @@ def create_bridge(
             like mutation keywords are also refused. Reads still run. Memgraph Bolt
             connections use an explicit read-only transaction for auto-commit statements
             and streams.
+        dialect: Optional dialect selector for graph-name validation and PostgreSQL
+            dialect selection, decided before any I/O. Fixed URI schemes (``age://`` ->
+            ``"age"``, ``duckdb://`` -> ``"duck_pgq"``, ``falkordb://``/``redis://``/``valkey://``
+            -> ``"falkordb"``, ``neo4j*://``, ``memgraph*://``, ``bolt*://``,
+            ``relate://``/``relatedb://``), raw non-PostgreSQL connections, and existing
+            bridges with a fixed ``dialect`` reject conflicting values with
+            ``VoyagerInputValueError`` (``INVALID_INPUT``). ``postgresql://``/``postgres://``
+            URIs and raw ``psycopg`` connections accept only ``"age"`` or ``"sql_pgq"``
+            (and their aliases); when omitted, ``postgresql://`` defaults to ``"sql_pgq"``
+            and raw ``psycopg`` connections probe AGE vs ``"sql_pgq"``. ``mock://``,
+            ``MockBridge``/``AsyncMockBridge``, and ``None`` with ``fallback="mock"`` use
+            ``dialect`` for graph-name validation. Graph-name validation and bridge
+            construction both use this single resolved dialect.
 
     Returns:
         Configured database bridge adapter.
 
     Raises:
-        ValueError: If no driver/URI was provided, or if the URI scheme is unrecognized and
-            fallback="mock" was not explicitly requested, or if graph_name is invalid.
+        VoyagerInputValueError: If ``dialect`` is invalid or conflicts with the URI
+            scheme, connection type, or existing bridge; if no driver/URI was provided;
+            if the URI scheme is unrecognized without ``fallback="mock"``; or if
+            ``graph_name`` is invalid for the resolved dialect.
         ImportError: If the official driver package required for the URI scheme is not installed
             and fallback="mock" was not explicitly requested.
         TypeError: If the driver_or_connection object type is unsupported, or if an invalid
             auth type was provided for the scheme.
     """
-    if graph_name is not None and not _is_falkordb_graph_key_target(driver_or_connection):
-        validate_graph_name(graph_name)
+    resolved_dialect, should_prevalidate = _resolve_bridge_dialect(driver_or_connection, dialect)
+    if (
+        graph_name is not None
+        and should_prevalidate
+        and not _is_falkordb_graph_key_target(driver_or_connection)
+    ):
+        validate_graph_name(graph_name, dialect=resolved_dialect)
 
     if driver_or_connection is None:
         if fallback == "mock":
-            return (
-                AsyncMockBridge(graph_name=graph_name)
-                if is_async
-                else MockBridge(graph_name=graph_name)
-            )
+            if is_async:
+                async_mock = AsyncMockBridge()
+                async_mock.sync_mock.graph_name = graph_name
+                return async_mock
+            mock = MockBridge()
+            mock.graph_name = graph_name
+            return mock
         raise VoyagerInputValueError(
             "No database driver, connection, or URI provided. "
             "Provide a valid driver instance, connection URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing.",
@@ -262,14 +551,15 @@ def create_bridge(
     if isinstance(driver_or_connection, MockBridge):
         if graph_name is not None:
             driver_or_connection.graph_name = graph_name
-        return (
-            AsyncMockBridge(driver_or_connection, graph_name=driver_or_connection.graph_name)
-            if is_async
-            else driver_or_connection
-        )
+        if is_async:
+            async_mock = AsyncMockBridge(driver_or_connection)
+            if graph_name is not None:
+                async_mock.sync_mock.graph_name = graph_name
+            return async_mock
+        return driver_or_connection
     if isinstance(driver_or_connection, AsyncMockBridge):
         if graph_name is not None:
-            driver_or_connection.graph_name = graph_name
+            driver_or_connection.sync_mock.graph_name = graph_name
         return driver_or_connection if is_async else driver_or_connection.sync_mock
 
     if (
@@ -277,8 +567,6 @@ def create_bridge(
         and isinstance(driver_or_connection, AsyncDatabaseBridge)
         and inspect.iscoroutinefunction(getattr(driver_or_connection, "execute", None))
     ):
-        if graph_name is not None and hasattr(driver_or_connection, "graph_name"):
-            driver_or_connection.graph_name = graph_name
         if (
             read_only
             and not isinstance(driver_or_connection, AsyncMockBridge)
@@ -289,14 +577,14 @@ def create_bridge(
                 "pass a URI or a bridge constructed with read_only=True",
                 code="READ_ONLY_UNSUPPORTED",
             )
+        if graph_name is not None and hasattr(driver_or_connection, "graph_name"):
+            driver_or_connection.graph_name = graph_name
         return driver_or_connection
     if (
         not is_async
         and isinstance(driver_or_connection, DatabaseBridge)
         and not inspect.iscoroutinefunction(getattr(driver_or_connection, "execute", None))
     ):
-        if graph_name is not None and hasattr(driver_or_connection, "graph_name"):
-            driver_or_connection.graph_name = graph_name
         if (
             read_only
             and not isinstance(driver_or_connection, MockBridge)
@@ -307,6 +595,8 @@ def create_bridge(
                 "pass a URI or a bridge constructed with read_only=True",
                 code="READ_ONLY_UNSUPPORTED",
             )
+        if graph_name is not None and hasattr(driver_or_connection, "graph_name"):
+            driver_or_connection.graph_name = graph_name
         return driver_or_connection
 
     for matcher, bridge_cls, reg_is_async in _BRIDGE_REGISTRY:
@@ -319,11 +609,20 @@ def create_bridge(
                     "pass a duckdb:// file URI so Voyager can open it read-only",
                     code="READ_ONLY_UNSUPPORTED",
                 )
+            sig_params = inspect.signature(bridge_cls).parameters
             kwargs: dict[str, Any] = {}
-            if read_only and "read_only" in inspect.signature(bridge_cls).parameters:
+            if read_only and "read_only" in sig_params:
                 kwargs["read_only"] = True
+            if graph_name is not None and "graph_name" in sig_params:
+                kwargs["graph_name"] = graph_name
+            if resolved_dialect is not None and "dialect" in sig_params:
+                kwargs["dialect"] = resolved_dialect
             bridge_inst = bridge_cls(driver_or_connection, **kwargs)
-            if graph_name is not None and hasattr(bridge_inst, "graph_name"):
+            if (
+                graph_name is not None
+                and bridge_cls not in (PostgresBridge, AsyncPostgresBridge)
+                and hasattr(bridge_inst, "graph_name")
+            ):
                 bridge_inst.graph_name = graph_name
             if read_only and not bool(getattr(bridge_inst, "read_only", False)):
                 raise VoyagerInputValueError(
@@ -336,7 +635,13 @@ def create_bridge(
     if is_async:
         for matcher, bridge_cls, reg_is_async in _BRIDGE_REGISTRY:
             if not reg_is_async and matcher(driver_or_connection):
-                sync_inst = bridge_cls(driver_or_connection)
+                sig_params = inspect.signature(bridge_cls).parameters
+                sync_kwargs: dict[str, Any] = {}
+                if graph_name is not None and "graph_name" in sig_params:
+                    sync_kwargs["graph_name"] = graph_name
+                if resolved_dialect is not None and "dialect" in sig_params:
+                    sync_kwargs["dialect"] = resolved_dialect
+                sync_inst = bridge_cls(driver_or_connection, **sync_kwargs)
                 if isinstance(sync_inst, DuckDbBridge):
                     if read_only:
                         raise VoyagerInputValueError(
@@ -381,12 +686,14 @@ def create_bridge(
             uri_mock_graph = qs_mock.get("graph", qs_mock.get("graph_name", [None]))[0]
             resolved_mock_graph = graph_name if graph_name is not None else uri_mock_graph
             if resolved_mock_graph is not None:
-                validate_graph_name(resolved_mock_graph)
-            return (
-                AsyncMockBridge(graph_name=resolved_mock_graph)
-                if is_async
-                else MockBridge(graph_name=resolved_mock_graph)
-            )
+                validate_graph_name(resolved_mock_graph, dialect=resolved_dialect)
+            if is_async:
+                async_mock = AsyncMockBridge()
+                async_mock.sync_mock.graph_name = resolved_mock_graph
+                return async_mock
+            mock = MockBridge()
+            mock.graph_name = resolved_mock_graph
+            return mock
 
         if "://" not in driver_or_connection:
             if fallback == "mock":
@@ -480,6 +787,15 @@ def create_bridge(
         elif scheme == "duckdb":
             if auth is not None:
                 raise TypeError("DuckDB does not accept auth credentials")
+            from urllib.parse import parse_qs, urlsplit
+
+            parsed_duck = urlsplit(driver_or_connection)
+            qs = parse_qs(parsed_duck.query)
+            uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
+            resolved_graph = graph_name if graph_name is not None else uri_graph
+            if resolved_graph is not None:
+                validate_graph_name(resolved_graph, dialect=resolved_dialect)
+
             try:
                 import duckdb
             except ImportError as e:
@@ -490,14 +806,6 @@ def create_bridge(
                     "Install the optional extra with: "
                     "pip install \"voyager-ogm[duckdb]\", or pass fallback='mock' for offline testing."
                 ) from e
-            from urllib.parse import parse_qs, urlsplit
-
-            parsed_duck = urlsplit(driver_or_connection)
-            qs = parse_qs(parsed_duck.query)
-            uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
-            resolved_graph = graph_name if graph_name is not None else uri_graph
-            if resolved_graph is not None:
-                validate_graph_name(resolved_graph, dialect="duck_pgq")
 
             path = f"{parsed_duck.netloc}{parsed_duck.path}" or ":memory:"
             if read_only and path in (":memory:", ""):
@@ -513,30 +821,10 @@ def create_bridge(
                 async_bridge.read_only = bool(read_only)
                 return async_bridge
             return duck_bridge
-        elif scheme in (
-            "postgresql",
-            "postgres",
-            "age",
-            "postgresql+s",
-            "postgres+s",
-            "age+s",
-            "postgresql+ssc",
-            "postgres+ssc",
-            "age+ssc",
-        ):
-            try:
-                import psycopg
-            except ImportError as e:
-                if fallback == "mock":
-                    return AsyncMockBridge() if is_async else MockBridge()
-                raise ImportError(
-                    f"The 'psycopg' Python package is required to connect to URI '{mask_uri_password(driver_or_connection)}'. "
-                    "Install the optional extra with: "
-                    "pip install \"voyager-ogm[age]\", or pass fallback='mock' for offline testing."
-                ) from e
+        elif scheme in _PG_URI_SCHEMES | _AGE_URI_SCHEMES:
             from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
-            is_age_scheme = scheme in ("age", "age+s", "age+ssc")
+            is_age_scheme = scheme in _AGE_URI_SCHEMES
             is_ssl_scheme = scheme in (
                 "postgresql+s",
                 "postgres+s",
@@ -551,9 +839,20 @@ def create_bridge(
             qs = parse_qs(parsed_pg.query)
             uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
             resolved_graph = graph_name if graph_name is not None else uri_graph
-            pg_dialect = "age" if is_age_scheme else "sql_pgq"
+            pg_dialect = resolved_dialect or ("age" if is_age_scheme else "sql_pgq")
             if resolved_graph is not None:
                 validate_graph_name(resolved_graph, dialect=pg_dialect)
+
+            try:
+                import psycopg
+            except ImportError as e:
+                if fallback == "mock":
+                    return AsyncMockBridge() if is_async else MockBridge()
+                raise ImportError(
+                    f"The 'psycopg' Python package is required to connect to URI '{mask_uri_password(driver_or_connection)}'. "
+                    "Install the optional extra with: "
+                    "pip install \"voyager-ogm[age]\", or pass fallback='mock' for offline testing."
+                ) from e
 
             # psycopg rejects unknown libpq keywords, so the graph selectors are
             # consumed here and must not reach the connection string.
@@ -589,17 +888,21 @@ def create_bridge(
                 pg_kwargs["password"] = auth[1]
 
             pg_conn = psycopg.connect(clean_pg_uri, **pg_kwargs)
-            setup_postgres_age(pg_conn, force=is_age_scheme, read_only=read_only)
-            pg_bridge = PostgresBridge(
-                pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
-            )
-            return (
-                AsyncPostgresBridge(
+            try:
+                setup_postgres_age(pg_conn, force=is_age_scheme, read_only=read_only)
+                if is_async:
+                    return AsyncPostgresBridge(
+                        pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
+                    )
+                return PostgresBridge(
                     pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
                 )
-                if is_async
-                else pg_bridge
-            )
+            except BaseException:
+                try:
+                    pg_conn.close()
+                except Exception:
+                    pass
+                raise
         elif scheme in (
             "falkordb",
             "falkordbs",

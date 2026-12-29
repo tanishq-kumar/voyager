@@ -350,10 +350,19 @@ fn base_selectin_spec(direction: Direction) -> SelectInLoadSpec {
     .with_edge_element_id_alias(Some("__voyager_rel_eid".to_string()))
 }
 
+fn graph_options_for(dialect: &Dialect) -> CompileOptions {
+    let graph_name = if matches!(dialect, Dialect::Age { .. }) {
+        "age_graph"
+    } else {
+        "g"
+    };
+    CompileOptions::default().with_graph_name(graph_name)
+}
+
 fn compile_selectin(spec: &SelectInLoadSpec, dialect: Dialect) -> voyager_ogm::CompiledQuery {
     let mut builder = QueryBuilder::new();
     builder.selectin_relationship(spec).unwrap();
-    let opts = CompileOptions::default().with_graph_name("g");
+    let opts = graph_options_for(&dialect);
     compile_query(&builder, dialect, &opts).unwrap()
 }
 
@@ -363,7 +372,7 @@ fn selectin_relationship_compiles_all_dialects_and_directions_with_c8_metadata()
         Dialect::Cypher,
         Dialect::Cypher25,
         Dialect::FalkorDb,
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         Dialect::SqlPgq,
         Dialect::DuckPgq,
         Dialect::IsoGql,
@@ -390,7 +399,7 @@ fn selectin_relationship_compiles_all_dialects_and_directions_with_c8_metadata()
         };
 
         for dialect in &all_dialects {
-            let opts = CompileOptions::default().with_graph_name("g");
+            let opts = graph_options_for(dialect);
             let compiled = compile_query(&builder, dialect.clone(), &opts).unwrap();
             assert!(
                 compiled.parameters.is_empty(),
@@ -434,7 +443,7 @@ fn selectin_relationship_compiles_all_dialects_and_directions_with_c8_metadata()
                     assert_eq!(
                         compiled.statement,
                         format!(
-                            "SELECT * FROM cypher('g', $$ MATCH (src:Person){cypher_edge}(dst:Person) WHERE src.id IN $keys RETURN src.id AS __voyager_src_key, dst.id AS id, dst.name AS name, dst.age AS age, rel.since AS __voyager_rel_since, id(dst) AS __voyager_dst_eid, labels(dst) AS __voyager_dst_labels, id(rel) AS __voyager_rel_eid $$, %s) AS (\"__voyager_src_key\" agtype, \"id\" agtype, \"name\" agtype, \"age\" agtype, \"__voyager_rel_since\" agtype, \"__voyager_dst_eid\" agtype, \"__voyager_dst_labels\" agtype, \"__voyager_rel_eid\" agtype)"
+                            "SELECT * FROM cypher('age_graph', $$ MATCH (src:Person){cypher_edge}(dst:Person) WHERE src.id IN $keys RETURN src.id AS __voyager_src_key, dst.id AS id, dst.name AS name, dst.age AS age, rel.since AS __voyager_rel_since, id(dst) AS __voyager_dst_eid, labels(dst) AS __voyager_dst_labels, id(rel) AS __voyager_rel_eid $$, %s) AS (\"__voyager_src_key\" agtype, \"id\" agtype, \"name\" agtype, \"age\" agtype, \"__voyager_rel_since\" agtype, \"__voyager_dst_eid\" agtype, \"__voyager_dst_labels\" agtype, \"__voyager_rel_eid\" agtype)"
                         )
                     );
                     assert_eq!(col_names.len(), 8);
@@ -524,10 +533,10 @@ fn selectin_relationship_supports_field_aliases_partial_and_omitted_metadata() {
         cypher_no_meta.statement,
         "MATCH (src:Person)-[rel:ACTED_IN]->(dst:Movie) WHERE src.id IN $keys RETURN src.id AS __voyager_src_key, dst.movie_title AS title, dst.release_year AS year"
     );
-    let age_no_meta = compile_selectin(&spec, Dialect::age("g"));
+    let age_no_meta = compile_selectin(&spec, Dialect::age("age_graph"));
     assert_eq!(
         age_no_meta.statement,
-        "SELECT * FROM cypher('g', $$ MATCH (src:Person)-[rel:ACTED_IN]->(dst:Movie) WHERE src.id IN $keys RETURN src.id AS __voyager_src_key, dst.movie_title AS title, dst.release_year AS year $$, %s) AS (\"__voyager_src_key\" agtype, \"title\" agtype, \"year\" agtype)"
+        "SELECT * FROM cypher('age_graph', $$ MATCH (src:Person)-[rel:ACTED_IN]->(dst:Movie) WHERE src.id IN $keys RETURN src.id AS __voyager_src_key, dst.movie_title AS title, dst.release_year AS year $$, %s) AS (\"__voyager_src_key\" agtype, \"title\" agtype, \"year\" agtype)"
     );
 }
 
@@ -552,8 +561,9 @@ fn selectin_relationship_handles_multilabel_targets_per_dialect() {
     let iso_gql = compile_query(&builder, Dialect::IsoGql, &opts).unwrap();
     assert!(iso_gql.statement.contains("(dst:Person&Employee)"));
 
-    for dialect in [Dialect::age("g"), Dialect::SqlPgq, Dialect::DuckPgq] {
-        let err = compile_query(&builder, dialect, &opts).unwrap_err();
+    for dialect in [Dialect::age("age_graph"), Dialect::SqlPgq, Dialect::DuckPgq] {
+        let dialect_opts = graph_options_for(&dialect);
+        let err = compile_query(&builder, dialect, &dialect_opts).unwrap_err();
         assert!(
             matches!(err, Error::UnsupportedFeature { .. }),
             "expected UnsupportedFeature for multi-label target, got {err:?}"
@@ -704,12 +714,11 @@ fn selectin_relationship_does_not_intercept_user_function_calls() {
         Dialect::Cypher,
         Dialect::Cypher25,
         Dialect::FalkorDb,
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         Dialect::SqlPgq,
         Dialect::DuckPgq,
         Dialect::IsoGql,
     ];
-    let opts = CompileOptions::default().with_graph_name("g");
 
     for fn_name in ["__voyager_selectin_element_id", "__voyager_selectin_labels"] {
         // Multi-projection RETURN alongside id: never rewritten or dropped.
@@ -723,6 +732,7 @@ fn selectin_relationship_does_not_intercept_user_function_calls() {
             .select_expr(call, Some("custom_col"));
 
         for dialect in &all_dialects {
+            let opts = graph_options_for(dialect);
             let compiled = compile_query(&builder, dialect.clone(), &opts).unwrap();
             assert!(
                 compiled.statement.contains(fn_name),
@@ -749,6 +759,7 @@ fn selectin_relationship_does_not_intercept_user_function_calls() {
             .select_expr(sole_call, Some("only_col"));
 
         for dialect in &all_dialects {
+            let opts = graph_options_for(dialect);
             let compiled = compile_query(&sole, dialect.clone(), &opts).unwrap();
             assert!(
                 compiled.statement.contains(fn_name),
@@ -779,8 +790,6 @@ fn selectin_relationship_does_not_intercept_query_spec_functions() {
         "duck_pgq",
         "iso_gql",
     ];
-    let spec_opts =
-        voyager_ogm::spec::SpecCompileOptions::new().with_graph_name(Some("g".to_string()));
 
     for fn_name in ["__voyager_selectin_element_id", "__voyager_selectin_labels"] {
         let json_spec = serde_json::json!({
@@ -789,6 +798,9 @@ fn selectin_relationship_does_not_intercept_query_spec_functions() {
             "projections": [["expr", ["fn", fn_name, [["ident", "p"]]], "custom_col"]]
         });
         for dialect in all_dialects {
+            let graph_name = if dialect == "age" { "age_graph" } else { "g" };
+            let spec_opts = voyager_ogm::spec::SpecCompileOptions::new()
+                .with_graph_name(Some(graph_name.to_string()));
             let result = voyager_ogm::spec::compile(&json_spec, dialect, &spec_opts).unwrap();
             let compiled = result.compiled;
             assert!(
@@ -829,9 +841,10 @@ fn selectin_relationship_rejects_omitted_metadata_in_order_by_and_union() {
             Dialect::Cypher,
             Dialect::Cypher25,
             Dialect::FalkorDb,
-            Dialect::age("g"),
+            Dialect::age("age_graph"),
         ] {
-            let compiled = compile_query(&builder, dialect.clone(), &opts).unwrap();
+            let dialect_opts = graph_options_for(&dialect);
+            let compiled = compile_query(&builder, dialect.clone(), &dialect_opts).unwrap();
             assert!(
                 compiled.statement.contains("ORDER BY")
                     && compiled.statement.contains("__voyager_dst_eid"),
@@ -858,8 +871,9 @@ fn selectin_relationship_rejects_omitted_metadata_in_order_by_and_union() {
     let bad_order = left_bad.ident("__voyager_dst_eid");
     left_bad.order_by(bad_order, true);
 
-    for dialect in [Dialect::Cypher25, Dialect::age("g")] {
-        let compiled = compile_query(&left_bad, dialect.clone(), &opts).unwrap();
+    for dialect in [Dialect::Cypher25, Dialect::age("age_graph")] {
+        let dialect_opts = graph_options_for(&dialect);
+        let compiled = compile_query(&left_bad, dialect.clone(), &dialect_opts).unwrap();
         assert!(compiled.statement.contains("__voyager_dst_eid"));
     }
     for dialect in [Dialect::IsoGql, Dialect::SqlPgq, Dialect::DuckPgq] {
@@ -924,8 +938,9 @@ fn selectin_relationship_handles_multilabel_source_and_empty_labels_per_dialect(
     }
     let iso_multi = compile_query(&multi_builder, Dialect::IsoGql, &opts).unwrap();
     assert!(iso_multi.statement.contains("(src:Person&Employee)"));
-    for dialect in [Dialect::age("g"), Dialect::SqlPgq, Dialect::DuckPgq] {
-        let err = compile_query(&multi_builder, dialect, &opts).unwrap_err();
+    for dialect in [Dialect::age("age_graph"), Dialect::SqlPgq, Dialect::DuckPgq] {
+        let dialect_opts = graph_options_for(&dialect);
+        let err = compile_query(&multi_builder, dialect, &dialect_opts).unwrap_err();
         assert!(
             matches!(err, Error::UnsupportedFeature { .. }),
             "expected UnsupportedFeature for multi-label source, got {err:?}"
@@ -952,12 +967,13 @@ fn selectin_relationship_handles_multilabel_source_and_empty_labels_per_dialect(
             Dialect::Cypher,
             Dialect::Cypher25,
             Dialect::FalkorDb,
-            Dialect::age("g"),
+            Dialect::age("age_graph"),
             Dialect::SqlPgq,
             Dialect::DuckPgq,
             Dialect::IsoGql,
         ] {
-            let compiled = compile_query(&builder, dialect.clone(), &opts)
+            let dialect_opts = graph_options_for(&dialect);
+            let compiled = compile_query(&builder, dialect.clone(), &dialect_opts)
                 .unwrap_or_else(|e| panic!("empty labels failed for {dialect:?}: {e:?}"));
             if matches!(dialect, Dialect::SqlPgq | Dialect::DuckPgq) {
                 if src_labels.is_empty() {
@@ -1011,8 +1027,6 @@ fn plain_selectin_matching_branch(include_metadata_cols: bool) -> QueryBuilder {
 
 #[test]
 fn selectin_relationship_spec_export_refuses_metadata_and_roundtrips_without_metadata() {
-    let opts = CompileOptions::default().with_graph_name("g");
-
     // Any selectin metadata alias refuses spec_from_ast with Unsupported.
     for variant in 0..4 {
         let mut spec = base_selectin_spec(Direction::Outgoing);
@@ -1057,15 +1071,16 @@ fn selectin_relationship_spec_export_refuses_metadata_and_roundtrips_without_met
         Dialect::Cypher,
         Dialect::Cypher25,
         Dialect::FalkorDb,
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         Dialect::IsoGql,
         Dialect::SqlPgq,
         Dialect::DuckPgq,
     ] {
+        let dialect_opts = graph_options_for(&dialect);
         let expected = compile_query(
             &clean_builder,
             dialect.clone(),
-            &opts.clone().without_optimization(),
+            &dialect_opts.without_optimization(),
         )
         .unwrap();
         let mut spec_opts = SpecCompileOptions::new().with_optimize(false);
@@ -1073,7 +1088,12 @@ fn selectin_relationship_spec_export_refuses_metadata_and_roundtrips_without_met
             dialect,
             Dialect::Age { .. } | Dialect::SqlPgq | Dialect::DuckPgq
         ) {
-            spec_opts.graph_name = Some("g".to_string());
+            let graph_name = if matches!(dialect, Dialect::Age { .. }) {
+                "age_graph"
+            } else {
+                "g"
+            };
+            spec_opts.graph_name = Some(graph_name.to_string());
         }
         let from_spec = compile_spec(&spec_json, dialect.canonical_name(), &spec_opts).unwrap();
         assert_eq!(from_spec.compiled.statement, expected.statement);
@@ -1112,18 +1132,19 @@ fn selectin_relationship_mixed_union_and_call_subquery_agree_across_all_dialects
                 Dialect::Cypher,
                 Dialect::Cypher25,
                 Dialect::FalkorDb,
-                Dialect::age("g"),
+                Dialect::age("age_graph"),
             ] {
+                let dialect_opts = graph_options_for(&dialect);
                 if with_meta_order && matches!(dialect, Dialect::Cypher | Dialect::FalkorDb) {
-                    let err = compile_query(&union_b, dialect.clone(), &opts).unwrap_err();
+                    let err = compile_query(&union_b, dialect.clone(), &dialect_opts).unwrap_err();
                     assert!(
                         matches!(err, Error::UnsupportedFeature { .. }),
                         "expected UnsupportedFeature for whole-UNION ORDER BY on {dialect:?}, got {err:?}"
                     );
                     continue;
                 }
-                let compiled =
-                    compile_query(&union_b, dialect.clone(), &opts).unwrap_or_else(|e| {
+                let compiled = compile_query(&union_b, dialect.clone(), &dialect_opts)
+                    .unwrap_or_else(|e| {
                         panic!("expected mixed union to compile on {dialect:?}: {e:?}")
                     });
                 assert_eq!(compiled.columns.len(), 8);
@@ -1168,8 +1189,9 @@ fn selectin_relationship_mixed_union_and_call_subquery_agree_across_all_dialects
             }
         }
 
-        for dialect in [Dialect::age("g"), Dialect::SqlPgq, Dialect::DuckPgq] {
-            let err = compile_query(&outer, dialect.clone(), &opts).unwrap_err();
+        for dialect in [Dialect::age("age_graph"), Dialect::SqlPgq, Dialect::DuckPgq] {
+            let dialect_opts = graph_options_for(&dialect);
+            let err = compile_query(&outer, dialect.clone(), &dialect_opts).unwrap_err();
             assert!(
                 matches!(err, Error::UnsupportedFeature { .. }),
                 "expected UnsupportedFeature for CALL on {dialect:?}, got {err:?}"

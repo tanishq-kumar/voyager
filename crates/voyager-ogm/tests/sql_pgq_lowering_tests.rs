@@ -9,22 +9,23 @@ use serde_json::{Value, json};
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::spec::{SpecCompileOptions, compile};
 
-fn options() -> SpecCompileOptions {
+fn options(dialect: &str) -> SpecCompileOptions {
+    let graph_name = if dialect == "age" { "age_graph" } else { "g" };
     SpecCompileOptions::new()
-        .with_graph_name(Some("g".to_string()))
+        .with_graph_name(Some(graph_name.to_string()))
         .with_optimize(false)
         .with_use_cache(false)
 }
 
 fn statement(spec: &Value, dialect: &str) -> String {
-    compile(spec, dialect, &options())
+    compile(spec, dialect, &options(dialect))
         .unwrap_or_else(|error| panic!("{dialect}: {}", error.message()))
         .compiled
         .statement
 }
 
 fn error_code(spec: &Value, dialect: &str) -> String {
-    compile(spec, dialect, &options())
+    compile(spec, dialect, &options(dialect))
         .err()
         .unwrap_or_else(|| panic!("{dialect}: expected an error"))
         .code()
@@ -224,7 +225,7 @@ fn pattern_comp_spec(path: Value) -> Value {
 fn single_node_pattern_comprehension_is_rejected_everywhere() {
     let spec = pattern_comp_spec(json!([["node", "f", ["Person"]]]));
     for dialect in ["cypher", "age", "iso_gql", "sql_pgq", "duckpgq", "falkordb"] {
-        let error = compile(&spec, dialect, &options())
+        let error = compile(&spec, dialect, &options(dialect))
             .err()
             .unwrap_or_else(|| panic!("{dialect}: expected an error"));
         assert_eq!(error.code().as_str(), "INVALID_SPEC", "{dialect}");
@@ -353,7 +354,7 @@ fn generated_parameters_use_the_reserved_prefix() {
         "projections": [["field", "p", "name", null]]
     });
     for dialect in ["cypher", "age", "iso_gql", "sql_pgq", "duckpgq", "falkordb"] {
-        let compiled = compile(&spec, dialect, &options())
+        let compiled = compile(&spec, dialect, &options(dialect))
             .unwrap_or_else(|error| panic!("{dialect}: {}", error.message()))
             .compiled;
         assert!(compiled.statement.contains("$p0"), "{dialect}");

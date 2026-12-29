@@ -2441,11 +2441,12 @@ mod tests {
         );
 
         // AGE lexes outer SQL with SQL_POSTGRES and `cypher()` bodies with CYPHER_AGE_BODY.
-        let age_query = "SELECT * FROM ag_catalog.cypher('g', /* outer /* nested */ */ $$ \
+        let age_query = "SELECT * FROM ag_catalog.cypher('age_graph', /* outer /* nested */ */ $$ \
             MATCH (a:Person)--(b:Person) // cypher comment\n \
             WHERE a.note = 'a\\' AND a.z = 9' AND a.id = 1 AND b.tag = 'c''d' AND b.x = 2 \
             RETURN a, b $$) AS (a agtype, b agtype) -- outer comment";
-        let topo_age = GraphTopology::from_query_str_for_dialect(age_query, Dialect::age("g"));
+        let topo_age =
+            GraphTopology::from_query_str_for_dialect(age_query, Dialect::age("age_graph"));
         assert_eq!(topo_age.nodes.len(), 2);
         assert_eq!(topo_age.edges.len(), 1);
         assert_eq!(

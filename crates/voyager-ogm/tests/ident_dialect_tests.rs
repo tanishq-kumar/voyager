@@ -169,21 +169,47 @@ fn duckdb_and_age_and_iso_gql_helpers_follow_their_rules() {
     }
 
     assert!(ident::age::validate_graph_name("age_graph").is_ok());
-    assert!(ident::age::validate_graph_name("a").is_ok());
+    assert!(ident::age::validate_graph_name("zz_rev728-a.b").is_ok());
+    assert!(ident::age::validate_graph_name("zz_rev728_Mixed").is_ok());
+    assert!(ident::age::validate_graph_name("zz_x.a").is_ok());
+    assert!(ident::age::validate_graph_name("zz_x..a").is_ok());
+    assert!(ident::age::validate_graph_name("zz_x-.a").is_ok());
+    assert!(ident::age::validate_graph_name("zz_x_").is_ok());
+    assert!(ident::age::validate_graph_name("zz_x0").is_ok());
+    assert!(ident::age::validate_graph_name("g-1").is_ok());
     assert!(ident::age::validate_graph_name(&"a".repeat(63)).is_ok());
-    for rejected in ["", "1g", "g-1", "g.dot", "g\n", &"a".repeat(64)] {
-        assert!(
-            ident::age::validate_graph_name(rejected).is_err(),
-            "{rejected:?}"
-        );
+    for rejected in [
+        "",
+        "a",
+        "ab",
+        "1g",
+        "g-1-",
+        "g.dot-",
+        "zz_x.",
+        "g.dot.",
+        "g-1.",
+        "g\n",
+        &"a".repeat(64),
+    ] {
+        let err = ident::age::validate_graph_name(rejected).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput, "{rejected:?}");
+        assert!(err.to_string().contains("3-63"), "{err}");
     }
     assert_eq!(
         ident::age::quote_graph_name_literal("age_graph").unwrap(),
         "'age_graph'"
     );
     assert_eq!(
+        ident::age::quote_graph_name_literal("zz_rev728-a.b").unwrap(),
+        "'zz_rev728-a.b'"
+    );
+    assert_eq!(
         ident::age::quote_graph_name_schema("age_graph").unwrap(),
         "\"age_graph\""
+    );
+    assert_eq!(
+        ident::age::quote_graph_name_schema("zz_rev728-a.b").unwrap(),
+        "\"zz_rev728-a.b\""
     );
     assert_eq!(
         ident::age::quote_ident("Label Name").unwrap(),
@@ -301,9 +327,15 @@ fn special_identifier_characters_relex_as_one_identifier_or_fail_before_emission
     ] {
         let err = ident::sql_pgq::validate_graph_name(payload).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
-        let err = ident::age::validate_graph_name(payload).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidInput);
         let err = ident::duckdb::validate_graph_name(payload).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+    }
+    assert!(ident::age::validate_graph_name("a--b").is_ok());
+    for payload in [
+        "a'b", "a\"b", "a`b", "a;b", "a//b", "a/*b*/", "a(b)", "a{b}", "a:b", "a\0b", "a\nb",
+        "a\rb", "a\u{1c}b",
+    ] {
+        let err = ident::age::validate_graph_name(payload).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
     }
     for payload in [
@@ -332,16 +364,32 @@ fn emitters_reject_special_graph_names_before_writing_a_statement() {
         let err = SqlPgqEmitter::new(name)
             .visit_query(&arena, root)
             .expect_err("SQL/PGQ rejects invalid graph names");
-        assert_eq!(err.code(), ErrorCode::EmissionError);
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
         assert!(err.to_string().contains("Invalid graph name"), "{err}");
 
         let err = voyager_ogm::AgeEmitter::new(name)
             .visit_query(&arena, root)
             .expect_err("AGE rejects invalid graph names");
-        assert_eq!(err.code(), ErrorCode::EmissionError);
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert!(err.to_string().contains("Invalid graph name"), "{err}");
+        assert!(err.to_string().contains("Apache AGE"), "{err}");
+    }
+    for name in ["g", "g2", "graph-", "zz_x."] {
+        let err = voyager_ogm::AgeEmitter::new(name)
+            .visit_query(&arena, root)
+            .expect_err("AGE rejects short or trailing-dot/hyphen graph names");
+        assert_eq!(err.code(), ErrorCode::InvalidInput, "{name}: {err}");
+    }
+    for name in ["zz_graph-a.b", "zz_graph_Mixed", "zz_x.a"] {
+        let compiled = voyager_ogm::AgeEmitter::new(name)
+            .visit_query(&arena, root)
+            .expect("AGE accepts dots, hyphens and mixed case");
         assert!(
-            err.to_string().contains("Invalid Apache AGE graph name"),
-            "{err}"
+            compiled
+                .statement
+                .starts_with(&format!("SELECT * FROM cypher('{name}',")),
+            "{}",
+            compiled.statement
         );
     }
 
@@ -374,8 +422,13 @@ fn emitters_reject_special_graph_names_before_writing_a_statement() {
         let err =
             voyager_ogm::emit_node_constraint_ddl_with_graph(&node, "falkordb", false, Some(name))
                 .expect_err("FalkorDB text constraints reject invalid graph names");
-        assert_eq!(err.code(), ErrorCode::EmissionError);
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
         assert!(err.to_string().contains("Invalid graph name"), "{err}");
+    }
+    for name in ["g", "g2", "graph-", "zz_x."] {
+        let err = voyager_ogm::emit_node_index_ddl_with_graph(&node, "age", Some(name))
+            .expect_err("AGE DDL rejects short or trailing-dot/hyphen graph names");
+        assert_eq!(err.code(), ErrorCode::InvalidInput, "{name}: {err}");
     }
     let weird_node =
         voyager_ogm::schema::NodeSchema::new("Pérson;DROP", vec!["Pérson;DROP".into()]).with_field(
@@ -578,6 +631,43 @@ fn rust_validation_error_is_invalid_input() {
     let err = ident::falkordb::validate_graph_name("").unwrap_err();
     assert!(matches!(err, Error::InvalidInput(_)));
     assert_eq!(err.code(), ErrorCode::InvalidInput);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn spec_compile_preserves_invalid_input_error_code_for_graph_names() {
+    let spec = serde_json::json!({
+        "spec_version": 1,
+        "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+        "projections": [["field", "p", "name", null]]
+    });
+    for (dialect, bad_name) in [
+        ("age", "g2"),
+        ("age", "zz_x."),
+        ("age", "graph-"),
+        ("sql_pgq", "bad-name"),
+        ("duck_pgq", "bad.name"),
+    ] {
+        let opts = voyager_ogm::spec::SpecCompileOptions::new()
+            .with_graph_name(Some(bad_name.to_string()))
+            .with_use_cache(false);
+        let err = voyager_ogm::spec::compile(&spec, dialect, &opts)
+            .expect_err("spec compile should reject invalid graph name");
+        assert_eq!(
+            err.code(),
+            ErrorCode::InvalidInput,
+            "dialect={dialect} bad_name={bad_name}: {err}"
+        );
+    }
+    let ok_opts = voyager_ogm::spec::SpecCompileOptions::new()
+        .with_graph_name(Some("zz_x.a".to_string()))
+        .with_use_cache(false);
+    let ok = voyager_ogm::spec::compile(&spec, "age", &ok_opts).expect("AGE accepts zz_x.a");
+    assert!(
+        ok.compiled
+            .statement
+            .starts_with("SELECT * FROM cypher('zz_x.a',")
+    );
 }
 
 fn arbitrary_text() -> impl Strategy<Value = String> {

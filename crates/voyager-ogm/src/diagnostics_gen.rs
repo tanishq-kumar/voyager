@@ -892,7 +892,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         raised_as: "exception",
         summary: "An invalid connection URI, driver argument, or graph name was supplied.",
         why: "Voyager input validation rejected a missing driver or URI, an unrecognized or schemaless URI, or an unsafe graph identifier.",
-        fix: "Provide a valid driver, a connection URI with a supported scheme, or an alphanumeric/underscore graph name starting with a letter or underscore.",
+        fix: "Provide a valid driver, a connection URI with a supported scheme, or a graph name valid for the target dialect (plain 1-63 characters for SQL/PGQ and DuckPGQ, 3-63 with optional dots or hyphens and ending with a letter, digit, or underscore for Apache AGE, or 1-128 with optional dots or hyphens for FalkorDB text commands).",
         engines: &["all"],
         example: "from voyager_ogm.bridges import validate_graph_name\nvalidate_graph_name(\"my_graph\")\n",
         rust: true,

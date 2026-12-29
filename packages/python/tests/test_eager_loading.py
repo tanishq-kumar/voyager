@@ -1155,7 +1155,9 @@ def test_age_agtype_scalar_decoding_and_renamed_fields() -> None:
             }
         ]
 
-    age_session = Session(bridge=DispatchSyncBridge(age_responder), dialect="age", graph_name="g")
+    age_session = Session(
+        bridge=DispatchSyncBridge(age_responder), dialect="age", graph_name="age_graph"
+    )
     alice = age_session.query(EagerPerson).options(selectinload(EagerPerson.friends)).all()[0]
     pairs = alice.friends.with_edges()
     assert len(pairs) == 1

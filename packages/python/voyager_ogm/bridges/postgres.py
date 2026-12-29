@@ -836,10 +836,21 @@ class PostgresBridge:
             read_only: Begin read-only transactions and reject writes on every statement.
         """
         if graph_name is not None:
-            validate_graph_name(graph_name, dialect=dialect if dialect is not None else "sql_pgq")
+            if dialect is not None:
+                validate_graph_name(graph_name, dialect=dialect)
+            else:
+                # Reject names invalid under every supported rule before touching
+                # the connection; the resolved dialect rule is enforced below.
+                try:
+                    validate_graph_name(graph_name)
+                except VoyagerInputValueError as default_error:
+                    try:
+                        validate_graph_name(graph_name, dialect="age")
+                    except VoyagerInputValueError:
+                        raise default_error from None
         self.conn = connection
         self._conn = connection
-        self.graph_name = graph_name
+        self._graph_name: str | None = None
         self.read_only = bool(read_only)
         if self.read_only:
             _pg_require_read_only_caller_connection(self.conn)
@@ -848,6 +859,7 @@ class PostgresBridge:
         self.dialect: str = (
             dialect if dialect is not None else ("age" if is_age_initialized else "sql_pgq")
         )
+        self.graph_name = graph_name
         if is_age_initialized and self.read_only:
             with _pg_read_only_setup_scope(self.conn):
                 self._agtype_oid = _postgres_agtype_oid(self.conn)
@@ -1158,6 +1170,17 @@ class PostgresBridge:
                 if index not in agtype_indices:
                     decoded[index] = _normalize_pg_fallback_value(val)
         return tuple(decoded)
+
+    @property
+    def graph_name(self) -> str | None:
+        """The configured graph name, or None."""
+        return self._graph_name
+
+    @graph_name.setter
+    def graph_name(self, value: str | None) -> None:
+        if value is not None:
+            validate_graph_name(value, dialect=self.dialect)
+        self._graph_name = value
 
     @property
     def connection(self) -> Any:

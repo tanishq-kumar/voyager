@@ -559,11 +559,11 @@ fn test_pgq_rejects_invalid_graph_names() {
         let mut pgq = SqlPgqEmitter::new(name);
         let err = pgq.visit_query(&arena, root).unwrap_err();
         assert!(
-            matches!(err, voyager_ogm::Error::EmissionError(_)),
-            "expected EmissionError for graph name {name:?}, got {err:?}"
+            matches!(err, voyager_ogm::Error::InvalidInput(_)),
+            "expected InvalidInput for graph name {name:?}, got {err:?}"
         );
         assert!(err.to_string().contains("Invalid graph name"), "{err}");
-        assert!(err.to_string().contains("SQL:PGQ"), "{err}");
+        assert!(err.to_string().contains("1-63"), "{err}");
     }
 }
 

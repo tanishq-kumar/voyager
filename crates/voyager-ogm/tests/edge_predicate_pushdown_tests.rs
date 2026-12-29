@@ -19,7 +19,7 @@ fn all_dialects() -> Vec<(&'static str, Dialect)> {
         (
             "age",
             Dialect::Age {
-                graph_name: "g".to_string(),
+                graph_name: "age_graph".to_string(),
             },
         ),
         ("iso_gql", Dialect::IsoGql),
@@ -38,11 +38,16 @@ fn compile_with<F: FnOnce(&mut QueryBuilder)>(
 ) -> Result<Compiled, String> {
     let mut builder = QueryBuilder::new();
     build(&mut builder);
+    let graph_name = if matches!(&dialect, Dialect::Age { .. }) {
+        "age_graph"
+    } else {
+        "g"
+    };
     let options = CompileOptions::default()
         .with_optimization_level(level)
         .with_optimization_report(true)
         .with_disabled_rules(disabled)
-        .with_graph_name("g");
+        .with_graph_name(graph_name);
     compile_with_report(builder, dialect, &options)
         .map(|(compiled, report)| (compiled.statement, compiled.parameters, report.changes))
         .map_err(|error| error.to_string())
@@ -200,7 +205,7 @@ fn assert_rule_does_not_fire(shape: &str, build: impl Fn(&mut QueryBuilder)) {
 fn golden_edge_pushdown_on_all_seven_dialects() {
     let cypher =
         "MATCH (a:Person)-[r:KNOWS {since: $__v0}]->(b:Person) RETURN a.name AS an, b.name AS bn";
-    let age = "SELECT * FROM cypher('g', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since = $__v0 RETURN a.name AS an, b.name AS bn $$, %s) AS (\"an\" agtype, \"bn\" agtype)";
+    let age = "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since = $__v0 RETURN a.name AS an, b.name AS bn $$, %s) AS (\"an\" agtype, \"bn\" agtype)";
     let pgq = "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\") -[\"r\" IS \"KNOWS\" WHERE \"r\".\"since\" = $__v0]-> (\"b\" IS \"Person\") COLUMNS (\"a\".\"name\" AS \"an\", \"b\".\"name\" AS \"bn\"))";
     for (name, dialect) in all_dialects() {
         let expected = match name {

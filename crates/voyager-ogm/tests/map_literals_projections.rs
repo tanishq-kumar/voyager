@@ -52,7 +52,7 @@ fn map_literal_and_projection_emit_per_dialect() {
         .expect_err("ISO GQL has no map projection");
     assert!(error.to_string().contains("Map projections"));
 
-    let mut age = AgeEmitter::new("g");
+    let mut age = AgeEmitter::new("age_graph");
     let compiled = age.visit_query(&arena, root).unwrap();
     assert!(
         compiled
@@ -189,7 +189,7 @@ fn cypher_rejects_an_implicit_grouping_key_in_a_map() {
             .expect_err("an implicit grouping key is refused");
         assert!(error.to_string().contains("implicit grouping key"));
     }
-    let mut age = AgeEmitter::new("g");
+    let mut age = AgeEmitter::new("age_graph");
     let error = age
         .visit_query(&arena, root)
         .expect_err("an implicit grouping key is refused");
@@ -269,7 +269,7 @@ fn inline_non_finite_map_keys_keep_existing_text() {
             compiled.statement
         );
 
-        let mut age = AgeEmitter::new("g");
+        let mut age = AgeEmitter::new("age_graph");
         let compiled = age
             .visit_query(&arena, root)
             .unwrap_or_else(|error| panic!("{name}: age refused a valid key: {error}"));
@@ -318,7 +318,7 @@ fn inline_non_finite_map_keys_are_validated_at_every_depth() {
                 "cypher {name} {key:?}: {error}"
             );
 
-            let mut age = AgeEmitter::new("g");
+            let mut age = AgeEmitter::new("age_graph");
             let error = age
                 .visit_query(&arena, root)
                 .expect_err("age must refuse the key");
@@ -504,7 +504,7 @@ fn union_of_aggregate_maps_refuses_only_the_cypher_family() {
         &arena,
         root,
     );
-    assert_refused(AgeEmitter::new("g"), "age", &arena, root);
+    assert_refused(AgeEmitter::new("age_graph"), "age", &arena, root);
     assert_refused(IsoGqlEmitter::new(), "iso_gql", &arena, root);
 }
 

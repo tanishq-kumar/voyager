@@ -4,7 +4,7 @@
 //! across openCypher (Neo4j / Memgraph), ISO GQL, and SQL:2023 PGQ / DuckPGQ
 //! directly from native `SchemaRegistry` metadata.
 
-use crate::emitters::age::{DEFAULT_AGE_GRAPH, is_valid_age_graph_name};
+use crate::emitters::age::DEFAULT_AGE_GRAPH;
 use crate::error::{Error, Result};
 use crate::schema::{
     DEFAULT_MEMGRAPH_VECTOR_CAPACITY, DEFAULT_VECTOR_DIMENSIONS, FieldDescriptor, FieldType,
@@ -1758,14 +1758,13 @@ pub const DEFAULT_FALKORDB_GRAPH: &str = "voyager_graph";
 
 fn resolve_falkordb_graph_name(graph_name: Option<&str>) -> Result<&str> {
     let target = graph_name.unwrap_or(DEFAULT_FALKORDB_GRAPH);
-    crate::ident::falkordb::validate_graph_name(target)
-        .map_err(|err| Error::EmissionError(err.to_string()))?;
+    crate::ident::falkordb::validate_graph_name(target)?;
     Ok(target)
 }
 
 fn validate_falkordb_token(kind: &str, token: &str) -> Result<()> {
     if token.is_empty() || token.chars().any(char::is_whitespace) {
-        return Err(Error::EmissionError(format!(
+        return Err(Error::InvalidInput(format!(
             "Invalid FalkorDB {kind} '{token}': must be non-empty and contain no whitespace"
         )));
     }
@@ -2006,11 +2005,7 @@ pub fn emit_node_index_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             let has_vector = node
                 .fields
                 .values()
@@ -2033,7 +2028,7 @@ pub fn emit_node_index_ddl_with_graph(
                     return Err(Error::UnsupportedDialect {
                         dialect: "Apache AGE".to_string(),
                         feature: format!(
-                            "Cypher 'CREATE INDEX' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON \"{target_graph}\".\"{primary_label}\" USING gin (properties))."
+                            "Cypher 'CREATE INDEX' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON {quoted_graph}.\"{primary_label}\" USING gin (properties))."
                         ),
                     });
                 }
@@ -2060,7 +2055,7 @@ pub fn emit_node_index_ddl_with_graph(
                     .collect::<Result<Vec<_>>>()?
                     .join(" || ' ' || ");
                 statements.push(format!(
-                    "CREATE INDEX IF NOT EXISTS {idx_name} ON \"{target_graph}\".\"{primary_label}\" USING gin (to_tsvector('{analyzer}', {expr}));"
+                    "CREATE INDEX IF NOT EXISTS {idx_name} ON {quoted_graph}.\"{primary_label}\" USING gin (to_tsvector('{analyzer}', {expr}));"
                 ));
             }
         }
@@ -2336,15 +2331,11 @@ pub fn emit_rel_index_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             return Err(Error::UnsupportedDialect {
                 dialect: "Apache AGE".to_string(),
                 feature: format!(
-                    "Cypher 'CREATE INDEX' queries on relationships. Indexes in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON \"{target_graph}\".\"{type_name}\" ...)."
+                    "Cypher 'CREATE INDEX' queries on relationships. Indexes in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON {quoted_graph}.\"{type_name}\" ...)."
                 ),
             });
         }
@@ -2507,15 +2498,11 @@ pub fn emit_node_constraint_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             return Err(Error::UnsupportedDialect {
                 dialect: "Apache AGE".to_string(),
                 feature: format!(
-                    "Cypher 'CREATE CONSTRAINT' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE \"{target_graph}\".\"{primary_label}\" ADD CONSTRAINT ...)."
+                    "Cypher 'CREATE CONSTRAINT' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE {quoted_graph}.\"{primary_label}\" ADD CONSTRAINT ...)."
                 ),
             });
         }
@@ -2639,15 +2626,11 @@ pub fn emit_rel_constraint_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             return Err(Error::UnsupportedDialect {
                 dialect: "Apache AGE".to_string(),
                 feature: format!(
-                    "Cypher 'CREATE CONSTRAINT' queries on relationships. Constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE \"{target_graph}\".\"{type_name}\" ADD CONSTRAINT ...)."
+                    "Cypher 'CREATE CONSTRAINT' queries on relationships. Constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE {quoted_graph}.\"{type_name}\" ADD CONSTRAINT ...)."
                 ),
             });
         }
@@ -2809,11 +2792,7 @@ pub fn emit_node_drop_index_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             let has_vector = node
                 .fields
                 .values()
@@ -2836,9 +2815,7 @@ pub fn emit_node_drop_index_ddl_with_graph(
                 } else {
                     ft.name.clone()
                 };
-                statements.push(format!(
-                    "DROP INDEX IF EXISTS \"{target_graph}\".{idx_name};"
-                ));
+                statements.push(format!("DROP INDEX IF EXISTS {quoted_graph}.{idx_name};"));
             }
         }
         DdlDialect::Sql => {
@@ -3004,15 +2981,11 @@ pub fn emit_rel_drop_index_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             return Err(Error::UnsupportedDialect {
                 dialect: "Apache AGE".to_string(),
                 feature: format!(
-                    "Cypher 'DROP INDEX' queries on relationships. Indexes in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. DROP INDEX ON \"{target_graph}\".\"{type_name}\" or DROP INDEX \"{target_graph}\".<index_name>)."
+                    "Cypher 'DROP INDEX' queries on relationships. Indexes in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. DROP INDEX ON {quoted_graph}.\"{type_name}\" or DROP INDEX {quoted_graph}.<index_name>)."
                 ),
             });
         }
@@ -3108,15 +3081,11 @@ pub fn emit_node_drop_constraint_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             return Err(Error::UnsupportedDialect {
                 dialect: "Apache AGE".to_string(),
                 feature: format!(
-                    "Cypher 'DROP CONSTRAINT' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE \"{target_graph}\".\"{primary_label}\" DROP CONSTRAINT ...)."
+                    "Cypher 'DROP CONSTRAINT' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE {quoted_graph}.\"{primary_label}\" DROP CONSTRAINT ...)."
                 ),
             });
         }
@@ -3210,15 +3179,11 @@ pub fn emit_rel_drop_constraint_ddl_with_graph(
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            if !is_valid_age_graph_name(target_graph) {
-                return Err(Error::EmissionError(format!(
-                    "Invalid Apache AGE graph name '{target_graph}': must be 1-63 alphanumeric/underscore characters starting with a letter or underscore"
-                )));
-            }
+            let quoted_graph = crate::ident::age::quote_graph_name_schema(target_graph)?;
             return Err(Error::UnsupportedDialect {
                 dialect: "Apache AGE".to_string(),
                 feature: format!(
-                    "Cypher 'DROP CONSTRAINT' queries on relationships. Constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE \"{target_graph}\".\"{type_name}\" DROP CONSTRAINT ...)."
+                    "Cypher 'DROP CONSTRAINT' queries on relationships. Constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. ALTER TABLE {quoted_graph}.\"{type_name}\" DROP CONSTRAINT ...)."
                 ),
             });
         }

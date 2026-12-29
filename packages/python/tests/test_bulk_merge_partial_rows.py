@@ -208,7 +208,7 @@ def test_pandas_missing_column_and_null_cell() -> None:
 
 
 def test_partial_defaulted_and_full_groups_use_age_graph_name() -> None:
-    session = Session(dialect="age", graph_name="g2")
+    session = Session(dialect="age", graph_name="tenant_g2")
     plan = session.bulk_upsert(
         GroupedAcct,
         [
@@ -224,7 +224,7 @@ def test_partial_defaulted_and_full_groups_use_age_graph_name() -> None:
     for batch in plan.batches:
         row = batch.parameters["batch"][0]
         by_key[row["acc_no"]] = batch.statement
-        assert "cypher('g2'," in batch.statement
+        assert "cypher('tenant_g2'," in batch.statement
         assert "age_graph" not in batch.statement
 
     partial = by_key["P1"]

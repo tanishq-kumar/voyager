@@ -30,7 +30,7 @@ fn aggregate_in_match_where_is_invalid_clause_on_the_cypher_family_and_iso_gql()
         Dialect::Cypher25,
         Dialect::FalkorDb,
         Dialect::IsoGql,
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
     ] {
         let error = compile(
             aggregate_builder(),

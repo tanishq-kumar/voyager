@@ -11,6 +11,7 @@
 use voyager_ogm::ast::{AggregationFunc, BinaryOp, LiteralValue};
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::emitters::age::AgeEmitter;
+use voyager_ogm::error::ErrorCode;
 use voyager_ogm::visitor::AstVisitor;
 
 #[test]
@@ -124,7 +125,7 @@ fn test_age_variable_length_and_undirected_traversals() {
         .field("b", "name", None::<String>);
 
     let (a_h, r_h) = b_hops.build();
-    let mut age = AgeEmitter::new("g");
+    let mut age = AgeEmitter::new("age_graph");
     let res_h = age.visit_query(&a_h, r_h).unwrap();
     assert!(res_h.statement.contains("[:KNOWS*1..3]"));
 
@@ -244,22 +245,52 @@ fn test_age_invalid_graph_name_rejected() {
         .field("p", "name", None::<String>);
     let (arena, root) = b.build();
 
+    let long_name = "a".repeat(64);
     let invalid_names = [
         "x'); DROP",
         "",
+        "ab",
         "a b",
         "123start_with_digit",
-        "has-hyphen",
+        "has-hyphen-",
+        "has-dot.",
+        "zz_x.",
         "drop;--",
+        long_name.as_str(),
     ];
     for name in invalid_names {
         let mut emitter = AgeEmitter::new(name);
         let err = emitter.visit_query(&arena, root);
         assert!(err.is_err(), "Expected graph name '{name}' to be rejected");
-        let err_msg = err.unwrap_err().to_string();
+        let error = err.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidInput, "{name}: {error}");
+        let err_msg = error.to_string();
         assert!(
-            err_msg.contains("Invalid Apache AGE graph name"),
+            err_msg.contains("Invalid graph name"),
             "Unexpected error message for '{name}': {err_msg}"
+        );
+    }
+
+    for name in [
+        "age_graph",
+        "zz_graph_Mixed",
+        "zz_graph-a.b",
+        "zz_x.a",
+        "zz_x..a",
+        "zz_x-.a",
+        "zz_x_",
+        "zz_x0",
+    ] {
+        let mut emitter = AgeEmitter::new(name);
+        let compiled = emitter
+            .visit_query(&arena, root)
+            .unwrap_or_else(|error| panic!("Expected graph name '{name}' to be accepted: {error}"));
+        assert!(
+            compiled
+                .statement
+                .starts_with(&format!("SELECT * FROM cypher('{name}',")),
+            "{}",
+            compiled.statement
         );
     }
 }
@@ -326,6 +357,19 @@ fn test_age_ddl_graph_schema_targeting() {
         emit_node_index_ddl_with_graph(&doc_schema, "age", Some("production_graph")).unwrap();
     assert_eq!(custom_ddl.len(), 1);
     assert!(custom_ddl[0].contains("CREATE INDEX IF NOT EXISTS doc_ft_idx ON \"production_graph\".\"Doc\" USING gin (to_tsvector('english', (properties->>'title'::text)));"));
+
+    // 2b. Dots, hyphens and mixed case use one double-quoted schema identifier.
+    let dotted_ddl =
+        emit_node_index_ddl_with_graph(&doc_schema, "age", Some("zz_identpr4b-a.b")).unwrap();
+    assert_eq!(dotted_ddl.len(), 1);
+    assert!(dotted_ddl[0].contains("CREATE INDEX IF NOT EXISTS doc_ft_idx ON \"zz_identpr4b-a.b\".\"Doc\" USING gin (to_tsvector('english', (properties->>'title'::text)));"));
+    let mixed_ddl =
+        emit_node_index_ddl_with_graph(&doc_schema, "age", Some("zz_identpr4b_Mixed")).unwrap();
+    assert!(mixed_ddl[0].contains("ON \"zz_identpr4b_Mixed\".\"Doc\""));
+    assert_eq!(
+        emit_node_drop_index_ddl_with_graph(&doc_schema, "age", Some("zz_identpr4b-a.b")).unwrap(),
+        vec!["DROP INDEX IF EXISTS \"zz_identpr4b-a.b\".doc_ft_idx;"]
+    );
 
     // 3. Drop index statements
     let default_drop = emit_node_drop_index_ddl_with_graph(&doc_schema, "age", None).unwrap();

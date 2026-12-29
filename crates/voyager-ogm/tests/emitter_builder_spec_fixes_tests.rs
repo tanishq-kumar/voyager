@@ -23,7 +23,12 @@ fn age_not_in_and_in_empty_list_inline_empty_list() {
             .match_node(Some("p"), vec!["Person"])
             .where_property("p", "name", op, LiteralValue::List(vec![]))
             .field("p", "name", None::<String>);
-        let compiled = compile(&builder, Dialect::age("g"), &CompileOptions::default()).unwrap();
+        let compiled = compile(
+            &builder,
+            Dialect::age("age_graph"),
+            &CompileOptions::default(),
+        )
+        .unwrap();
         assert!(
             compiled.statement.contains(expected_fragment),
             "{}",
@@ -49,7 +54,12 @@ fn age_set_merge_inlines_map_and_refuses_parameter_map() {
             ]),
         )
         .field("w", "name", None::<String>);
-    let compiled = compile(&builder, Dialect::age("g"), &CompileOptions::default()).unwrap();
+    let compiled = compile(
+        &builder,
+        Dialect::age("age_graph"),
+        &CompileOptions::default(),
+    )
+    .unwrap();
     assert!(
         compiled
             .statement
@@ -73,7 +83,7 @@ fn age_set_merge_inlines_map_and_refuses_parameter_map() {
         .field("w", "name", None::<String>);
     let empty_compiled = compile(
         &empty_builder,
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         &CompileOptions::default(),
     )
     .unwrap();
@@ -90,7 +100,7 @@ fn age_set_merge_inlines_map_and_refuses_parameter_map() {
     param_builder.r#return().field("w", "name", None::<String>);
     let err = compile(
         &param_builder,
-        Dialect::age("g"),
+        Dialect::age("age_graph"),
         &CompileOptions::default(),
     )
     .expect_err("parameter map merge must be refused on AGE");
