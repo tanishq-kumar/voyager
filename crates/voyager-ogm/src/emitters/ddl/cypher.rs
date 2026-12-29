@@ -85,6 +85,146 @@ fn quote_cypher_object_name(kind: IdentKind, name: &str) -> Result<String> {
     ident::cypher::quote_ident(name)
 }
 
+fn format_cypher_constraint_stmt(
+    q_name: &str,
+    pattern: &str,
+    var: &str,
+    q_prop: &str,
+    clause: &str,
+    is_drop: bool,
+) -> String {
+    if is_drop {
+        format!("DROP CONSTRAINT {q_name} IF EXISTS")
+    } else {
+        format!(
+            "CREATE CONSTRAINT {q_name} IF NOT EXISTS FOR {pattern} REQUIRE {var}.{q_prop} {clause}"
+        )
+    }
+}
+
+#[cfg(feature = "migrations")]
+fn cypher_entity_var_and_pattern(
+    entity: crate::schema_ir::EntityKind,
+    q_label: &str,
+) -> (&'static str, String) {
+    match entity {
+        crate::schema_ir::EntityKind::Node => ("n", format!("(n:{q_label})")),
+        crate::schema_ir::EntityKind::Relationship => ("r", format!("()-[r:{q_label}]-()")),
+    }
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_cypher_single_constraint_ddl(
+    req: &super::SingleConstraintDdlRequest<'_>,
+) -> Result<Vec<String>> {
+    use crate::schema_ir::{ConstraintKind, EntityKind};
+
+    let q_label = ident::cypher::quote_ident(req.label_or_type)?;
+    let (var, pattern) = cypher_entity_var_and_pattern(req.entity, &q_label);
+    let mut stmts = Vec::with_capacity(req.properties.len());
+    for prop in req.properties {
+        let q_prop = ident::cypher::quote_ident(prop)?;
+        let kind_tag = match req.kind {
+            ConstraintKind::Unique => "unique",
+            ConstraintKind::Exists => "not_null",
+            ConstraintKind::Key => "key",
+            ConstraintKind::Type => "type",
+        };
+        let c_name = req
+            .name
+            .map(str::to_string)
+            .unwrap_or_else(|| match req.entity {
+                EntityKind::Node => cypher_constraint_name(req.label_or_type, prop, kind_tag),
+                EntityKind::Relationship => {
+                    cypher_rel_constraint_name(req.label_or_type, prop, kind_tag)
+                }
+            });
+        let q_name = quote_cypher_object_name(IdentKind::Constraint, &c_name)?;
+        let clause = match req.kind {
+            ConstraintKind::Unique => "IS UNIQUE".to_string(),
+            ConstraintKind::Exists => "IS NOT NULL".to_string(),
+            ConstraintKind::Key => match req.entity {
+                EntityKind::Node => "IS NODE KEY".to_string(),
+                EntityKind::Relationship => "IS RELATIONSHIP KEY".to_string(),
+            },
+            ConstraintKind::Type => {
+                let ft = req
+                    .property_type
+                    .map(crate::schema::FieldType::parse_str)
+                    .unwrap_or(crate::schema::FieldType::String);
+                format!(":: {}", field_type_to_neo4j(&ft))
+            }
+        };
+        stmts.push(format_cypher_constraint_stmt(
+            &q_name,
+            &pattern,
+            var,
+            &q_prop,
+            &clause,
+            req.is_drop,
+        ));
+    }
+    Ok(stmts)
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_cypher_multi_btree_index_ddl(
+    entity: crate::schema_ir::EntityKind,
+    owner: &str,
+    properties: &[String],
+    name: Option<&str>,
+    is_drop: bool,
+) -> Result<Vec<String>> {
+    use crate::schema_ir::EntityKind;
+
+    let q_owner = ident::cypher::quote_ident(owner)?;
+    let (var, pattern) = cypher_entity_var_and_pattern(entity, &q_owner);
+    let props_slug = properties.join("_");
+    let i_name = name.map(str::to_string).unwrap_or_else(|| match entity {
+        EntityKind::Node => cypher_index_name(owner, &props_slug),
+        EntityKind::Relationship => cypher_rel_index_name(owner, &props_slug),
+    });
+    let q_name = quote_cypher_object_name(IdentKind::Index, &i_name)?;
+    let cols = properties
+        .iter()
+        .map(|p| Ok(format!("{var}.{}", ident::cypher::quote_ident(p)?)))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    if is_drop {
+        Ok(vec![format!("DROP INDEX {q_name} IF EXISTS")])
+    } else {
+        Ok(vec![format!(
+            "CREATE INDEX {q_name} IF NOT EXISTS FOR {pattern} ON ({cols})"
+        )])
+    }
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_cypher_named_single_index_ddl(
+    entity: crate::schema_ir::EntityKind,
+    owner: &str,
+    prop: &str,
+    parsed_kind: IndexType,
+    explicit_name: &str,
+    is_drop: bool,
+) -> Result<Vec<String>> {
+    let q_owner = ident::cypher::quote_ident(owner)?;
+    let q_prop = ident::cypher::quote_ident(prop)?;
+    let q_idx = quote_cypher_object_name(IdentKind::Index, explicit_name)?;
+    if is_drop {
+        return Ok(vec![format!("DROP INDEX {q_idx} IF EXISTS")]);
+    }
+    let (var, pattern) = cypher_entity_var_and_pattern(entity, &q_owner);
+    let kw = match parsed_kind {
+        IndexType::Text => "TEXT INDEX",
+        IndexType::Point => "POINT INDEX",
+        _ => "INDEX",
+    };
+    Ok(vec![format!(
+        "CREATE {kw} {q_idx} IF NOT EXISTS FOR {pattern} ON ({var}.{q_prop})"
+    )])
+}
+
 fn emit_cypher_field_index(
     spec: &EntityDdlSpec<'_>,
     q_label: &str,
@@ -348,36 +488,35 @@ pub(crate) fn emit_cypher_entity_constraint_ddl(
         if field.unique || field.primary_key {
             let c_name = spec.cypher_constraint_name(db_name, "unique");
             let q_name = quote_cypher_object_name(IdentKind::Constraint, &c_name)?;
-            if is_drop {
-                statements.push(format!("DROP CONSTRAINT {q_name} IF EXISTS"));
-            } else {
-                statements.push(format!(
-                    "CREATE CONSTRAINT {q_name} IF NOT EXISTS FOR {pattern} REQUIRE {var}.{q_prop} IS UNIQUE"
-                ));
-            }
+            statements.push(format_cypher_constraint_stmt(
+                &q_name,
+                &pattern,
+                var,
+                &q_prop,
+                "IS UNIQUE",
+                is_drop,
+            ));
         }
         if field.emits_existence_constraint() {
             let c_name = spec.cypher_constraint_name(db_name, "not_null");
             let q_name = quote_cypher_object_name(IdentKind::Constraint, &c_name)?;
-            if is_drop {
-                statements.push(format!("DROP CONSTRAINT {q_name} IF EXISTS"));
-            } else {
-                statements.push(format!(
-                    "CREATE CONSTRAINT {q_name} IF NOT EXISTS FOR {pattern} REQUIRE {var}.{q_prop} IS NOT NULL"
-                ));
-            }
+            statements.push(format_cypher_constraint_stmt(
+                &q_name,
+                &pattern,
+                var,
+                &q_prop,
+                "IS NOT NULL",
+                is_drop,
+            ));
         }
         if include_type_constraints {
             let t_name = spec.cypher_constraint_name(db_name, "type");
             let q_name = quote_cypher_object_name(IdentKind::Constraint, &t_name)?;
-            if is_drop {
-                statements.push(format!("DROP CONSTRAINT {q_name} IF EXISTS"));
-            } else {
-                let neo4j_type = field_type_to_neo4j(&field.field_type);
-                statements.push(format!(
-                    "CREATE CONSTRAINT {q_name} IF NOT EXISTS FOR {pattern} REQUIRE {var}.{q_prop} :: {neo4j_type}"
-                ));
-            }
+            let neo4j_type = field_type_to_neo4j(&field.field_type);
+            let clause = format!(":: {neo4j_type}");
+            statements.push(format_cypher_constraint_stmt(
+                &q_name, &pattern, var, &q_prop, &clause, is_drop,
+            ));
         }
     }
     Ok(statements)

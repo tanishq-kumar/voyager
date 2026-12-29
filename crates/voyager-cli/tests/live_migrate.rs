@@ -3398,3 +3398,1065 @@ async fn live_neo4j_database_flag_selects_execution_database_and_rejects_missing
     );
     cleanup_neo4j(&uri_no_db, &[&label]).await;
 }
+
+#[tokio::test]
+async fn live_pg19_refuses_multi_statement_raw_step_and_applies_round_trip() {
+    if !require_or_skip("PostgreSQL 19", 5456) {
+        return;
+    }
+    let _guard = acquire_pg19_test_guard().await;
+    let pid = std::process::id();
+    let probe_table_a = format!("zz_ddlpr5b_pg_probe_a_{pid}");
+    let probe_table_b = format!("zz_ddlpr5b_pg_probe_b_{pid}");
+    let graph = format!("zz_ddlpr5b_pg_g_{pid}");
+    let label = format!("ZzDdlpr5bPgUser{pid}");
+    let table = label.to_ascii_lowercase();
+    let uri = format!(
+        "postgresql://postgres:voyagerpass123@{}:5456/voyager_graph?graph={graph}",
+        host()
+    );
+    cleanup_pg(
+        &uri,
+        Some(&graph),
+        &[&probe_table_a, &probe_table_b, &table],
+        "",
+    )
+    .await;
+
+    // 1. Multi-statement raw step must be refused before step 0 or bookkeeping runs.
+    let bad_dir = tempdir().unwrap();
+    write_rev(
+        bad_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b_multi",
+            "parent": null,
+            "upgrade": [
+                {
+                    "kind": "raw",
+                    "dialect": "sql",
+                    "statements": [format!("CREATE TABLE IF NOT EXISTS public.\"{probe_table_a}\" (id INT);")]
+                },
+                {
+                    "kind": "raw",
+                    "dialect": "sql",
+                    "statements": [format!(
+                        "SELECT 1; CREATE TABLE IF NOT EXISTS public.\"{probe_table_b}\" (id INT);"
+                    )]
+                }
+            ],
+            "downgrade": []
+        }),
+    );
+    let (_, err) = cli_err_json(&[
+        "migrate",
+        "apply",
+        "--uri",
+        &uri,
+        "--dir",
+        bad_dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(err["code"], "MIGRATION_ERROR", "{err}");
+
+    let mut conn = connect_any(&uri).await.unwrap();
+    for tbl in [&probe_table_a, &probe_table_b] {
+        let check = conn
+            .execute_with_mode(
+                "SELECT to_regclass($tbl)::text AS reg",
+                &HashMap::from([(
+                    "tbl".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(format!("public.\"{tbl}\""))),
+                )]),
+                ResultMode::Rows,
+            )
+            .await
+            .unwrap();
+        let reg = &check.result_rows.as_ref().unwrap()[0][0];
+        assert_eq!(
+            reg,
+            &ResultValue::Null,
+            "{tbl} must not be created: {reg:?}"
+        );
+    }
+    let _ = conn.close().await;
+
+    // 2. Normal declarative migration plans, applies, and downgrades cleanly.
+    let ok_dir = tempdir().unwrap();
+    let ok_dir_str = ok_dir.path().to_str().unwrap();
+    write_rev(
+        ok_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b_node",
+            "parent": null,
+            "upgrade": [
+                {
+                    "kind": "create_node",
+                    "name": label,
+                    "labels": [label],
+                    "primary_key": "id",
+                    "properties": {
+                        "id": {"type": "STRING", "primary_key": true, "nullable": false},
+                        "email": {"type": "STRING", "unique": true, "indexed": true}
+                    }
+                },
+                {
+                    "kind": "add_property",
+                    "entity": "node",
+                    "label_or_type": label,
+                    "property": "bio",
+                    "type": "STRING",
+                    "nullable": true,
+                    "indexed": true
+                }
+            ],
+            "downgrade": [
+                {
+                    "kind": "drop_property",
+                    "entity": "node",
+                    "label_or_type": label,
+                    "property": "bio"
+                },
+                {
+                    "kind": "drop_node",
+                    "name": label,
+                    "labels": [label],
+                    "primary_key": "id",
+                    "properties": {
+                        "id": {"type": "STRING", "primary_key": true, "nullable": false},
+                        "email": {"type": "STRING", "unique": true, "indexed": true}
+                    }
+                }
+            ]
+        }),
+    );
+
+    let planned = cli_ok_json(&["migrate", "plan", "--uri", &uri, "--dir", ok_dir_str]);
+    assert_eq!(planned["revisions"].as_array().unwrap().len(), 1);
+    let applied = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", ok_dir_str]);
+    assert_eq!(
+        applied["applied_revisions"],
+        json!(["0001_zz_ddlpr5b_node"])
+    );
+    let down = cli_ok_json(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        &uri,
+        "--dir",
+        ok_dir_str,
+        "--to",
+        "base",
+        "--allow-destructive",
+    ]);
+    assert_eq!(down["current_revision"], Value::Null);
+    cleanup_pg(
+        &uri,
+        Some(&graph),
+        &[&probe_table_a, &probe_table_b, &table],
+        "",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_age_refuses_multi_statement_raw_step_and_applies_round_trip() {
+    if !require_or_skip("Apache AGE", 5455) {
+        return;
+    }
+    let _guard = acquire_age_test_guard().await;
+    let pid = std::process::id();
+    let probe_table_a = format!("zz_ddlpr5b_age_probe_a_{pid}");
+    let probe_table_b = format!("zz_ddlpr5b_age_probe_b_{pid}");
+    let ok_table = format!("zz_ddlpr5b_age_ok_{pid}");
+    let uri = format!(
+        "age://postgres:voyagerpass123@{}:5455/voyager_graph",
+        host()
+    );
+    let cleanup_uri = format!(
+        "postgresql://postgres:voyagerpass123@{}:5455/voyager_graph",
+        host()
+    );
+    cleanup_pg(
+        &cleanup_uri,
+        None,
+        &[&probe_table_a, &probe_table_b, &ok_table],
+        "public.",
+    )
+    .await;
+
+    // 1. Multi-statement raw step must be refused before step 0 or bookkeeping runs.
+    let bad_dir = tempdir().unwrap();
+    write_rev(
+        bad_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b_age_multi",
+            "parent": null,
+            "upgrade": [
+                {
+                    "kind": "raw",
+                    "dialect": "age",
+                    "statements": [format!("CREATE TABLE IF NOT EXISTS public.\"{probe_table_a}\" (id INT);")]
+                },
+                {
+                    "kind": "raw",
+                    "dialect": "age",
+                    "statements": [format!(
+                        "SELECT 1; CREATE TABLE IF NOT EXISTS public.\"{probe_table_b}\" (id INT);"
+                    )]
+                }
+            ],
+            "downgrade": []
+        }),
+    );
+    let (_, err) = cli_err_json(&[
+        "migrate",
+        "apply",
+        "--uri",
+        &uri,
+        "--dir",
+        bad_dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(err["code"], "MIGRATION_ERROR", "{err}");
+
+    let mut conn = connect_any(&cleanup_uri).await.unwrap();
+    for tbl in [&probe_table_a, &probe_table_b] {
+        let check = conn
+            .execute_with_mode(
+                "SELECT to_regclass($tbl)::text AS reg",
+                &HashMap::from([(
+                    "tbl".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(format!("public.\"{tbl}\""))),
+                )]),
+                ResultMode::Rows,
+            )
+            .await
+            .unwrap();
+        let reg = &check.result_rows.as_ref().unwrap()[0][0];
+        assert_eq!(
+            reg,
+            &ResultValue::Null,
+            "{tbl} must not be created: {reg:?}"
+        );
+    }
+    let _ = conn.close().await;
+
+    // 2. Normal AGE migration plans, applies, and downgrades cleanly.
+    let ok_dir = tempdir().unwrap();
+    let ok_dir_str = ok_dir.path().to_str().unwrap();
+    write_rev(
+        ok_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b_age_ok",
+            "parent": null,
+            "upgrade": [{
+                "kind": "raw",
+                "dialect": "age",
+                "statement": format!("CREATE TABLE IF NOT EXISTS public.\"{ok_table}\" (id TEXT PRIMARY KEY);")
+            }],
+            "downgrade": [{
+                "kind": "raw",
+                "dialect": "age",
+                "statement": format!("DROP TABLE IF EXISTS public.\"{ok_table}\";")
+            }]
+        }),
+    );
+
+    let planned = cli_ok_json(&["migrate", "plan", "--uri", &uri, "--dir", ok_dir_str]);
+    assert_eq!(planned["revisions"].as_array().unwrap().len(), 1);
+    let applied = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", ok_dir_str]);
+    assert_eq!(
+        applied["applied_revisions"],
+        json!(["0001_zz_ddlpr5b_age_ok"])
+    );
+    let down = cli_ok_json(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        &uri,
+        "--dir",
+        ok_dir_str,
+        "--to",
+        "base",
+        "--allow-destructive",
+    ]);
+    assert_eq!(down["current_revision"], Value::Null);
+    cleanup_pg(
+        &cleanup_uri,
+        None,
+        &[&probe_table_a, &probe_table_b, &ok_table],
+        "public.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_pg19_camelcase_constraint_and_index_idempotent_and_drop() {
+    if !require_or_skip("PostgreSQL 19", 5456) {
+        return;
+    }
+    let _guard = acquire_pg19_test_guard().await;
+    let pid = std::process::id();
+    let graph = format!("zz_ddlpr5b2_pg_g_{pid}");
+    let label = format!("ZzDdlpr5b2PgCamel{pid}");
+    let table = label.to_ascii_lowercase();
+    let uq_name = format!("uq_{table}_firstName");
+    let idx_name = format!("idx_{table}_nickName");
+    let uri = format!(
+        "postgresql://postgres:voyagerpass123@{}:5456/voyager_graph?graph={graph}",
+        host()
+    );
+    cleanup_pg(&uri, Some(&graph), &[&table], "").await;
+
+    let mig_dir = tempdir().unwrap();
+    let mig_dir_str = mig_dir.path().to_str().unwrap();
+    write_rev(
+        mig_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b2_table",
+            "parent": null,
+            "upgrade": [{
+                "kind": "create_node",
+                "name": label,
+                "labels": [label],
+                "primary_key": "id",
+                "properties": {
+                    "id": {"type": "STRING", "primary_key": true, "nullable": false},
+                    "firstName": {"type": "STRING", "nullable": true},
+                    "nickName": {"type": "STRING", "nullable": true}
+                }
+            }],
+            "downgrade": [{
+                "kind": "drop_node",
+                "name": label,
+                "labels": [label],
+                "primary_key": "id",
+                "properties": {
+                    "id": {"type": "STRING", "primary_key": true, "nullable": false},
+                    "firstName": {"type": "STRING", "nullable": true},
+                    "nickName": {"type": "STRING", "nullable": true}
+                }
+            }]
+        }),
+    );
+    write_rev(
+        mig_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0002_zz_ddlpr5b2_camel_ddl",
+            "parent": "0001_zz_ddlpr5b2_table",
+            "upgrade": [
+                {
+                    "kind": "add_constraint",
+                    "entity": "node",
+                    "label_or_type": label,
+                    "properties": ["firstName"],
+                    "constraint_kind": "unique"
+                },
+                {
+                    "kind": "add_index",
+                    "entity": "node",
+                    "labels_or_types": [label],
+                    "properties": ["nickName"],
+                    "index_type": "BTREE"
+                }
+            ],
+            "downgrade": [
+                {
+                    "kind": "drop_index",
+                    "entity": "node",
+                    "labels_or_types": [label],
+                    "properties": ["nickName"],
+                    "index_type": "BTREE"
+                },
+                {
+                    "kind": "drop_constraint",
+                    "entity": "node",
+                    "label_or_type": label,
+                    "properties": ["firstName"],
+                    "constraint_kind": "unique"
+                }
+            ]
+        }),
+    );
+
+    let plan = cli_ok_json(&["migrate", "plan", "--uri", &uri, "--dir", mig_dir_str]);
+    let rev2_steps = plan["revisions"][1]["steps"].as_array().unwrap();
+    let uq_stmt = rev2_steps[0]["statements"][0].as_str().unwrap().to_string();
+    let idx_stmt = rev2_steps[1]["statements"][0].as_str().unwrap().to_string();
+    assert!(
+        uq_stmt.contains(&format!("ADD CONSTRAINT \"{uq_name}\" UNIQUE")),
+        "{uq_stmt}"
+    );
+    assert!(
+        idx_stmt.contains(&format!("CREATE INDEX IF NOT EXISTS \"{idx_name}\"")),
+        "{idx_stmt}"
+    );
+
+    let applied = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", mig_dir_str]);
+    assert_eq!(
+        applied["applied_revisions"],
+        json!(["0001_zz_ddlpr5b2_table", "0002_zz_ddlpr5b2_camel_ddl"])
+    );
+
+    let mut conn = connect_any(&uri).await.unwrap();
+    // Re-executing the compiled DO $voyager$ constraint block and CREATE INDEX must be idempotent.
+    conn.execute(&uq_stmt, &HashMap::new()).await.unwrap();
+    conn.execute(&idx_stmt, &HashMap::new()).await.unwrap();
+
+    let con_check = conn
+        .execute_with_mode(
+            "SELECT conname::text FROM pg_constraint WHERE conrelid = $tbl::regclass AND conname = $cname",
+            &HashMap::from([
+                (
+                    "tbl".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(format!("\"{table}\""))),
+                ),
+                (
+                    "cname".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(uq_name)),
+                ),
+            ]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(con_check.result_rows.as_ref().unwrap().len(), 1);
+
+    let idx_check = conn
+        .execute_with_mode(
+            "SELECT indexname::text FROM pg_indexes WHERE tablename = $tbl AND indexname = $iname",
+            &HashMap::from([
+                (
+                    "tbl".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(table)),
+                ),
+                (
+                    "iname".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(idx_name)),
+                ),
+            ]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(idx_check.result_rows.as_ref().unwrap().len(), 1);
+
+    // Downgrade rev 2 drops both mixed-case objects.
+    let down = cli_ok_json(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        &uri,
+        "--dir",
+        mig_dir_str,
+        "--to",
+        "0001_zz_ddlpr5b2_table",
+        "--allow-destructive",
+    ]);
+    assert_eq!(down["current_revision"], json!("0001_zz_ddlpr5b2_table"));
+
+    for (sql, param) in [
+        (
+            "SELECT count(*) FROM pg_constraint WHERE conrelid = $tbl::regclass AND conname = $name",
+            &uq_name,
+        ),
+        (
+            "SELECT count(*) FROM pg_indexes WHERE tablename = $t AND indexname = $name",
+            &idx_name,
+        ),
+    ] {
+        let res = conn
+            .execute_with_mode(
+                sql,
+                &HashMap::from([
+                    (
+                        "tbl".to_string(),
+                        voyager_drivers::ParamValue::Json(json!(format!("\"{table}\""))),
+                    ),
+                    (
+                        "t".to_string(),
+                        voyager_drivers::ParamValue::Json(json!(table)),
+                    ),
+                    (
+                        "name".to_string(),
+                        voyager_drivers::ParamValue::Json(json!(param)),
+                    ),
+                ]),
+                ResultMode::Rows,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.result_rows.as_ref().unwrap()[0][0], ResultValue::Int(0));
+    }
+
+    // Also verify an object created with the previous quoted mixed-case form is found and dropped by DROP.
+    conn.execute(
+        &format!("ALTER TABLE \"{table}\" ADD CONSTRAINT \"{uq_name}\" UNIQUE (\"firstName\");"),
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        &format!("CREATE INDEX \"{idx_name}\" ON \"{table}\" (\"nickName\");"),
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let drop_legacy_dir = tempdir().unwrap();
+    let drop_legacy_str = drop_legacy_dir.path().to_str().unwrap();
+    write_rev(
+        drop_legacy_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b2_drop_legacy",
+            "parent": null,
+            "upgrade": [
+                {
+                    "kind": "drop_constraint",
+                    "entity": "node",
+                    "label_or_type": label,
+                    "properties": ["firstName"],
+                    "constraint_kind": "unique"
+                },
+                {
+                    "kind": "drop_index",
+                    "entity": "node",
+                    "labels_or_types": [label],
+                    "properties": ["nickName"],
+                    "index_type": "BTREE"
+                }
+            ],
+            "downgrade": []
+        }),
+    );
+    // Reset migration table so drop_legacy runs cleanly on the existing table.
+    exec_ignore(&mut conn, "TRUNCATE TABLE \"__voyager_migrations\";").await;
+    cli_ok_json(&[
+        "migrate",
+        "apply",
+        "--uri",
+        &uri,
+        "--dir",
+        drop_legacy_str,
+        "--allow-destructive",
+    ]);
+
+    let con_after = conn
+        .execute_with_mode(
+            "SELECT count(*) FROM pg_constraint WHERE conrelid = $tbl::regclass AND conname = $name",
+            &HashMap::from([
+                (
+                    "tbl".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(format!("\"{table}\""))),
+                ),
+                (
+                    "name".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(uq_name)),
+                ),
+            ]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        con_after.result_rows.as_ref().unwrap()[0][0],
+        ResultValue::Int(0)
+    );
+    let idx_after = conn
+        .execute_with_mode(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = $t AND indexname = $name",
+            &HashMap::from([
+                (
+                    "t".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(table)),
+                ),
+                (
+                    "name".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(idx_name)),
+                ),
+            ]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        idx_after.result_rows.as_ref().unwrap()[0][0],
+        ResultValue::Int(0)
+    );
+    let _ = conn.close().await;
+    cleanup_pg(&uri, Some(&graph), &[&table], "").await;
+}
+
+#[tokio::test]
+async fn live_age_camelcase_fulltext_index_idempotent_and_drop() {
+    if !require_or_skip("Apache AGE", 5455) {
+        return;
+    }
+    let _guard = acquire_age_test_guard().await;
+    let pid = std::process::id();
+    let graph = format!("zz_ddlpr5b2_age_g_{pid}");
+    let label = format!("ZzDdlpr5b2AgeUser{pid}");
+    let idx_name = format!("idx_{label}_firstName_fts");
+    let age_uri = format!(
+        "age://postgres:voyagerpass123@{}:5455/voyager_graph?graph={graph}",
+        host()
+    );
+    let pg_uri = format!(
+        "postgresql://postgres:voyagerpass123@{}:5455/voyager_graph",
+        host()
+    );
+
+    let mut pg_conn = connect_any(&pg_uri).await.unwrap();
+    exec_ignore(&mut pg_conn, "LOAD 'age';").await;
+    exec_ignore(
+        &mut pg_conn,
+        "SET search_path = ag_catalog, \"$user\", public;",
+    )
+    .await;
+    exec_ignore(
+        &mut pg_conn,
+        &format!("SELECT ag_catalog.drop_graph('{graph}', true);"),
+    )
+    .await;
+    pg_conn
+        .execute(
+            &format!("SELECT ag_catalog.create_graph('{graph}');"),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+    pg_conn
+        .execute(
+            &format!(
+                "SELECT * FROM ag_catalog.cypher('{graph}', $$ CREATE (n:{label} {{id: '1', firstName: 'Ada'}}) RETURN n $$) AS (n ag_catalog.agtype);"
+            ),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+    cleanup_pg(&pg_uri, None, &[], "public.").await;
+
+    let mig_dir = tempdir().unwrap();
+    let mig_dir_str = mig_dir.path().to_str().unwrap();
+    write_rev(
+        mig_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b2_age_ft",
+            "parent": null,
+            "upgrade": [{
+                "kind": "add_index",
+                "entity": "node",
+                "labels_or_types": [label],
+                "properties": ["firstName"],
+                "index_type": "FULLTEXT",
+                "name": idx_name
+            }],
+            "downgrade": [{
+                "kind": "drop_index",
+                "entity": "node",
+                "labels_or_types": [label],
+                "properties": ["firstName"],
+                "index_type": "FULLTEXT",
+                "name": idx_name
+            }]
+        }),
+    );
+
+    let plan = cli_ok_json(&["migrate", "plan", "--uri", &age_uri, "--dir", mig_dir_str]);
+    let create_stmt = plan["revisions"][0]["steps"][0]["statements"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        create_stmt.starts_with(&format!(
+            "CREATE INDEX IF NOT EXISTS \"{idx_name}\" ON \"{graph}\".\"{label}\""
+        )),
+        "{create_stmt}"
+    );
+
+    cli_ok_json(&["migrate", "apply", "--uri", &age_uri, "--dir", mig_dir_str]);
+    // Re-executing CREATE INDEX IF NOT EXISTS is idempotent.
+    pg_conn
+        .execute(&create_stmt, &HashMap::new())
+        .await
+        .unwrap();
+
+    let present = pg_conn
+        .execute_with_mode(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = $g AND indexname = $i",
+            &HashMap::from([
+                (
+                    "g".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(graph)),
+                ),
+                (
+                    "i".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(idx_name)),
+                ),
+            ]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        present.result_rows.as_ref().unwrap()[0][0],
+        ResultValue::Int(1)
+    );
+
+    // Downgrade drops the mixed-case index.
+    cli_ok_json(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        &age_uri,
+        "--dir",
+        mig_dir_str,
+        "--to",
+        "base",
+        "--allow-destructive",
+    ]);
+    let gone = pg_conn
+        .execute_with_mode(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = $g AND indexname = $i",
+            &HashMap::from([
+                (
+                    "g".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(graph)),
+                ),
+                (
+                    "i".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(idx_name)),
+                ),
+            ]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gone.result_rows.as_ref().unwrap()[0][0],
+        ResultValue::Int(0)
+    );
+
+    // Create using previous quoted mixed-case form, then drop via migration DropIndex.
+    pg_conn
+        .execute(
+            &format!(
+                "CREATE INDEX \"{idx_name}\" ON \"{graph}\".\"{label}\" USING gin (to_tsvector('english', (properties->>'firstName'::text)));"
+            ),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let drop_dir = tempdir().unwrap();
+    let drop_dir_str = drop_dir.path().to_str().unwrap();
+    write_rev(
+        drop_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b2_age_drop_legacy",
+            "parent": null,
+            "upgrade": [{
+                "kind": "drop_index",
+                "entity": "node",
+                "labels_or_types": [label],
+                "properties": ["firstName"],
+                "index_type": "FULLTEXT",
+                "name": idx_name
+            }],
+            "downgrade": []
+        }),
+    );
+    cli_ok_json(&[
+        "migrate",
+        "apply",
+        "--uri",
+        &age_uri,
+        "--dir",
+        drop_dir_str,
+        "--allow-destructive",
+    ]);
+    let gone_legacy = pg_conn
+        .execute_with_mode(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = $g AND indexname = $i",
+            &HashMap::from([
+                (
+                    "g".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(graph)),
+                ),
+                (
+                    "i".to_string(),
+                    voyager_drivers::ParamValue::Json(json!(idx_name)),
+                ),
+            ]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gone_legacy.result_rows.as_ref().unwrap()[0][0],
+        ResultValue::Int(0)
+    );
+
+    exec_ignore(
+        &mut pg_conn,
+        &format!("SELECT ag_catalog.drop_graph('{graph}', true);"),
+    )
+    .await;
+    let _ = pg_conn.close().await;
+    cleanup_pg(&pg_uri, None, &[], "public.").await;
+}
+
+#[tokio::test]
+async fn live_pg19_unreserved_keyword_object_names_stay_caution_and_drop() {
+    if !require_or_skip("PostgreSQL 19", 5456) {
+        return;
+    }
+    let _guard = acquire_pg19_test_guard().await;
+    let pid = std::process::id();
+    let label = format!("ZzDdlpr5b3PgKw{pid}");
+    let table = label.to_ascii_lowercase();
+    let uri = format!(
+        "postgresql://postgres:voyagerpass123@{}:5456/voyager_graph",
+        host()
+    );
+    cleanup_pg(&uri, None, &[&table], "").await;
+
+    let mig_dir = tempdir().unwrap();
+    let mig_dir_str = mig_dir.path().to_str().unwrap();
+    write_rev(
+        mig_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_zz_ddlpr5b3_table",
+            "parent": null,
+            "upgrade": [{
+                "kind": "create_node",
+                "name": label,
+                "labels": [label],
+                "properties": {
+                    "id": {"type": "STRING", "nullable": false},
+                    "email": {"type": "STRING", "nullable": true},
+                    "tag": {"type": "STRING", "nullable": true},
+                    "body": {"type": "STRING", "nullable": true}
+                }
+            }],
+            "downgrade": [{
+                "kind": "drop_node",
+                "name": label,
+                "labels": [label],
+                "properties": {
+                    "id": {"type": "STRING", "nullable": false},
+                    "email": {"type": "STRING", "nullable": true},
+                    "tag": {"type": "STRING", "nullable": true},
+                    "body": {"type": "STRING", "nullable": true}
+                }
+            }]
+        }),
+    );
+    write_rev(
+        mig_dir.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0002_zz_ddlpr5b3_kw_objects",
+            "parent": "0001_zz_ddlpr5b3_table",
+            "upgrade": [
+                {
+                    "kind": "add_constraint",
+                    "entity": "node",
+                    "label_or_type": label,
+                    "properties": ["id"],
+                    "constraint_kind": "key",
+                    "name": "update"
+                },
+                {
+                    "kind": "add_index",
+                    "entity": "node",
+                    "labels_or_types": [label],
+                    "properties": ["email", "tag"],
+                    "index_type": "BTREE",
+                    "name": "delete"
+                },
+                {
+                    "kind": "add_index",
+                    "entity": "node",
+                    "labels_or_types": [label],
+                    "properties": ["body"],
+                    "index_type": "FULLTEXT",
+                    "name": "return"
+                }
+            ],
+            "downgrade": [
+                {
+                    "kind": "drop_index",
+                    "entity": "node",
+                    "labels_or_types": [label],
+                    "properties": ["body"],
+                    "index_type": "FULLTEXT",
+                    "name": "return"
+                },
+                {
+                    "kind": "drop_index",
+                    "entity": "node",
+                    "labels_or_types": [label],
+                    "properties": ["email", "tag"],
+                    "index_type": "BTREE",
+                    "name": "delete"
+                },
+                {
+                    "kind": "drop_constraint",
+                    "entity": "node",
+                    "label_or_type": label,
+                    "properties": ["id"],
+                    "constraint_kind": "key",
+                    "name": "update"
+                }
+            ]
+        }),
+    );
+
+    let plan = cli_ok_json(&[
+        "migrate",
+        "plan",
+        "--uri",
+        &uri,
+        "--dir",
+        mig_dir_str,
+        "--protected",
+    ]);
+    let rev2_steps = plan["revisions"][1]["steps"].as_array().unwrap();
+    assert_eq!(rev2_steps[0]["safety"], "caution");
+    assert_eq!(rev2_steps[1]["safety"], "safe");
+    assert_eq!(rev2_steps[2]["safety"], "safe");
+    let stmts_0: Vec<&str> = rev2_steps[0]["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.as_str())
+        .collect();
+    let stmts_1: Vec<&str> = rev2_steps[1]["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.as_str())
+        .collect();
+    let stmts_2: Vec<&str> = rev2_steps[2]["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.as_str())
+        .collect();
+    assert!(
+        stmts_0
+            .iter()
+            .any(|s| s.contains("ADD CONSTRAINT \"update\" PRIMARY KEY")),
+        "{stmts_0:?}"
+    );
+    assert!(
+        stmts_1
+            .iter()
+            .any(|s| s.contains("CREATE INDEX IF NOT EXISTS \"delete\"")),
+        "{stmts_1:?}"
+    );
+    assert!(
+        stmts_2
+            .iter()
+            .any(|s| s.contains("CREATE INDEX IF NOT EXISTS \"return\"")),
+        "{stmts_2:?}"
+    );
+
+    let applied = cli_ok_json(&[
+        "migrate",
+        "apply",
+        "--uri",
+        &uri,
+        "--dir",
+        mig_dir_str,
+        "--protected",
+    ]);
+    assert_eq!(
+        applied["applied_revisions"],
+        json!(["0001_zz_ddlpr5b3_table", "0002_zz_ddlpr5b3_kw_objects"])
+    );
+
+    let mut conn = connect_any(&uri).await.unwrap();
+    let con_check = conn
+        .execute_with_mode(
+            "SELECT conname::text FROM pg_constraint WHERE conrelid = $tbl::regclass AND conname = 'update'",
+            &HashMap::from([(
+                "tbl".to_string(),
+                voyager_drivers::ParamValue::Json(json!(format!("\"{table}\""))),
+            )]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(con_check.result_rows.as_ref().unwrap().len(), 1);
+
+    let idx_check = conn
+        .execute_with_mode(
+            "SELECT indexname::text FROM pg_indexes WHERE tablename = $tbl AND indexname IN ('delete', 'return') ORDER BY 1",
+            &HashMap::from([(
+                "tbl".to_string(),
+                voyager_drivers::ParamValue::Json(json!(table)),
+            )]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(idx_check.result_rows.as_ref().unwrap().len(), 2);
+
+    let down = cli_ok_json(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        &uri,
+        "--dir",
+        mig_dir_str,
+        "--to",
+        "0001_zz_ddlpr5b3_table",
+        "--allow-destructive",
+    ]);
+    assert_eq!(down["current_revision"], json!("0001_zz_ddlpr5b3_table"));
+
+    let idx_gone = conn
+        .execute_with_mode(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = $tbl AND indexname IN ('delete', 'return')",
+            &HashMap::from([(
+                "tbl".to_string(),
+                voyager_drivers::ParamValue::Json(json!(table)),
+            )]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        idx_gone.result_rows.as_ref().unwrap()[0][0],
+        ResultValue::Int(0)
+    );
+
+    let con_gone = conn
+        .execute_with_mode(
+            "SELECT count(*) FROM pg_constraint WHERE conrelid = $tbl::regclass AND conname = 'update'",
+            &HashMap::from([(
+                "tbl".to_string(),
+                voyager_drivers::ParamValue::Json(json!(format!("\"{table}\""))),
+            )]),
+            ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        con_gone.result_rows.as_ref().unwrap()[0][0],
+        ResultValue::Int(0)
+    );
+
+    let _ = conn.close().await;
+    cleanup_pg(&uri, None, &[&table], "").await;
+}

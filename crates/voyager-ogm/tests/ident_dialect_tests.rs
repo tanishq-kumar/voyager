@@ -4,8 +4,13 @@ use proptest::prelude::*;
 use voyager_lex::{DialectConfig, Lexer, TokenKind};
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::emitters::SqlPgqEmitter;
+use voyager_ogm::emitters::ddl::{
+    emit_node_constraint_ddl, emit_node_drop_constraint_ddl, emit_node_drop_index_ddl,
+    emit_node_drop_index_ddl_with_graph, emit_node_index_ddl, emit_node_index_ddl_with_graph,
+};
 use voyager_ogm::error::{Error, ErrorCode};
-use voyager_ogm::ident;
+use voyager_ogm::ident::{self, IdentKind};
+use voyager_ogm::schema::{FieldDescriptor, FieldType, FullTextIndexConfig, NodeSchema};
 use voyager_ogm::visitor::AstVisitor;
 
 fn token_texts(source: &str, dialect: DialectConfig) -> Vec<(TokenKind, String)> {
@@ -147,6 +152,226 @@ fn sql_pgq_quoting_always_double_quotes_and_preserves_valid_quoted_segments() {
     let collision = ident::sql_pgq::dollar_quote("x $voyager$ y", "voyager");
     assert!(collision.starts_with("$voyager_1$"));
     assert!(collision.ends_with("$voyager_1$"));
+}
+
+#[test]
+fn sql_pgq_and_duckdb_object_quoting_handles_lowercase_mixed_case_reserved_and_non_plain() {
+    // 1. Lowercase plain non-reserved names stay unquoted (byte-identical).
+    for name in ["uq_user_email", "idx_user_age", "_seq_1", "user_pkey"] {
+        assert_eq!(
+            ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Constraint, name).unwrap(),
+            name
+        );
+        assert_eq!(
+            ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, name).unwrap(),
+            name
+        );
+    }
+
+    // 2. Mixed-case names are double-quoted to preserve case.
+    for name in [
+        "uq_user_firstName",
+        "idx_User_email",
+        "User",
+        "seq_Places_id",
+    ] {
+        let expected = format!("\"{name}\"");
+        assert_eq!(
+            ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Constraint, name).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ident::duckdb::quote_object_ident_if_needed(IdentKind::Sequence, name).unwrap(),
+            expected
+        );
+    }
+
+    // 3. All keywords (reserved and unreserved) are double-quoted per engine.
+    for kw in [
+        "select",
+        "order",
+        "constraint",
+        "concurrently",
+        "table",
+        "user",
+        "update",
+        "delete",
+        "copy",
+        "merge",
+        "set",
+        "alter",
+        "truncate",
+        "execute",
+        "call",
+        "match",
+    ] {
+        let expected = format!("\"{kw}\"");
+        assert_eq!(
+            ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, kw).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, kw).unwrap(),
+            expected
+        );
+    }
+    // Engine-specific keywords:
+    // - "return" and "graph" are PostgreSQL keywords but not DuckDB keywords.
+    for pg_only in ["return", "graph"] {
+        assert_eq!(
+            ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, pg_only).unwrap(),
+            format!("\"{pg_only}\"")
+        );
+        assert_eq!(
+            ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, pg_only).unwrap(),
+            pg_only
+        );
+    }
+    // - "pivot" and "qualify" are DuckDB keywords but not PostgreSQL keywords.
+    for duck_only in ["pivot", "qualify"] {
+        assert_eq!(
+            ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, duck_only).unwrap(),
+            format!("\"{duck_only}\"")
+        );
+        assert_eq!(
+            ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, duck_only).unwrap(),
+            duck_only
+        );
+    }
+
+    // 4. Non-plain names are double-quoted with embedded quotes doubled.
+    for (raw, expected) in [
+        ("uq-user email", "\"uq-user email\""),
+        ("1abc", "\"1abc\""),
+        ("a\"b", "\"a\"\"b\""),
+        ("Setúbal", "\"Setúbal\""),
+    ] {
+        assert_eq!(
+            ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, raw).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, raw).unwrap(),
+            expected
+        );
+    }
+
+    // 5. Empty, NUL, and line breaks are rejected with InvalidInput.
+    for invalid in ["", "a\0b", "a\nb", "a\rb"] {
+        assert_eq!(
+            ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, invalid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            ident::duckdb::quote_object_ident_if_needed(IdentKind::Index, invalid)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidInput
+        );
+    }
+
+    // 6. End-to-end DDL emitter check: lowercase plain stays unquoted, camelCase & reserved quoted.
+    let node = NodeSchema::new("User", vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
+        .with_field(FieldDescriptor::new("email", FieldType::String).unique())
+        .with_field(FieldDescriptor::new("firstName", FieldType::String).unique())
+        .with_field(FieldDescriptor::new("age", FieldType::Int64).indexed())
+        .with_field(FieldDescriptor::new("nickName", FieldType::String).indexed())
+        .with_fulltext_index(FullTextIndexConfig::new(
+            "select",
+            vec!["firstName".to_string()],
+        ));
+
+    let pg_constraints = emit_node_constraint_ddl(&node, "postgres", false).unwrap();
+    assert_eq!(pg_constraints.len(), 2);
+    let pg_email_uq = pg_constraints
+        .iter()
+        .find(|s| s.contains("uq_user_email"))
+        .unwrap();
+    assert!(pg_email_uq.contains("WHERE conname = 'uq_user_email'"));
+    assert!(pg_email_uq.contains("ADD CONSTRAINT uq_user_email UNIQUE (\"email\")"));
+    let pg_first_uq = pg_constraints
+        .iter()
+        .find(|s| s.contains("uq_user_firstName"))
+        .unwrap();
+    assert!(pg_first_uq.contains("WHERE conname = 'uq_user_firstName'"));
+    assert!(pg_first_uq.contains("ADD CONSTRAINT \"uq_user_firstName\" UNIQUE (\"firstName\")"));
+
+    let pg_drop_constraints = emit_node_drop_constraint_ddl(&node, "postgres", false).unwrap();
+    assert!(
+        pg_drop_constraints
+            .contains(&"ALTER TABLE \"user\" DROP CONSTRAINT IF EXISTS uq_user_email;".to_string())
+    );
+    assert!(pg_drop_constraints.contains(
+        &"ALTER TABLE \"user\" DROP CONSTRAINT IF EXISTS \"uq_user_firstName\";".to_string()
+    ));
+
+    let pg_indexes = emit_node_index_ddl(&node, "postgres").unwrap();
+    assert!(
+        pg_indexes.contains(
+            &"CREATE INDEX IF NOT EXISTS idx_user_age ON \"user\" (\"age\");".to_string()
+        )
+    );
+    assert!(pg_indexes.contains(
+        &"CREATE INDEX IF NOT EXISTS \"idx_user_nickName\" ON \"user\" (\"nickName\");".to_string()
+    ));
+    assert!(
+        pg_indexes
+            .iter()
+            .any(|s| s.starts_with("CREATE INDEX IF NOT EXISTS \"select\" ON \"user\" USING gin"))
+    );
+
+    let pg_drop_indexes = emit_node_drop_index_ddl(&node, "postgres").unwrap();
+    assert!(pg_drop_indexes.contains(&"DROP INDEX IF EXISTS idx_user_age;".to_string()));
+    assert!(pg_drop_indexes.contains(&"DROP INDEX IF EXISTS \"idx_user_nickName\";".to_string()));
+    assert!(pg_drop_indexes.contains(&"DROP INDEX IF EXISTS \"select\";".to_string()));
+
+    let duck_constraints = emit_node_constraint_ddl(&node, "duckdb", false).unwrap();
+    assert!(duck_constraints.contains(
+        &"CREATE UNIQUE INDEX IF NOT EXISTS uq_user_email ON \"user\" (\"email\");".to_string()
+    ));
+    assert!(
+        duck_constraints.contains(
+            &"CREATE UNIQUE INDEX IF NOT EXISTS \"uq_user_firstName\" ON \"user\" (\"firstName\");"
+                .to_string()
+        )
+    );
+
+    let duck_drop_constraints = emit_node_drop_constraint_ddl(&node, "duckdb", false).unwrap();
+    assert!(duck_drop_constraints.contains(&"DROP INDEX IF EXISTS uq_user_email;".to_string()));
+    assert!(
+        duck_drop_constraints.contains(&"DROP INDEX IF EXISTS \"uq_user_firstName\";".to_string())
+    );
+
+    let duck_indexes = emit_node_index_ddl(&node, "duckdb").unwrap();
+    assert!(
+        duck_indexes.contains(
+            &"CREATE INDEX IF NOT EXISTS idx_user_age ON \"user\" (\"age\");".to_string()
+        )
+    );
+    assert!(duck_indexes.contains(
+        &"CREATE INDEX IF NOT EXISTS \"idx_user_nickName\" ON \"user\" (\"nickName\");".to_string()
+    ));
+
+    let age_ft_node = NodeSchema::new("User", vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
+        .with_fulltext_index(FullTextIndexConfig::new(
+            "idx_User_firstName_fts",
+            vec!["firstName".to_string()],
+        ));
+    let age_indexes =
+        emit_node_index_ddl_with_graph(&age_ft_node, "age", Some("age_graph")).unwrap();
+    assert!(age_indexes[0].starts_with(
+        "CREATE INDEX IF NOT EXISTS \"idx_User_firstName_fts\" ON \"age_graph\".\"User\""
+    ));
+    let age_drop_indexes =
+        emit_node_drop_index_ddl_with_graph(&age_ft_node, "age", Some("age_graph")).unwrap();
+    assert_eq!(
+        age_drop_indexes,
+        vec!["DROP INDEX IF EXISTS \"age_graph\".\"idx_User_firstName_fts\";"]
+    );
 }
 
 #[test]

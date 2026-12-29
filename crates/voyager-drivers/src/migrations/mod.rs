@@ -3526,17 +3526,18 @@ async fn check_pre_lock_guardrails_and_noop(
         None => true,
         Some(prog) => !options.resume || prog.status != "bookkeeping_pending",
     };
+    let mut pre_plan = compile_plan(
+        chain,
+        direction,
+        pre_from.as_deref(),
+        pre_effective_to.as_deref(),
+        ctx.target,
+        &pre_compile_opts,
+    )?;
+    let scs = ctx.conn.standard_conforming_strings();
+    reclassify_plan_for_scs(&mut pre_plan, chain, direction, scs, &pre_compile_opts)?;
+    validate_pg_plan_single_statements(&pre_plan, ctx.backend, scs)?;
     if pre_needs_guardrail_check {
-        let mut pre_plan = compile_plan(
-            chain,
-            direction,
-            pre_from.as_deref(),
-            pre_effective_to.as_deref(),
-            ctx.target,
-            &pre_compile_opts,
-        )?;
-        let scs = ctx.conn.standard_conforming_strings();
-        reclassify_plan_for_scs(&mut pre_plan, chain, direction, scs, &pre_compile_opts)?;
         check_plan_guardrails(&pre_plan, &pre_compile_opts)?;
         if pre_progress.is_none()
             && pre_plan.is_empty()
@@ -4075,6 +4076,7 @@ async fn execute_under_lock(
     }
 
     check_plan_guardrails(&compiled_plan, &compile_opts)?;
+    validate_pg_plan_single_statements(&compiled_plan, ctx.backend, scs)?;
     let repair_statements = ensure_graph_repair(ctx, &compiled_plan, fence).await?;
 
     if compiled_plan.is_empty() && in_progress.is_none() {
@@ -4136,6 +4138,61 @@ fn pgq_graph_exists_sql() -> &'static str {
     "SELECT 1 FROM pg_class c WHERE c.oid = to_regclass($graph) AND c.relkind = 'g' LIMIT 1;"
 }
 
+/// Verifies that a single PostgreSQL migration DDL string contains exactly one SQL statement.
+fn ensure_single_pg_migration_statement(
+    stmt: &str,
+    backend: BackendDialect,
+    standard_conforming_strings: bool,
+) -> Result<()> {
+    let cfg = match backend {
+        BackendDialect::PostgresPgq => DialectConfig::sql_postgres(standard_conforming_strings),
+        BackendDialect::Age => DialectConfig::sql_postgres_age(standard_conforming_strings),
+        _ => return Ok(()),
+    };
+    let mut code_statements = 0usize;
+    let mut has_error = false;
+    for span in voyager_lex::split_statements(stmt, cfg) {
+        has_error |= span.has_error;
+        if span.has_code {
+            code_statements += 1;
+        }
+    }
+    if has_error {
+        return Err(NetError::CoreError(Error::MigrationError(
+            "Refusing PostgreSQL migration statement with unterminated or invalid lexical syntax"
+                .to_string(),
+        )));
+    }
+    if code_statements != 1 {
+        return Err(NetError::CoreError(Error::MigrationError(format!(
+            "PostgreSQL migration DDL steps must contain exactly one SQL statement per step entry (found {code_statements} statements)"
+        ))));
+    }
+    Ok(())
+}
+
+/// Validates every statement in a PostgreSQL migration plan before any DDL is sent.
+fn validate_pg_plan_single_statements(
+    plan: &MigrationPlan,
+    backend: BackendDialect,
+    standard_conforming_strings: bool,
+) -> Result<()> {
+    if !backend.is_sql() {
+        return Ok(());
+    }
+    for stmt in &plan.graph_repair_ddl {
+        ensure_single_pg_migration_statement(stmt, backend, standard_conforming_strings)?;
+    }
+    for rev in &plan.revisions {
+        for step in &rev.steps {
+            for stmt in &step.statements {
+                ensure_single_pg_migration_statement(stmt, backend, standard_conforming_strings)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Recreates a missing PostgreSQL SQL/PGQ graph before in-place graph changes run.
 async fn ensure_graph_repair(
     ctx: &mut LockedRunTarget<'_>,
@@ -4175,6 +4232,11 @@ async fn ensure_graph_repair(
             statement = %stmt,
             "Executing property graph repair statement"
         );
+        ensure_single_pg_migration_statement(
+            stmt,
+            ctx.backend,
+            ctx.conn.standard_conforming_strings(),
+        )?;
         exec_query(ctx.conn, stmt, &HashMap::new(), ctx.exec_opts).await?;
         executed += 1;
     }
@@ -4281,6 +4343,11 @@ async fn execute_plan_locked(
                             "Compiled migration statement text"
                         );
                     }
+                    ensure_single_pg_migration_statement(
+                        stmt,
+                        ctx.backend,
+                        ctx.conn.standard_conforming_strings(),
+                    )?;
                     let res = exec_query(ctx.conn, stmt, &HashMap::new(), ctx.exec_opts).await;
                     if let Err(err) = res {
                         if is_idempotent_ddl_error(
@@ -7215,6 +7282,371 @@ mod tests {
         .await
         .unwrap();
         assert!(outcome.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_pg_statement_validator_accepts_declarative_emitter_steps_and_refuses_multi_statement()
+    {
+        use std::collections::BTreeMap;
+        use voyager_ogm::EntityKind;
+        use voyager_ogm::migrations::{
+            MigrationRevision, MigrationStep, NodeStepSpec, PropertyStepSpec, RelationshipStepSpec,
+        };
+        use voyager_ogm::schema_ir::ConstraintKind;
+
+        let mut props = BTreeMap::new();
+        props.insert(
+            "id".to_string(),
+            PropertyStepSpec::new()
+                .with_type_name("INTEGER")
+                .with_nullable(false)
+                .with_primary_key(true),
+        );
+        props.insert(
+            "email".to_string(),
+            PropertyStepSpec::new()
+                .with_type_name("STRING")
+                .with_nullable(false)
+                .with_unique(true)
+                .with_indexed(true),
+        );
+        let node = NodeStepSpec::new("ZzSingleStmtUser")
+            .with_primary_key(Some("id".to_string()))
+            .with_properties(props);
+        let rel = RelationshipStepSpec::new("ZZ_SINGLE_REL").with_endpoints(
+            vec!["ZzSingleStmtUser".to_string()],
+            vec!["ZzSingleStmtUser".to_string()],
+        );
+
+        let rev = MigrationRevision::new("0001_decl")
+            .with_upgrade(vec![
+                MigrationStep::CreateNode(node.clone()),
+                MigrationStep::CreateRelationship(rel.clone()),
+                MigrationStep::AddProperty {
+                    entity: EntityKind::Node,
+                    label_or_type: "ZzSingleStmtUser".to_string(),
+                    property: "bio".to_string(),
+                    spec: PropertyStepSpec::new()
+                        .with_type_name("STRING")
+                        .with_unique(true)
+                        .with_indexed(true),
+                },
+                MigrationStep::AddConstraint {
+                    entity: EntityKind::Node,
+                    label_or_type: "ZzSingleStmtUser".to_string(),
+                    properties: vec!["email".to_string()],
+                    constraint_kind: ConstraintKind::Exists,
+                    property_type: None,
+                    name: None,
+                },
+                MigrationStep::AddIndex {
+                    entity: EntityKind::Node,
+                    labels_or_types: vec!["ZzSingleStmtUser".to_string()],
+                    properties: vec!["email".to_string()],
+                    index_type: "FULLTEXT".to_string(),
+                    name: None,
+                    options: None,
+                },
+            ])
+            .with_downgrade(vec![
+                MigrationStep::DropIndex {
+                    entity: EntityKind::Node,
+                    labels_or_types: vec!["ZzSingleStmtUser".to_string()],
+                    properties: vec!["email".to_string()],
+                    index_type: "FULLTEXT".to_string(),
+                    name: None,
+                },
+                MigrationStep::DropConstraint {
+                    entity: EntityKind::Node,
+                    label_or_type: "ZzSingleStmtUser".to_string(),
+                    properties: vec!["email".to_string()],
+                    constraint_kind: ConstraintKind::Exists,
+                    name: None,
+                },
+                MigrationStep::DropProperty {
+                    entity: EntityKind::Node,
+                    label_or_type: "ZzSingleStmtUser".to_string(),
+                    property: "bio".to_string(),
+                },
+                MigrationStep::DropRelationship(rel),
+                MigrationStep::DropNode(node),
+            ]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "voyager-mig-single-stmt-decl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("0001_decl.json"),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+        let chain = load_migrations_dir(&dir).unwrap();
+        let opts = CompileMigrationOptions::new().with_graph_name(Some("zz_single_g".to_string()));
+        for direction in [MigrationDirection::Upgrade, MigrationDirection::Downgrade] {
+            let (from_rev, to_rev) = match direction {
+                MigrationDirection::Upgrade => (None, None),
+                MigrationDirection::Downgrade => (Some("0001_decl"), None),
+            };
+            let plan = compile_plan(
+                &chain,
+                direction,
+                from_rev,
+                to_rev,
+                EngineTarget::PostgresPgq,
+                &opts,
+            )
+            .unwrap();
+            validate_pg_plan_single_statements(&plan, BackendDialect::PostgresPgq, true)
+                .expect("declarative PostgresPgq steps must pass single-statement check");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Multi-statement raw entries must be refused for both PostgresPgq and Age.
+        for backend in [BackendDialect::PostgresPgq, BackendDialect::Age] {
+            for bad in [
+                "CREATE TABLE zz_a (id INT); CREATE TABLE zz_b (id INT);",
+                "SELECT 1; DROP TABLE zz_c;",
+                "",
+                "-- comment only",
+                "SELECT 'unterminated",
+            ] {
+                let err = ensure_single_pg_migration_statement(bad, backend, true)
+                    .expect_err("invalid/multi-statement entry must be refused");
+                assert_eq!(err.code(), ErrorCode::MigrationError, "{bad:?}");
+            }
+            ensure_single_pg_migration_statement("SELECT 1;", backend, true).unwrap();
+            ensure_single_pg_migration_statement(
+                "DO $voyager$ BEGIN PERFORM 1; END $voyager$;",
+                backend,
+                true,
+            )
+            .unwrap();
+        }
+        // standard_conforming_strings = false treats \' as escaped inside '...'
+        ensure_single_pg_migration_statement(
+            "SELECT 'a\\' ; DROP TABLE b';",
+            BackendDialect::Age,
+            false,
+        )
+        .expect("single string literal with escaped quote under scs=false");
+        assert_eq!(
+            ensure_single_pg_migration_statement(
+                "SELECT 'a\\' ; DROP TABLE b;",
+                BackendDialect::Age,
+                true,
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::MigrationError
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_lock_and_locked_refuse_multi_statement_pg_raw_step_before_sending_anything() {
+        let _exec_guard = MOCK_EXEC_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "voyager-mig-multi-stmt-mock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rev =
+            voyager_ogm::migrations::MigrationRevision::new("0001_multi_raw").with_upgrade(vec![
+                voyager_ogm::migrations::MigrationStep::Raw {
+                    dialect: None,
+                    statement: None,
+                    statements: vec!["SELECT 1".to_string()],
+                    statements_by_dialect: std::collections::BTreeMap::new(),
+                    safety: None,
+                },
+                voyager_ogm::migrations::MigrationStep::Raw {
+                    dialect: None,
+                    statement: None,
+                    statements: vec![
+                        "CREATE TABLE zz_a (id INT); CREATE TABLE zz_b (id INT);".to_string(),
+                    ],
+                    statements_by_dialect: std::collections::BTreeMap::new(),
+                    safety: None,
+                },
+            ]);
+        std::fs::write(
+            dir.join("0001_multi_raw.json"),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+        let chain = load_migrations_dir(&dir).unwrap();
+
+        for (engine, backend) in [
+            (EngineTarget::PostgresPgq, BackendDialect::PostgresPgq),
+            (EngineTarget::Age, BackendDialect::Age),
+        ] {
+            let mock = MockScriptedConn::new("owner", "tok");
+            let executed_ref = Arc::clone(&mock.executed);
+            let mut boxed: Box<dyn AsyncConnection> = Box::new(mock);
+            let exec_opts = ExecuteOptions::new();
+            let span = tracing::Span::none();
+            let opts = MigrationRunOptions {
+                migrations_dir: dir.clone(),
+                ..Default::default()
+            };
+
+            let err = check_pre_lock_guardrails_and_noop(
+                PreLockCheckTarget {
+                    conn: &mut boxed,
+                    target: engine,
+                    backend,
+                    exec_opts: &exec_opts,
+                    effective_graph: None,
+                    effective_database: None,
+                    run_span: &span,
+                },
+                &chain,
+                MigrationDirection::Upgrade,
+                &opts,
+            )
+            .await
+            .expect_err("multi-statement step must be refused pre-lock");
+            assert_eq!(err.code(), ErrorCode::MigrationError);
+            let pre_queries = executed_ref.lock().unwrap().clone();
+            assert!(
+                !pre_queries.iter().any(|q| {
+                    q.contains("SELECT 1")
+                        || q.contains("CREATE TABLE zz_a")
+                        || q.contains("__voyager_migration_lock")
+                }),
+                "nothing may be sent before refusal: {pre_queries:?}"
+            );
+
+            // Also verify execute_under_lock refuses before sending step 0 (`SELECT 1`).
+            let mut fence = LockFence {
+                owner: "owner",
+                token: "tok",
+                ttl_seconds: 60,
+                fence_lost: Arc::new(AtomicBool::new(false)),
+                last_renew: Instant::now(),
+            };
+            let mut target = LockedRunTarget {
+                conn: &mut boxed,
+                target: engine,
+                backend,
+                exec_opts: &exec_opts,
+                effective_graph: None,
+                effective_database: None,
+                run_span: span.clone(),
+            };
+            let locked_err = execute_under_lock(
+                &mut target,
+                &chain,
+                MigrationDirection::Upgrade,
+                &opts,
+                &mut fence,
+            )
+            .await
+            .expect_err("execute_under_lock must also refuse before sending step 0");
+            assert_eq!(locked_err.code(), ErrorCode::MigrationError);
+            let locked_queries = executed_ref.lock().unwrap().clone();
+            assert!(
+                !locked_queries
+                    .iter()
+                    .any(|q| q.contains("SELECT 1") || q.contains("CREATE TABLE zz_a")),
+                "step 0 must not execute when step 1 has multiple statements: {locked_queries:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pre_lock_refuses_multi_statement_pg_raw_step_on_resume_bookkeeping_pending() {
+        let _exec_guard = MOCK_EXEC_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "voyager-mig-multi-stmt-resume-mock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rev =
+            voyager_ogm::migrations::MigrationRevision::new("0001_multi_raw").with_upgrade(vec![
+                voyager_ogm::migrations::MigrationStep::Raw {
+                    dialect: None,
+                    statement: None,
+                    statements: vec![
+                        "CREATE TABLE zz_a (id INT); CREATE TABLE zz_b (id INT);".to_string(),
+                    ],
+                    statements_by_dialect: std::collections::BTreeMap::new(),
+                    safety: None,
+                },
+            ]);
+        std::fs::write(
+            dir.join("0001_multi_raw.json"),
+            serde_json::to_string_pretty(&rev).unwrap(),
+        )
+        .unwrap();
+        let chain = load_migrations_dir(&dir).unwrap();
+        let checksum = chain.get("0001_multi_raw").unwrap().checksum.clone();
+
+        for (engine, backend) in [
+            (EngineTarget::PostgresPgq, BackendDialect::PostgresPgq),
+            (EngineTarget::Age, BackendDialect::Age),
+        ] {
+            let mock = MockScriptedConn::new("owner", "tok");
+            *mock.progress_row.lock().unwrap() = Some(vec![
+                ResultValue::Str("0001_multi_raw".into()),
+                ResultValue::Str("upgrade".into()),
+                ResultValue::Str("stale_hash".into()),
+                ResultValue::Int(1),
+                ResultValue::Int(1),
+                ResultValue::Str("bookkeeping_pending".into()),
+                ResultValue::Str("transient bookkeeping failure".into()),
+                ResultValue::Int(1000),
+                ResultValue::Str(checksum.clone().into()),
+                ResultValue::Null,
+                ResultValue::Null,
+            ]);
+            let executed_ref = Arc::clone(&mock.executed);
+            let mut boxed: Box<dyn AsyncConnection> = Box::new(mock);
+            let exec_opts = ExecuteOptions::new();
+            let span = tracing::Span::none();
+            let opts = MigrationRunOptions {
+                migrations_dir: dir.clone(),
+                resume: true,
+                ..Default::default()
+            };
+
+            let err = check_pre_lock_guardrails_and_noop(
+                PreLockCheckTarget {
+                    conn: &mut boxed,
+                    target: engine,
+                    backend,
+                    exec_opts: &exec_opts,
+                    effective_graph: None,
+                    effective_database: None,
+                    run_span: &span,
+                },
+                &chain,
+                MigrationDirection::Upgrade,
+                &opts,
+            )
+            .await
+            .expect_err(
+                "multi-statement step must be refused pre-lock even on bookkeeping_pending resume",
+            );
+            assert_eq!(err.code(), ErrorCode::MigrationError);
+            let pre_queries = executed_ref.lock().unwrap().clone();
+            assert!(
+                !pre_queries.iter().any(|q| {
+                    q.contains("__voyager_migration_lock")
+                        || q.contains("INSERT INTO")
+                        || q.contains("CREATE TABLE zz_a")
+                }),
+                "no lock or write may be sent before refusal: {pre_queries:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

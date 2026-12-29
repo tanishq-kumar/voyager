@@ -1,6 +1,6 @@
 //! Apache AGE PostgreSQL index DDL emitters.
 
-use super::{EntityDdlKind, EntityDdlSpec, is_pure_index_field, quote_sql_object_ident_if_needed};
+use super::{EntityDdlKind, EntityDdlSpec, is_pure_index_field};
 use crate::emitters::age::DEFAULT_AGE_GRAPH;
 use crate::error::{Error, Result};
 use crate::ident::{self, IdentKind};
@@ -55,7 +55,7 @@ pub(crate) fn emit_age_entity_index_ddl(
             } else {
                 ft.name.clone()
             };
-            let q_idx = quote_sql_object_ident_if_needed(IdentKind::Index, &idx_name, false)?;
+            let q_idx = ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, &idx_name)?;
             statements.push(format!("DROP INDEX IF EXISTS {quoted_graph}.{q_idx};"));
         }
         return Ok(statements);
@@ -83,7 +83,7 @@ pub(crate) fn emit_age_entity_index_ddl(
         } else {
             ft.name.clone()
         };
-        let q_idx = quote_sql_object_ident_if_needed(IdentKind::Index, &idx_name, false)?;
+        let q_idx = ident::sql_pgq::quote_object_ident_if_needed(IdentKind::Index, &idx_name)?;
         let analyzer = match ft.analyzer.as_deref() {
             Some("standard") | None | Some("") => "english",
             Some(other) => other,
@@ -105,6 +105,23 @@ pub(crate) fn emit_age_entity_index_ddl(
     }
 
     Ok(statements)
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_age_single_constraint_ddl(
+    req: &super::SingleConstraintDdlRequest<'_>,
+    graph_name: Option<&str>,
+    unsupported: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    ident::age::quote_ident(req.label_or_type)?;
+    if let Some(g) = graph_name {
+        ident::age::quote_graph_name_schema(g)?;
+    }
+    unsupported.push(format!(
+        "Apache AGE does not support portable constraint DDL on '{}'",
+        req.label_or_type
+    ));
+    Ok(Vec::new())
 }
 
 pub(crate) fn validate_age_entity_identifiers(

@@ -79,6 +79,50 @@ pub(crate) fn emit_falkordb_entity_index_ddl(
     Ok(statements)
 }
 
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_falkordb_single_constraint_ddl(
+    req: &super::SingleConstraintDdlRequest<'_>,
+    graph_name: Option<&str>,
+    unsupported: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    use std::collections::BTreeMap;
+
+    use crate::schema::{FieldDescriptor, FieldType};
+    use crate::schema_ir::{ConstraintKind, EntityKind};
+
+    let mut fields = BTreeMap::new();
+    for prop in req.properties {
+        let mut fd = FieldDescriptor::new(prop, FieldType::String);
+        match req.kind {
+            ConstraintKind::Unique => fd.unique = true,
+            ConstraintKind::Exists => {
+                fd.nullable = false;
+                fd.nullable_explicit = Some(false);
+            }
+            ConstraintKind::Key | ConstraintKind::Type => {
+                unsupported.push(format!(
+                    "FalkorDB does not support {:?} constraint on '{}({prop})'",
+                    req.kind, req.label_or_type
+                ));
+                continue;
+            }
+        }
+        fields.insert(prop.clone(), fd);
+    }
+    let spec = EntityDdlSpec {
+        kind: match req.entity {
+            EntityKind::Node => EntityDdlKind::Node,
+            EntityKind::Relationship => EntityDdlKind::Relationship,
+        },
+        label_or_type: req.label_or_type,
+        fields: &fields,
+        fulltext_indexes: &[],
+        primary_key: None,
+        rel_for_duckdb_pk: None,
+    };
+    emit_falkordb_constraint_commands(&spec, graph_name, req.is_drop)
+}
+
 pub(crate) fn emit_falkordb_constraint_commands(
     spec: &EntityDdlSpec<'_>,
     graph_name: Option<&str>,

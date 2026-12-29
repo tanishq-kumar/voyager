@@ -91,6 +91,57 @@ pub(crate) fn emit_memgraph_entity_index_ddl(
     Ok(statements)
 }
 
+fn format_memgraph_constraint(verb: &str, q_label: &str, q_prop: &str, assertion: &str) -> String {
+    format!("{verb} CONSTRAINT ON (n:{q_label}) ASSERT {assertion};").replace("{prop}", q_prop)
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn emit_memgraph_single_constraint_ddl(
+    req: &super::SingleConstraintDdlRequest<'_>,
+    unsupported: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    use crate::schema_ir::{ConstraintKind, EntityKind};
+
+    if req.entity == EntityKind::Relationship {
+        unsupported.push(format!(
+            "Memgraph does not support relationship constraints on '{}'",
+            req.label_or_type
+        ));
+        return Ok(Vec::new());
+    }
+    let q_label = ident::cypher::quote_ident(req.label_or_type)?;
+    let verb = if req.is_drop { "DROP" } else { "CREATE" };
+    let mut stmts = Vec::new();
+    for prop in req.properties {
+        let q_prop = ident::cypher::quote_ident(prop)?;
+        match req.kind {
+            ConstraintKind::Unique => stmts.push(format!(
+                "{verb} CONSTRAINT ON (n:{q_label}) ASSERT n.{q_prop} IS UNIQUE;"
+            )),
+            ConstraintKind::Exists => stmts.push(format!(
+                "{verb} CONSTRAINT ON (n:{q_label}) ASSERT EXISTS (n.{q_prop});"
+            )),
+            ConstraintKind::Type => {
+                let ft = req
+                    .property_type
+                    .map(crate::schema::FieldType::parse_str)
+                    .unwrap_or(crate::schema::FieldType::String);
+                let mg_type = super::cypher::field_type_to_neo4j(&ft);
+                stmts.push(format!(
+                    "{verb} CONSTRAINT ON (n:{q_label}) ASSERT n.{q_prop} IS TYPED {mg_type};"
+                ));
+            }
+            ConstraintKind::Key => {
+                unsupported.push(format!(
+                    "Memgraph does not support composite/key constraint on '{}({prop})'",
+                    req.label_or_type
+                ));
+            }
+        }
+    }
+    Ok(stmts)
+}
+
 pub(crate) fn emit_memgraph_entity_constraint_ddl(
     spec: &EntityDdlSpec<'_>,
     is_drop: bool,
@@ -106,13 +157,19 @@ pub(crate) fn emit_memgraph_entity_constraint_ddl(
         let q_prop = ident::cypher::quote_ident(&field.name)?;
         // Mirror the Cypher ordering: uniqueness before existence.
         if field.unique || field.primary_key {
-            statements.push(format!(
-                "{verb} CONSTRAINT ON (n:{q_label}) ASSERT n.{q_prop} IS UNIQUE;"
+            statements.push(format_memgraph_constraint(
+                verb,
+                &q_label,
+                &q_prop,
+                "n.{prop} IS UNIQUE",
             ));
         }
         if field.emits_existence_constraint() {
-            statements.push(format!(
-                "{verb} CONSTRAINT ON (n:{q_label}) ASSERT EXISTS (n.{q_prop});"
+            statements.push(format_memgraph_constraint(
+                verb,
+                &q_label,
+                &q_prop,
+                "EXISTS (n.{prop})",
             ));
         }
     }

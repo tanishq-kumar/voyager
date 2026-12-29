@@ -97,6 +97,24 @@ pub fn is_ascii_plain_identifier(value: &str) -> bool {
         .all(|byte| *byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
+/// Returns `true` when `value` is a lowercase plain ASCII identifier.
+///
+/// Matches `[a-z_][a-z0-9_]*`. Used by PostgreSQL and DuckDB object-name
+/// quoting so identifiers with uppercase letters are double-quoted to preserve
+/// case instead of being folded to lowercase.
+pub fn is_lowercase_ascii_plain_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some(first) = bytes.first() else {
+        return false;
+    };
+    if !(*first == b'_' || first.is_ascii_lowercase()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|byte| *byte == b'_' || byte.is_ascii_digit() || byte.is_ascii_lowercase())
+}
+
 /// Returns `true` when `value` is one or more plain identifiers joined by single dots.
 ///
 /// Examples: `toLower`, `date.truncate`, `apoc.coll.sum`.
