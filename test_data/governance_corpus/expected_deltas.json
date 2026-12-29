@@ -614,7 +614,8 @@
     "layer_a|rust_ddl_graph_name|postgres_pgq|id-033",
     "layer_a|rust_ddl_graph_name|age|id-033",
     "layer_a|rust_ddl_graph_name|postgres_pgq|id-034",
-    "layer_a|rust_ddl_graph_name|age|id-034"
+    "layer_a|rust_ddl_graph_name|age|id-034",
+    "layer_a|rust_ddl_emit|postgres_pgq|id-014"
   ],
   "looser_keys": [
     "layer_a|rust_gov_protected|cypher_memgraph|uni-021",
@@ -898,6 +899,7 @@
     "id-023": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
     "id-024": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
     "id-033": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
-    "id-034": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)"
+    "id-034": "PR 4b: invalid identifier and graph-name rejections return Error::InvalidInput instead of Error::EmissionError (verdict unchanged)",
+    "id-014": "PR 5a: PostgreSQL index DDL now quotes non-ASCII index names (e.g. Setúbal) via ident instead of emitting them bare (verdict unchanged)"
   }
 }

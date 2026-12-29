@@ -37,7 +37,7 @@ fn test_cypher_node_ddl_and_drop() {
     let node = create_test_node_schema();
 
     // 1. DDL generation without property type constraints (Community Edition)
-    let ddl = emit_cypher_node_ddl(&node, false);
+    let ddl = emit_cypher_node_ddl(&node, false).unwrap();
     assert_eq!(ddl.len(), 5);
     assert_eq!(
         ddl[0],
@@ -61,7 +61,7 @@ fn test_cypher_node_ddl_and_drop() {
     );
 
     // 2. DDL generation with Neo4j 5.x property type constraints (Enterprise Edition)
-    let enterprise_ddl = emit_cypher_node_ddl(&node, true);
+    let enterprise_ddl = emit_cypher_node_ddl(&node, true).unwrap();
     assert_eq!(enterprise_ddl.len(), 9);
     assert!(enterprise_ddl.contains(
         &"CREATE CONSTRAINT constraint_user_user_id_type IF NOT EXISTS FOR (n:User) REQUIRE n.user_id :: STRING".to_string()
@@ -74,7 +74,7 @@ fn test_cypher_node_ddl_and_drop() {
     ));
 
     // 3. DROP DDL generation
-    let drop_ddl = emit_cypher_drop_node_ddl(&node, true);
+    let drop_ddl = emit_cypher_drop_node_ddl(&node, true).unwrap();
     assert_eq!(drop_ddl.len(), 9);
     assert!(
         drop_ddl
@@ -98,7 +98,7 @@ fn test_memgraph_node_ddl_and_drop() {
     let node = create_test_node_schema();
 
     // 1. Memgraph DDL generation (un-named native constraints and indexes)
-    let ddl = emit_memgraph_node_ddl(&node);
+    let ddl = emit_memgraph_node_ddl(&node).unwrap();
     assert_eq!(ddl.len(), 5);
     assert_eq!(
         ddl,
@@ -112,7 +112,7 @@ fn test_memgraph_node_ddl_and_drop() {
     );
 
     // 2. Memgraph DROP DDL generation (matches creation in reverse/symmetry)
-    let drop_ddl = emit_memgraph_drop_node_ddl(&node);
+    let drop_ddl = emit_memgraph_drop_node_ddl(&node).unwrap();
     assert_eq!(drop_ddl.len(), 5);
     assert_eq!(
         drop_ddl,
@@ -147,9 +147,9 @@ fn test_memgraph_node_ddl_and_drop() {
 
     // 4. Standalone relationship emitters
     let rel = create_test_rel_schema();
-    let rel_ddl = emit_memgraph_rel_ddl(&rel);
+    let rel_ddl = emit_memgraph_rel_ddl(&rel).unwrap();
     assert_eq!(rel_ddl, vec!["CREATE EDGE INDEX ON :FOLLOWS(role);"]);
-    let rel_drop_ddl = emit_memgraph_drop_rel_ddl(&rel);
+    let rel_drop_ddl = emit_memgraph_drop_rel_ddl(&rel).unwrap();
     assert_eq!(rel_drop_ddl, vec!["DROP EDGE INDEX ON :FOLLOWS(role);"]);
     assert!(
         emit_rel_constraint_ddl(&rel, "memgraph", false)
@@ -173,7 +173,7 @@ fn test_inferred_non_nullability_does_not_emit_existence_constraint() {
     assert!(!inferred.emits_existence_constraint());
 
     let node = NodeSchema::new("Inferred", vec!["Inferred".to_string()]).with_field(inferred);
-    let ddl = emit_cypher_node_ddl(&node, false);
+    let ddl = emit_cypher_node_ddl(&node, false).unwrap();
     assert!(!ddl.iter().any(|s| s.contains("not_null")));
 
     // The Rust builder records the explicit request and keeps today's DDL.
@@ -181,7 +181,7 @@ fn test_inferred_non_nullability_does_not_emit_existence_constraint() {
     assert!(explicit.emits_existence_constraint());
     let explicit_node =
         NodeSchema::new("Explicit", vec!["Explicit".to_string()]).with_field(explicit);
-    let explicit_ddl = emit_cypher_node_ddl(&explicit_node, false);
+    let explicit_ddl = emit_cypher_node_ddl(&explicit_node, false).unwrap();
     assert!(
         explicit_ddl
             .iter()
@@ -194,7 +194,7 @@ fn test_cypher_rel_ddl_and_drop() {
     let rel = create_test_rel_schema();
 
     // 1. DDL generation
-    let ddl = emit_cypher_rel_ddl(&rel, false);
+    let ddl = emit_cypher_rel_ddl(&rel, false).unwrap();
     assert_eq!(ddl.len(), 2);
     assert_eq!(
         ddl[0],
@@ -206,14 +206,14 @@ fn test_cypher_rel_ddl_and_drop() {
     );
 
     // 2. Enterprise type constraints
-    let ent_ddl = emit_cypher_rel_ddl(&rel, true);
+    let ent_ddl = emit_cypher_rel_ddl(&rel, true).unwrap();
     assert_eq!(ent_ddl.len(), 4);
     assert!(ent_ddl.contains(
         &"CREATE CONSTRAINT constraint_rel_follows_since_type IF NOT EXISTS FOR ()-[r:FOLLOWS]-() REQUIRE r.since :: INTEGER".to_string()
     ));
 
     // 3. DROP statements
-    let drop_ddl = emit_cypher_drop_rel_ddl(&rel, true);
+    let drop_ddl = emit_cypher_drop_rel_ddl(&rel, true).unwrap();
     assert_eq!(drop_ddl.len(), 4);
     assert!(
         drop_ddl.contains(
@@ -247,7 +247,7 @@ fn test_cypher_rel_unique_and_primary_key_constraints() {
         )
         .with_field(FieldDescriptor::new("transfer_id", FieldType::String).primary_key());
 
-    let ddl = emit_cypher_rel_ddl(&rel, false);
+    let ddl = emit_cypher_rel_ddl(&rel, false).unwrap();
     assert_eq!(
         ddl,
         vec![
@@ -264,7 +264,7 @@ fn test_cypher_rel_unique_and_primary_key_constraints() {
     // The uniqueness constraint brings its own index, so no secondary index is emitted.
     assert!(!ddl.iter().any(|s| s.contains("CREATE INDEX")));
 
-    let drop_ddl = emit_cypher_drop_rel_ddl(&rel, false);
+    let drop_ddl = emit_cypher_drop_rel_ddl(&rel, false).unwrap();
     assert_eq!(
         drop_ddl,
         vec![
@@ -295,7 +295,7 @@ fn test_cypher_unique_constraints_emitted_before_not_null() {
     // constraints, so the UNIQUE statement must run first.
     let node = NodeSchema::new("Ordered", vec!["Ordered".to_string()])
         .with_field(FieldDescriptor::new("id", FieldType::String).primary_key());
-    let node_ddl = emit_cypher_node_ddl(&node, false);
+    let node_ddl = emit_cypher_node_ddl(&node, false).unwrap();
     let node_unique = node_ddl
         .iter()
         .position(|s| s.contains("IS UNIQUE"))
@@ -309,7 +309,7 @@ fn test_cypher_unique_constraints_emitted_before_not_null() {
     let rel = RelationshipSchema::new("OrderedRel", "ORDERED_REL")
         .with_endpoints(vec!["Ordered".to_string()], vec!["Ordered".to_string()])
         .with_field(FieldDescriptor::new("id", FieldType::String).primary_key());
-    let rel_ddl = emit_cypher_rel_ddl(&rel, false);
+    let rel_ddl = emit_cypher_rel_ddl(&rel, false).unwrap();
     let rel_unique = rel_ddl
         .iter()
         .position(|s| s.contains("IS UNIQUE"))
@@ -336,7 +336,7 @@ fn test_cypher25_graph_type_ddl() {
     let node = create_test_node_schema();
     let rel = create_test_rel_schema();
 
-    let ddl = emit_cypher25_graph_type_ddl(&[&node], &[&rel]);
+    let ddl = emit_cypher25_graph_type_ddl(&[&node], &[&rel]).unwrap();
     let expected = "\
 ALTER CURRENT GRAPH TYPE SET {
     (:User => :Account {age :: INTEGER, bio :: STRING, email :: STRING IS UNIQUE, user_id :: STRING IS KEY}),
@@ -354,7 +354,7 @@ fn test_gql_create_graph_type_ddl() {
     let node = create_test_node_schema();
     let rel = create_test_rel_schema();
 
-    let ddl = emit_gql_graph_type_ddl("SocialGraph", &[&node], &[&rel]);
+    let ddl = emit_gql_graph_type_ddl("SocialGraph", &[&node], &[&rel]).unwrap();
     let expected = "\
 CREATE GRAPH TYPE SocialGraph AS {
     NODE User (age INTEGER, bio STRING, email STRING, user_id STRING NOT NULL) KEY (user_id),
@@ -368,19 +368,19 @@ fn test_gql_alter_and_drop_ddl() {
     let node = create_test_node_schema();
     let rel = create_test_rel_schema();
 
-    let node_alter = emit_gql_alter_node_ddl(&node);
+    let node_alter = emit_gql_alter_node_ddl(&node).unwrap();
     assert_eq!(
         node_alter,
         "ALTER CURRENT GRAPH TYPE ADD NODE TYPE (:User {age :: INTEGER?, bio :: STRING?, email :: STRING, user_id :: STRING})"
     );
 
-    let rel_alter = emit_gql_alter_rel_ddl(&rel, Some("User"), Some("User"));
+    let rel_alter = emit_gql_alter_rel_ddl(&rel, Some("User"), Some("User")).unwrap();
     assert_eq!(
         rel_alter,
         "ALTER CURRENT GRAPH TYPE ADD RELATIONSHIP TYPE (:User)-[:FOLLOWS {role :: STRING, since :: INTEGER}]->(:User)"
     );
 
-    let drop_ddl = emit_gql_drop_graph_type_ddl("SocialGraph");
+    let drop_ddl = emit_gql_drop_graph_type_ddl("SocialGraph").unwrap();
     assert_eq!(drop_ddl, "DROP GRAPH TYPE SocialGraph IF EXISTS");
 }
 
@@ -403,7 +403,7 @@ CREATE PROPERTY GRAPH social_graph
   );";
     assert_eq!(ddl, expected);
 
-    let drop_ddl = emit_pgq_drop_property_graph_ddl("social_graph");
+    let drop_ddl = emit_pgq_drop_property_graph_ddl("social_graph").unwrap();
     assert_eq!(drop_ddl, "DROP PROPERTY GRAPH IF EXISTS social_graph;");
 }
 
@@ -473,7 +473,7 @@ fn test_cypher25_empty_and_composite_facets() {
     let empty_node = NodeSchema::new("Empty", vec!["Empty".to_string()]);
     let empty_rel = RelationshipSchema::new("EmptyRel", "EMPTY_REL")
         .with_endpoints(vec!["Empty".to_string()], vec!["Empty".to_string()]);
-    let ddl = emit_cypher25_graph_type_ddl(&[&empty_node], &[&empty_rel]);
+    let ddl = emit_cypher25_graph_type_ddl(&[&empty_node], &[&empty_rel]).unwrap();
     assert!(ddl.contains("(:Empty)"));
     assert!(!ddl.contains("(:Empty =>)"));
     assert!(ddl.contains("(:Empty)-[:EMPTY_REL]->(:Empty)"));
@@ -485,7 +485,7 @@ fn test_cypher25_empty_and_composite_facets() {
             .unique()
             .nullable(false),
     );
-    let composite_ddl = emit_cypher25_graph_type_ddl(&[&composite_node], &[]);
+    let composite_ddl = emit_cypher25_graph_type_ddl(&[&composite_node], &[]).unwrap();
     assert!(composite_ddl.contains("email :: STRING NOT NULL IS UNIQUE"));
 }
 
@@ -498,47 +498,49 @@ fn test_schema_registry_ddl_methods() {
     registry.register_node(node).unwrap();
     registry.register_relationship(rel).unwrap();
 
-    let cypher_ddl = registry.generate_cypher_ddl(false);
+    let cypher_ddl = registry.generate_cypher_ddl(false).unwrap();
     assert_eq!(cypher_ddl.len(), 7);
 
-    let node_cypher = registry.generate_node_cypher_ddl("User", false);
+    let node_cypher = registry.generate_node_cypher_ddl("User", false).unwrap();
     assert!(node_cypher.is_some());
     assert_eq!(node_cypher.unwrap().len(), 5);
 
-    let rel_cypher = registry.generate_rel_cypher_ddl("Follows", false);
+    let rel_cypher = registry.generate_rel_cypher_ddl("Follows", false).unwrap();
     assert!(rel_cypher.is_some());
     assert_eq!(rel_cypher.unwrap().len(), 2);
 
-    let memgraph_ddl = registry.generate_memgraph_ddl();
+    let memgraph_ddl = registry.generate_memgraph_ddl().unwrap();
     assert_eq!(memgraph_ddl.len(), 6);
 
-    let node_memgraph = registry.generate_node_memgraph_ddl("User");
+    let node_memgraph = registry.generate_node_memgraph_ddl("User").unwrap();
     assert!(node_memgraph.is_some());
     assert_eq!(node_memgraph.unwrap().len(), 5);
 
-    let rel_memgraph = registry.generate_rel_memgraph_ddl("Follows");
+    let rel_memgraph = registry.generate_rel_memgraph_ddl("Follows").unwrap();
     assert!(rel_memgraph.is_some());
     assert_eq!(rel_memgraph.unwrap().len(), 1);
 
-    let memgraph_drop = registry.generate_memgraph_drop_ddl();
+    let memgraph_drop = registry.generate_memgraph_drop_ddl().unwrap();
     assert_eq!(memgraph_drop.len(), 6);
 
-    let node_memgraph_drop = registry.generate_node_memgraph_drop_ddl("User");
+    let node_memgraph_drop = registry.generate_node_memgraph_drop_ddl("User").unwrap();
     assert!(node_memgraph_drop.is_some());
     assert_eq!(node_memgraph_drop.unwrap().len(), 5);
 
-    let rel_memgraph_drop = registry.generate_rel_memgraph_drop_ddl("Follows");
+    let rel_memgraph_drop = registry.generate_rel_memgraph_drop_ddl("Follows").unwrap();
     assert!(rel_memgraph_drop.is_some());
     assert_eq!(rel_memgraph_drop.unwrap().len(), 1);
 
-    let cypher25_ddl = registry.generate_cypher25_graph_type_ddl();
+    let cypher25_ddl = registry.generate_cypher25_graph_type_ddl().unwrap();
     assert!(cypher25_ddl.starts_with("ALTER CURRENT GRAPH TYPE SET {"));
     assert_eq!(
         registry.generate_cypher25_drop_graph_type_ddl(),
         "ALTER CURRENT GRAPH TYPE SET {}"
     );
 
-    let gql_ddl = registry.generate_gql_graph_type_ddl("NetworkGraph");
+    let gql_ddl = registry
+        .generate_gql_graph_type_ddl("NetworkGraph")
+        .unwrap();
     assert!(gql_ddl.starts_with("CREATE GRAPH TYPE NetworkGraph AS {"));
 
     let pgq_ddl = registry.generate_pgq_ddl("network_pgq").unwrap();
@@ -702,6 +704,252 @@ fn test_falkordb_constraint_ddl_and_drop() {
             Some(""),
         )
         .is_err()
+    );
+
+    // FalkorDB GRAPH.CONSTRAINT tokens must match [A-Za-z_][A-Za-z0-9_]* up to 512 chars.
+    let len_512 = format!("Zz_{}", "a".repeat(509));
+    let len_513 = format!("Zz_{}", "a".repeat(510));
+    for valid_tok in ["ZzDdlpr5a2_User", "_zz_leading", "_", "Z", len_512.as_str()] {
+        let valid_node = NodeSchema::new(valid_tok, vec![valid_tok.to_string()])
+            .with_field(FieldDescriptor::new(valid_tok, FieldType::String).unique())
+            .with_field(FieldDescriptor::new("req_col", FieldType::String).nullable(false));
+        let stmts = voyager_ogm::emit_node_constraint_ddl_with_graph(
+            &valid_node,
+            "falkordb",
+            false,
+            Some("zz_ddlpr5a2_g"),
+        )
+        .unwrap_or_else(|e| panic!("expected valid FalkorDB token {valid_tok:?}: {e}"));
+        assert_eq!(stmts.len(), 3);
+        let rel_valid = RelationshipSchema::new("ValidRel", valid_tok)
+            .with_endpoints(vec!["User".to_string()], vec!["User".to_string()])
+            .with_field(FieldDescriptor::new(valid_tok, FieldType::String).unique());
+        assert_eq!(
+            voyager_ogm::emit_rel_constraint_ddl_with_graph(
+                &rel_valid,
+                "falkordb",
+                false,
+                Some("zz_ddlpr5a2_g"),
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+
+    let invalid_tokens = [
+        "",
+        "1email",
+        "123",
+        "e-mail",
+        "Zz-User",
+        "a.b",
+        "a b",
+        "Zz;User",
+        "Zz`User",
+        "$prop",
+        "ZzPérson",
+        "Zz_用户",
+        "a\0b",
+        "a\nb",
+        len_513.as_str(),
+    ];
+    for bad_tok in invalid_tokens {
+        // Invalid label on unique=true and nullable=false (and drop) returns InvalidInput.
+        let bad_lbl_unique = NodeSchema::new(bad_tok, vec![bad_tok.to_string()])
+            .with_field(FieldDescriptor::new("email", FieldType::String).unique());
+        let bad_lbl_mandatory = NodeSchema::new(bad_tok, vec![bad_tok.to_string()])
+            .with_field(FieldDescriptor::new("email", FieldType::String).nullable(false));
+        for res in [
+            voyager_ogm::emit_node_constraint_ddl_with_graph(
+                &bad_lbl_unique,
+                "falkordb",
+                false,
+                Some("zz_ddlpr5a2_g"),
+            ),
+            voyager_ogm::emit_node_constraint_ddl_with_graph(
+                &bad_lbl_mandatory,
+                "falkordb",
+                false,
+                Some("zz_ddlpr5a2_g"),
+            ),
+            voyager_ogm::emit_node_drop_constraint_ddl_with_graph(
+                &bad_lbl_unique,
+                "falkordb",
+                false,
+                Some("zz_ddlpr5a2_g"),
+            ),
+        ] {
+            let err = res.expect_err(&format!(
+                "FalkorDB constraint must reject invalid label {bad_tok:?}"
+            ));
+            assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidInput);
+        }
+
+        // Invalid property on unique=true, nullable=false, and relationship constraints returns InvalidInput.
+        let bad_prop_unique = NodeSchema::new("ValidUser", vec!["ValidUser".to_string()])
+            .with_field(FieldDescriptor::new("a_ok", FieldType::String).unique())
+            .with_field(FieldDescriptor::new(bad_tok, FieldType::String).unique());
+        let bad_prop_mandatory = NodeSchema::new("ValidUser", vec!["ValidUser".to_string()])
+            .with_field(FieldDescriptor::new("a_ok", FieldType::String).unique())
+            .with_field(FieldDescriptor::new(bad_tok, FieldType::String).nullable(false));
+        let bad_rel_prop = RelationshipSchema::new("ValidRel", "VALID_REL")
+            .with_endpoints(vec!["ValidUser".to_string()], vec!["ValidUser".to_string()])
+            .with_field(FieldDescriptor::new(bad_tok, FieldType::String).nullable(false));
+        for res in [
+            voyager_ogm::emit_node_constraint_ddl_with_graph(
+                &bad_prop_unique,
+                "falkordb",
+                false,
+                Some("zz_ddlpr5a2_g"),
+            ),
+            voyager_ogm::emit_node_constraint_ddl_with_graph(
+                &bad_prop_mandatory,
+                "falkordb",
+                false,
+                Some("zz_ddlpr5a2_g"),
+            ),
+            voyager_ogm::emit_rel_constraint_ddl_with_graph(
+                &bad_rel_prop,
+                "falkordb",
+                false,
+                Some("zz_ddlpr5a2_g"),
+            ),
+        ] {
+            let err = res.expect_err(&format!(
+                "FalkorDB constraint must reject invalid property {bad_tok:?} before emitting any index"
+            ));
+            assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidInput);
+        }
+    }
+}
+
+#[test]
+fn test_falkordb_unconstrained_non_plain_entity_returns_empty_constraints_and_emits_indexes() {
+    let node = NodeSchema::new("User-Profile", vec!["User-Profile".to_string()])
+        .with_field(FieldDescriptor::new("tag-name", FieldType::String).indexed())
+        .with_field(FieldDescriptor::new("1plain", FieldType::Int64));
+    assert_eq!(
+        voyager_ogm::emit_node_constraint_ddl_with_graph(
+            &node,
+            "falkordb",
+            false,
+            Some("zz_ddlpr5a3_g"),
+        )
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        voyager_ogm::emit_node_drop_constraint_ddl_with_graph(
+            &node,
+            "falkordb",
+            false,
+            Some("zz_ddlpr5a3_g"),
+        )
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        voyager_ogm::emit_node_index_ddl(&node, "falkordb").unwrap(),
+        vec!["CREATE INDEX FOR (n:`User-Profile`) ON (n.`tag-name`)".to_string()]
+    );
+    assert_eq!(
+        voyager_ogm::emit_node_drop_index_ddl(&node, "falkordb").unwrap(),
+        vec!["DROP INDEX FOR (n:`User-Profile`) ON (n.`tag-name`)".to_string()]
+    );
+
+    let rel = RelationshipSchema::new("WorksAt", "WORKS-AT")
+        .with_endpoints(
+            vec!["User-Profile".to_string()],
+            vec!["Company".to_string()],
+        )
+        .with_field(FieldDescriptor::new("since-year", FieldType::Int64).indexed());
+    assert_eq!(
+        voyager_ogm::emit_rel_constraint_ddl_with_graph(
+            &rel,
+            "falkordb",
+            false,
+            Some("zz_ddlpr5a3_g"),
+        )
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        voyager_ogm::emit_rel_drop_constraint_ddl_with_graph(
+            &rel,
+            "falkordb",
+            false,
+            Some("zz_ddlpr5a3_g"),
+        )
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        voyager_ogm::emit_rel_index_ddl(&rel, "falkordb").unwrap(),
+        vec!["CREATE INDEX FOR ()-[r:`WORKS-AT`]-() ON (r.`since-year`)".to_string()]
+    );
+
+    // Graph-name and Cypher-label sanity checks still run even with no constraints.
+    let err_graph = voyager_ogm::emit_node_constraint_ddl_with_graph(
+        &node,
+        "falkordb",
+        false,
+        Some("bad graph"),
+    )
+    .expect_err("invalid FalkorDB graph name must still fail with no constraints");
+    assert_eq!(err_graph.code(), voyager_ogm::ErrorCode::InvalidInput);
+
+    let backtick_node = NodeSchema::new("Bad`Label", vec!["Bad`Label".to_string()])
+        .with_field(FieldDescriptor::new("tag", FieldType::String).indexed());
+    let err_label = voyager_ogm::emit_node_constraint_ddl_with_graph(
+        &backtick_node,
+        "falkordb",
+        false,
+        Some("zz_ddlpr5a3_g"),
+    )
+    .expect_err("backtick in FalkorDB label must still fail with no constraints");
+    assert_eq!(err_label.code(), voyager_ogm::ErrorCode::InvalidInput);
+}
+
+#[test]
+fn test_pgq_alter_empty_slices_still_validate_graph_name() {
+    use voyager_ogm::ErrorCode;
+    use voyager_ogm::emitters::ddl::{
+        emit_pgq_alter_add_edge_tables_ddl, emit_pgq_alter_add_vertex_tables_ddl,
+        emit_pgq_alter_drop_edge_tables_ddl, emit_pgq_alter_drop_vertex_tables_ddl,
+    };
+
+    for bad_graph in ["", "bad;graph", "123bad", "bad-graph"] {
+        for res in [
+            emit_pgq_alter_add_vertex_tables_ddl(bad_graph, &[], "postgres"),
+            emit_pgq_alter_add_vertex_tables_ddl(bad_graph, &[], "duckdb"),
+            emit_pgq_alter_add_edge_tables_ddl(bad_graph, &[], &[], "postgres"),
+            emit_pgq_alter_add_edge_tables_ddl(bad_graph, &[], &[], "duckdb"),
+            emit_pgq_alter_drop_vertex_tables_ddl(bad_graph, &[]),
+            emit_pgq_alter_drop_edge_tables_ddl(bad_graph, &[]),
+        ] {
+            let err = res.expect_err(&format!(
+                "empty-slice PGQ alter must still reject invalid graph name {bad_graph:?}"
+            ));
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+        }
+    }
+
+    assert_eq!(
+        emit_pgq_alter_add_vertex_tables_ddl("valid_graph", &[], "postgres").unwrap(),
+        ""
+    );
+    assert_eq!(
+        emit_pgq_alter_add_edge_tables_ddl("valid_graph", &[], &[], "duckdb").unwrap(),
+        ""
+    );
+    assert_eq!(
+        emit_pgq_alter_drop_vertex_tables_ddl("valid_graph", &[]).unwrap(),
+        ""
+    );
+    assert_eq!(
+        emit_pgq_alter_drop_edge_tables_ddl("valid_graph", &[]).unwrap(),
+        ""
     );
 }
 
@@ -1297,7 +1545,7 @@ fn test_cypher_ddl_quotes_special_identifiers() {
         .with_field(FieldDescriptor::new("zz id", FieldType::String).primary_key())
         .with_field(FieldDescriptor::new("zz other", FieldType::String).unique());
 
-    let legacy = emit_cypher_node_ddl(&node, false);
+    let legacy = emit_cypher_node_ddl(&node, false).unwrap();
     assert!(
         legacy
             .iter()
@@ -1343,4 +1591,378 @@ fn test_pgq_requires_a_primary_key_and_rejects_polymorphic_endpoints() {
             .contains("multiple source or target labels"),
         "{rel_err}"
     );
+}
+
+fn assert_single_statement_no_lex_errors(stmt: &str, cfg: voyager_lex::DialectConfig) {
+    use voyager_lex::{Lexer, TokenKind};
+    let tokens: Vec<_> = Lexer::new(stmt, cfg).non_trivia().collect();
+    assert!(
+        !tokens.is_empty(),
+        "DDL statement should produce at least one token: {stmt:?}"
+    );
+    for tok in &tokens {
+        assert!(
+            !matches!(tok.kind, TokenKind::Error(_)),
+            "unexpected lexical error {:?} in DDL statement: {stmt:?}",
+            tok.kind
+        );
+    }
+    let non_trailing_semi = tokens
+        .iter()
+        .enumerate()
+        .any(|(idx, tok)| tok.kind == TokenKind::Semicolon && idx + 1 < tokens.len());
+    assert!(
+        !non_trailing_semi,
+        "expected exactly one statement, found internal semicolon in: {stmt:?}"
+    );
+}
+
+#[test]
+fn test_every_ddl_emitter_relexes_as_single_statement_on_valid_schema() {
+    use voyager_lex::DialectConfig;
+    use voyager_ogm::emitters::ddl::{
+        emit_pgq_alter_add_edge_tables_ddl, emit_pgq_alter_add_vertex_tables_ddl,
+        emit_pgq_alter_drop_edge_tables_ddl, emit_pgq_alter_drop_vertex_tables_ddl,
+    };
+    use voyager_ogm::schema::FullTextIndexConfig;
+    use voyager_ogm::{
+        emit_node_drop_index_ddl, emit_node_index_ddl, emit_node_index_ddl_with_graph,
+        emit_pgq_drop_property_graph_ddl_with_dialect, emit_rel_drop_index_ddl, emit_rel_index_ddl,
+    };
+
+    let node = NodeSchema::new("User", vec!["User".to_string(), "Account".to_string()])
+        .with_field(FieldDescriptor::new("user_id", FieldType::String).primary_key())
+        .with_field(FieldDescriptor::new("email", FieldType::String).unique())
+        .with_field(FieldDescriptor::new("age", FieldType::Int64).indexed())
+        .with_field(
+            FieldDescriptor::new("embedding", FieldType::List(Box::new(FieldType::Float64)))
+                .with_vector_index(4, voyager_ogm::schema::VectorSimilarity::Cosine, None),
+        )
+        .with_fulltext_index(
+            FullTextIndexConfig::new("user_ft_idx", vec!["email".to_string()])
+                .with_analyzer("english"),
+        );
+    let rel = RelationshipSchema::new("Follows", "FOLLOWS")
+        .with_endpoints(vec!["User".to_string()], vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("since", FieldType::Int64).nullable(false))
+        .with_field(FieldDescriptor::new("weight", FieldType::Float64).indexed())
+        .with_field(FieldDescriptor::new("code", FieldType::String).unique())
+        .with_fulltext_index(
+            FullTextIndexConfig::new("follows_ft_idx", vec!["code".to_string()])
+                .with_analyzer("english"),
+        );
+    let age_node = NodeSchema::new("Article", vec!["Article".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
+        .with_fulltext_index(
+            FullTextIndexConfig::new("article_ft_idx", vec!["id".to_string()])
+                .with_analyzer("english"),
+        );
+
+    let nodes = [&node];
+    let rels = [&rel];
+    // PG/DuckDB table DDL excludes vector when pgvector is absent in PG, so test table DDL on scalar+vector DuckDB & scalar PG.
+    let pg_node = NodeSchema::new("User", vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("user_id", FieldType::String).primary_key())
+        .with_field(FieldDescriptor::new("email", FieldType::String).unique())
+        .with_field(FieldDescriptor::new("age", FieldType::Int64).indexed())
+        .with_fulltext_index(
+            FullTextIndexConfig::new("user_ft_idx", vec!["email".to_string()])
+                .with_analyzer("english"),
+        );
+    let pg_rel = RelationshipSchema::new("Follows", "FOLLOWS")
+        .with_endpoints(vec!["User".to_string()], vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("since", FieldType::Int64).nullable(false))
+        .with_field(FieldDescriptor::new("weight", FieldType::Float64).indexed())
+        .with_field(FieldDescriptor::new("code", FieldType::String).unique());
+
+    for include_types in [false, true] {
+        for stmt in emit_cypher_node_ddl(&node, include_types).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_NEO4J);
+        }
+        for stmt in emit_cypher_rel_ddl(&rel, include_types).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_NEO4J);
+        }
+        for stmt in emit_cypher_drop_node_ddl(&node, include_types).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_NEO4J);
+        }
+        for stmt in emit_cypher_drop_rel_ddl(&rel, include_types).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_NEO4J);
+        }
+    }
+
+    assert_single_statement_no_lex_errors(
+        &emit_cypher25_graph_type_ddl(&nodes, &rels).unwrap(),
+        DialectConfig::CYPHER_25,
+    );
+    assert_single_statement_no_lex_errors(
+        &emit_cypher25_drop_graph_type_ddl(),
+        DialectConfig::CYPHER_25,
+    );
+
+    for stmt in emit_memgraph_node_ddl(&node).unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_MEMGRAPH);
+    }
+    for stmt in emit_memgraph_drop_node_ddl(&node).unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_MEMGRAPH);
+    }
+    for stmt in emit_memgraph_rel_ddl(&rel).unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_MEMGRAPH);
+    }
+    for stmt in emit_memgraph_drop_rel_ddl(&rel).unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_MEMGRAPH);
+    }
+
+    assert_single_statement_no_lex_errors(
+        &emit_gql_graph_type_ddl("SocialGraph", &nodes, &rels).unwrap(),
+        DialectConfig::ISO_GQL,
+    );
+    assert_single_statement_no_lex_errors(
+        &emit_gql_alter_node_ddl(&node).unwrap(),
+        DialectConfig::ISO_GQL,
+    );
+    assert_single_statement_no_lex_errors(
+        &emit_gql_alter_rel_ddl(&rel, Some("User"), Some("User")).unwrap(),
+        DialectConfig::ISO_GQL,
+    );
+    assert_single_statement_no_lex_errors(
+        &emit_gql_drop_graph_type_ddl("SocialGraph").unwrap(),
+        DialectConfig::ISO_GQL,
+    );
+
+    for (dialect_name, cfg) in [
+        ("postgres", DialectConfig::SQL_POSTGRES),
+        ("duckdb", DialectConfig::SQL_DUCKDB),
+    ] {
+        assert_single_statement_no_lex_errors(
+            &emit_node_table_ddl(&pg_node, dialect_name).unwrap(),
+            cfg,
+        );
+        assert_single_statement_no_lex_errors(
+            &emit_rel_table_ddl(&pg_rel, &[&pg_node], dialect_name).unwrap(),
+            cfg,
+        );
+        for stmt in emit_table_ddl(&[&pg_node], &[&pg_rel], dialect_name).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, cfg);
+        }
+        assert_single_statement_no_lex_errors(
+            &emit_pgq_property_graph_ddl_with_dialect(
+                "social_graph",
+                &[&pg_node],
+                &[&pg_rel],
+                dialect_name,
+            )
+            .unwrap(),
+            cfg,
+        );
+        assert_single_statement_no_lex_errors(
+            &emit_pgq_alter_add_vertex_tables_ddl("social_graph", &[&pg_node], dialect_name)
+                .unwrap(),
+            cfg,
+        );
+        assert_single_statement_no_lex_errors(
+            &emit_pgq_alter_add_edge_tables_ddl(
+                "social_graph",
+                &[&pg_node],
+                &[&pg_rel],
+                dialect_name,
+            )
+            .unwrap(),
+            cfg,
+        );
+        for stmt in
+            emit_pgq_schema_ddl("social_graph", &[&pg_node], &[&pg_rel], dialect_name).unwrap()
+        {
+            assert_single_statement_no_lex_errors(&stmt, cfg);
+        }
+        assert_single_statement_no_lex_errors(
+            &emit_pgq_drop_property_graph_ddl_with_dialect("social_graph", dialect_name).unwrap(),
+            cfg,
+        );
+    }
+    assert_single_statement_no_lex_errors(
+        &emit_pgq_property_graph_ddl("social_graph", &[&pg_node], &[&pg_rel]).unwrap(),
+        DialectConfig::SQL_POSTGRES,
+    );
+    assert_single_statement_no_lex_errors(
+        &emit_pgq_alter_drop_vertex_tables_ddl("social_graph", &["user".to_string()]).unwrap(),
+        DialectConfig::SQL_POSTGRES,
+    );
+    assert_single_statement_no_lex_errors(
+        &emit_pgq_alter_drop_edge_tables_ddl("social_graph", &["follows".to_string()]).unwrap(),
+        DialectConfig::SQL_POSTGRES,
+    );
+    assert_single_statement_no_lex_errors(
+        &emit_pgq_drop_property_graph_ddl("social_graph").unwrap(),
+        DialectConfig::SQL_POSTGRES,
+    );
+
+    for (dialect_name, cfg) in [
+        ("cypher", DialectConfig::CYPHER_NEO4J),
+        ("memgraph", DialectConfig::CYPHER_MEMGRAPH),
+        ("falkordb", DialectConfig::CYPHER_FALKORDB),
+        ("duckdb", DialectConfig::SQL_DUCKDB),
+        ("postgres", DialectConfig::SQL_POSTGRES),
+    ] {
+        for stmt in emit_node_index_ddl(&node, dialect_name).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, cfg);
+        }
+        for stmt in emit_rel_index_ddl(&rel, dialect_name).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, cfg);
+        }
+        for stmt in emit_node_drop_index_ddl(&node, dialect_name).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, cfg);
+        }
+        for stmt in emit_rel_drop_index_ddl(&rel, dialect_name).unwrap() {
+            assert_single_statement_no_lex_errors(&stmt, cfg);
+        }
+        for stmt in emit_node_constraint_ddl(&node, dialect_name, false).unwrap() {
+            if stmt.starts_with("GRAPH.CONSTRAINT ") {
+                assert!(!stmt.contains(['\0', '\r', '\n']));
+            } else {
+                assert_single_statement_no_lex_errors(&stmt, cfg);
+            }
+        }
+        for stmt in emit_rel_constraint_ddl(&rel, dialect_name, false).unwrap() {
+            if stmt.starts_with("GRAPH.CONSTRAINT ") {
+                assert!(!stmt.contains(['\0', '\r', '\n']));
+            } else {
+                assert_single_statement_no_lex_errors(&stmt, cfg);
+            }
+        }
+        for stmt in emit_node_drop_constraint_ddl(&node, dialect_name, false).unwrap() {
+            if stmt.starts_with("GRAPH.CONSTRAINT ") {
+                assert!(!stmt.contains(['\0', '\r', '\n']));
+            } else {
+                assert_single_statement_no_lex_errors(&stmt, cfg);
+            }
+        }
+        for stmt in emit_rel_drop_constraint_ddl(&rel, dialect_name, false).unwrap() {
+            if stmt.starts_with("GRAPH.CONSTRAINT ") {
+                assert!(!stmt.contains(['\0', '\r', '\n']));
+            } else {
+                assert_single_statement_no_lex_errors(&stmt, cfg);
+            }
+        }
+    }
+
+    for stmt in emit_node_index_ddl_with_graph(&age_node, "age", Some("age_graph")).unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::SQL_POSTGRES);
+    }
+    for stmt in
+        voyager_ogm::emit_node_drop_index_ddl_with_graph(&age_node, "age", Some("age_graph"))
+            .unwrap()
+    {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::SQL_POSTGRES);
+    }
+}
+
+#[test]
+fn test_ddl_emitters_quote_special_names_and_reject_invalid_identifiers() {
+    use voyager_lex::DialectConfig;
+    use voyager_ogm::ErrorCode;
+    use voyager_ogm::schema::FullTextIndexConfig;
+    use voyager_ogm::{
+        emit_node_index_ddl, emit_node_index_ddl_with_graph, emit_rel_drop_index_ddl,
+        emit_rel_index_ddl,
+    };
+
+    // 1. Memgraph wrappers propagate errors instead of swallowing them.
+    let bad_newline_node = NodeSchema::new("Bad\nNode", vec!["Bad\nNode".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key());
+    for res in [
+        emit_memgraph_node_ddl(&bad_newline_node),
+        emit_memgraph_drop_node_ddl(&bad_newline_node),
+    ] {
+        let err = res.expect_err("Memgraph node DDL must reject newline label");
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+    }
+    let bad_newline_rel = RelationshipSchema::new("BadRel", "Bad\nRel")
+        .with_endpoints(vec!["User".to_string()], vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("weight", FieldType::Float64).indexed());
+    for res in [
+        emit_memgraph_rel_ddl(&bad_newline_rel),
+        emit_memgraph_drop_rel_ddl(&bad_newline_rel),
+    ] {
+        let err = res.expect_err("Memgraph rel DDL must reject newline type");
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+    }
+
+    // 2. Previously raw DDL identifiers are now quoted and re-lex as single statements.
+    let special_node = NodeSchema::new("Bad;Node", vec!["Bad;Node".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
+        .with_field(FieldDescriptor::new("x$voyager$y", FieldType::String).unique())
+        .with_field(FieldDescriptor::new("score;drop", FieldType::Int64).indexed())
+        .with_fulltext_index(FullTextIndexConfig::new(
+            "ft;idx",
+            vec!["x$voyager$y".to_string()],
+        ));
+    let special_rel = RelationshipSchema::new("Rel", "REL;TYPE")
+        .with_endpoints(vec!["Bad;Node".to_string()], vec!["Bad;Node".to_string()])
+        .with_field(FieldDescriptor::new("p;col", FieldType::String).indexed());
+
+    let c25 = emit_cypher25_graph_type_ddl(&[&special_node], &[&special_rel]).unwrap();
+    assert!(c25.contains("`Bad;Node`"), "{c25}");
+    assert!(c25.contains("`x$voyager$y`"), "{c25}");
+    assert_single_statement_no_lex_errors(&c25, DialectConfig::CYPHER_25);
+
+    let gql = emit_gql_graph_type_ddl("Graph;Type", &[&special_node], &[&special_rel]).unwrap();
+    assert!(gql.contains("CREATE GRAPH TYPE \"Graph;Type\""), "{gql}");
+    assert!(gql.contains("NODE \"Bad;Node\""), "{gql}");
+    assert_single_statement_no_lex_errors(&gql, DialectConfig::ISO_GQL);
+    let gql_drop = emit_gql_drop_graph_type_ddl("Graph;Type").unwrap();
+    assert_eq!(gql_drop, "DROP GRAPH TYPE \"Graph;Type\" IF EXISTS");
+    assert_single_statement_no_lex_errors(&gql_drop, DialectConfig::ISO_GQL);
+
+    for stmt in emit_memgraph_node_ddl(&special_node).unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_MEMGRAPH);
+    }
+    for stmt in emit_node_index_ddl(&special_node, "falkordb").unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_FALKORDB);
+    }
+    for stmt in emit_rel_index_ddl(&special_rel, "falkordb").unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_FALKORDB);
+    }
+    for stmt in emit_rel_drop_index_ddl(&special_rel, "falkordb").unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::CYPHER_FALKORDB);
+    }
+
+    // 3. PG unique constraint DO block uses collision-free $voyager_1$ tag when body contains $voyager$.
+    let pg_constraints = emit_node_constraint_ddl(&special_node, "postgres", false).unwrap();
+    assert_eq!(pg_constraints.len(), 1);
+    assert!(
+        pg_constraints[0].starts_with("DO $voyager_1$"),
+        "{}",
+        pg_constraints[0]
+    );
+    assert_single_statement_no_lex_errors(&pg_constraints[0], DialectConfig::SQL_POSTGRES);
+
+    // 4. DuckDB sequence/PRAGMA string literals quote quotes safely; FalkorDB rejects backticks.
+    let quote_node = NodeSchema::new("O'Node", vec!["O'Node".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
+        .with_fulltext_index(FullTextIndexConfig::new("ft", vec!["id".to_string()]));
+    let quote_rel = RelationshipSchema::new("ORel", "O'REL")
+        .with_endpoints(vec!["O'Node".to_string()], vec!["O'Node".to_string()])
+        .with_field(FieldDescriptor::new("k", FieldType::String).indexed());
+    for stmt in emit_table_ddl(&[&quote_node], &[&quote_rel], "duckdb").unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::SQL_DUCKDB);
+    }
+    for stmt in emit_node_index_ddl(&quote_node, "duckdb").unwrap() {
+        assert_single_statement_no_lex_errors(&stmt, DialectConfig::SQL_DUCKDB);
+    }
+
+    let backtick_node = NodeSchema::new("Bad`Tick", vec!["Bad`Tick".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).indexed());
+    let err = emit_node_index_ddl(&backtick_node, "falkordb").unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+
+    let bad_analyzer_node = NodeSchema::new("Doc", vec!["Doc".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
+        .with_fulltext_index(
+            FullTextIndexConfig::new("ft", vec!["id".to_string()]).with_analyzer("english'; DROP"),
+        );
+    for dialect in ["cypher", "postgres", "age"] {
+        let err = emit_node_index_ddl_with_graph(&bad_analyzer_node, dialect, Some("age_graph"))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput, "dialect={dialect}");
+    }
 }

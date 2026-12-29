@@ -90,14 +90,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 4. Neo4j Cypher 25 Declarative Graph Type (Single Contract)
     // -----------------------------------------------------------------------
     println!("--- [3] Neo4j Cypher 25 Declarative Graph Type ---");
-    let cypher25_ddl = emit_cypher25_graph_type_ddl(&[&user_schema], &[&follows_schema]);
+    let cypher25_ddl = emit_cypher25_graph_type_ddl(&[&user_schema], &[&follows_schema])?;
     println!("{}\n", cypher25_ddl);
 
     // -----------------------------------------------------------------------
     // 5. ISO/IEC 39075:2024 GQL Graph Type DDL
     // -----------------------------------------------------------------------
     println!("--- [4] ISO/IEC 39075:2024 GQL Graph Type ---");
-    let gql_ddl = emit_gql_graph_type_ddl("SocialGraphType", &[&user_schema], &[&follows_schema]);
+    let gql_ddl = emit_gql_graph_type_ddl("SocialGraphType", &[&user_schema], &[&follows_schema])?;
     println!("{}\n", gql_ddl);
 
     // -----------------------------------------------------------------------
@@ -122,8 +122,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("  -> {}", emit_cypher25_drop_graph_type_ddl());
-    println!("  -> {}", emit_gql_drop_graph_type_ddl("SocialGraphType"));
-    println!("  -> {}", emit_pgq_drop_property_graph_ddl("social_graph"));
+    println!("  -> {}", emit_gql_drop_graph_type_ddl("SocialGraphType")?);
+    println!("  -> {}", emit_pgq_drop_property_graph_ddl("social_graph")?);
 
     println!("\n[SUCCESS] Schema DDL and index generation demo completed successfully.");
     Ok(())

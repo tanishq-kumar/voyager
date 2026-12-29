@@ -163,7 +163,9 @@ fn duckpgq_ddl_refuses_quoted_graph_names() {
             assert!(message.contains("quote"), "{message}");
         }
     }
-    assert!(emit_pgq_property_graph_ddl_with_dialect("zz'graph", &nodes, &[], "postgres").is_ok());
+    let err = emit_pgq_property_graph_ddl_with_dialect("zz'graph", &nodes, &[], "postgres")
+        .expect_err("PostgreSQL SQL/PGQ property-graph DDL rejects unquoted-invalid graph names");
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
     for dialect in ["duckdb", "duckpgq", "duck_pgq"] {
         for graph_name in ["zz'graph", "zz\"graph", "zz`graph"] {
             let err =
@@ -173,9 +175,9 @@ fn duckpgq_ddl_refuses_quoted_graph_names() {
             assert!(err.to_string().contains("quote"), "{err}");
         }
     }
-    assert!(
-        voyager_ogm::emit_pgq_drop_property_graph_ddl_with_dialect("zz'graph", "postgres").is_ok()
-    );
+    let err = voyager_ogm::emit_pgq_drop_property_graph_ddl_with_dialect("zz'graph", "postgres")
+        .expect_err("PostgreSQL SQL/PGQ drop property-graph DDL rejects invalid graph names");
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
 
 #[test]

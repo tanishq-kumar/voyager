@@ -813,16 +813,31 @@ def test_duckpgq_ddl_refuses_quoted_graph_names_before_io(quote: str, dialect: s
     assert pg_drop_error.value.code == "INVALID_INPUT"
 
 
-def test_postgres_pgq_ddl_keeps_quoted_graph_names_unchanged() -> None:
+def test_postgres_pgq_ddl_refuses_quoted_graph_names_before_io() -> None:
     bad_name = "zz_impl_bad'graph"
-    created = SchemaManager.generate_pgq_ddl(bad_name, ZzImplDdlPerson, dialect="postgres")
-    assert f"CREATE PROPERTY GRAPH {bad_name}" in created
-    dropped = SchemaManager.generate_pgq_drop_ddl(bad_name)
-    assert dropped == f"DROP PROPERTY GRAPH IF EXISTS {bad_name};"
-    assert emit_pgq_drop_property_graph_ddl(bad_name) == dropped
-    assert emit_pgq_drop_property_graph_ddl(bad_name, dialect="postgres") == dropped
-    assert NativeSchemaRegistry().generate_pgq_drop_ddl(bad_name) == dropped
-    assert emit_pgq_property_graph_ddl(bad_name, dialect="postgres")
+    with pytest.raises(VoyagerInputValueError) as create_error:
+        SchemaManager.generate_pgq_ddl(bad_name, ZzImplDdlPerson, dialect="postgres")
+    assert create_error.value.code == "INVALID_INPUT"
+
+    with pytest.raises(VoyagerInputValueError) as drop_error:
+        SchemaManager.generate_pgq_drop_ddl(bad_name)
+    assert drop_error.value.code == "INVALID_INPUT"
+
+    with pytest.raises(VoyagerInputValueError) as emitted_drop:
+        emit_pgq_drop_property_graph_ddl(bad_name)
+    assert emitted_drop.value.code == "INVALID_INPUT"
+
+    with pytest.raises(VoyagerInputValueError) as emitted_pg_drop:
+        emit_pgq_drop_property_graph_ddl(bad_name, dialect="postgres")
+    assert emitted_pg_drop.value.code == "INVALID_INPUT"
+
+    with pytest.raises(VoyagerInputValueError) as native_drop:
+        NativeSchemaRegistry().generate_pgq_drop_ddl(bad_name)
+    assert native_drop.value.code == "INVALID_INPUT"
+
+    with pytest.raises(VoyagerInputValueError) as emitted_create:
+        emit_pgq_property_graph_ddl(bad_name, dialect="postgres")
+    assert emitted_create.value.code == "INVALID_INPUT"
 
 
 def test_duckpgq_non_str_graph_name_keeps_main_typeerror() -> None:

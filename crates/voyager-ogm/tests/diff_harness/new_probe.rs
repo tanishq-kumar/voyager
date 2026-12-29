@@ -808,6 +808,34 @@ fn emit_ddl_result_record(case_id: &str, surface: &str, target: &str, res: Resul
     });
 }
 
+trait IntoDdlProbeResult<T> {
+    fn into_ddl_result(self) -> Result<T, Error>;
+}
+
+impl<T> IntoDdlProbeResult<T> for Result<T, Error> {
+    fn into_ddl_result(self) -> Result<T, Error> {
+        self
+    }
+}
+
+impl IntoDdlProbeResult<Vec<String>> for Vec<String> {
+    fn into_ddl_result(self) -> Result<Vec<String>, Error> {
+        Ok(self)
+    }
+}
+
+impl IntoDdlProbeResult<String> for String {
+    fn into_ddl_result(self) -> Result<String, Error> {
+        Ok(self)
+    }
+}
+
+impl<T> IntoDdlProbeResult<Option<T>> for Option<T> {
+    fn into_ddl_result(self) -> Result<Option<T>, Error> {
+        Ok(self)
+    }
+}
+
 fn probe_emit_ddl_all(rec: &CorpusRecord) {
     let label = rec.label.as_deref().unwrap_or("ZzGov0Person");
     let prop = rec.prop.as_deref().unwrap_or("email");
@@ -849,20 +877,20 @@ fn probe_emit_ddl_all(rec: &CorpusRecord) {
     let emitters_res: Result<Vec<String>, Error> = (|| {
         let mut all = Vec::new();
         // 42 emit_*_ddl* functions
-        all.extend(emit_cypher_node_ddl(&node, false));
-        all.extend(emit_cypher_rel_ddl(&rel, false));
-        all.extend(emit_cypher_drop_node_ddl(&node, false));
-        all.extend(emit_cypher_drop_rel_ddl(&rel, false));
-        all.extend(emit_memgraph_node_ddl(&node));
-        all.extend(emit_memgraph_drop_node_ddl(&node));
-        all.extend(emit_memgraph_rel_ddl(&rel));
-        all.extend(emit_memgraph_drop_rel_ddl(&rel));
-        all.push(emit_cypher25_graph_type_ddl(&nodes, &rels));
+        all.extend(emit_cypher_node_ddl(&node, false).into_ddl_result()?);
+        all.extend(emit_cypher_rel_ddl(&rel, false).into_ddl_result()?);
+        all.extend(emit_cypher_drop_node_ddl(&node, false).into_ddl_result()?);
+        all.extend(emit_cypher_drop_rel_ddl(&rel, false).into_ddl_result()?);
+        all.extend(emit_memgraph_node_ddl(&node).into_ddl_result()?);
+        all.extend(emit_memgraph_drop_node_ddl(&node).into_ddl_result()?);
+        all.extend(emit_memgraph_rel_ddl(&rel).into_ddl_result()?);
+        all.extend(emit_memgraph_drop_rel_ddl(&rel).into_ddl_result()?);
+        all.push(emit_cypher25_graph_type_ddl(&nodes, &rels).into_ddl_result()?);
         all.push(emit_cypher25_drop_graph_type_ddl());
-        all.push(emit_gql_graph_type_ddl(graph, &nodes, &rels));
-        all.push(emit_gql_alter_node_ddl(&node));
-        all.push(emit_gql_alter_rel_ddl(&rel, Some(label), Some(label)));
-        all.push(emit_gql_drop_graph_type_ddl(graph));
+        all.push(emit_gql_graph_type_ddl(graph, &nodes, &rels).into_ddl_result()?);
+        all.push(emit_gql_alter_node_ddl(&node).into_ddl_result()?);
+        all.push(emit_gql_alter_rel_ddl(&rel, Some(label), Some(label)).into_ddl_result()?);
+        all.push(emit_gql_drop_graph_type_ddl(graph).into_ddl_result()?);
         all.push(emit_node_table_ddl(&node, "postgres")?);
         all.push(emit_rel_table_ddl(&rel, &nodes, "postgres")?);
         all.extend(emit_table_ddl(&nodes, &rels, "duckdb")?);
@@ -876,10 +904,10 @@ fn probe_emit_ddl_all(rec: &CorpusRecord) {
         all.push(emit_pgq_alter_add_edge_tables_ddl(
             graph, &nodes, &rels, "postgres",
         )?);
-        all.push(emit_pgq_alter_drop_vertex_tables_ddl(graph, &table_names));
-        all.push(emit_pgq_alter_drop_edge_tables_ddl(graph, &table_names));
+        all.push(emit_pgq_alter_drop_vertex_tables_ddl(graph, &table_names).into_ddl_result()?);
+        all.push(emit_pgq_alter_drop_edge_tables_ddl(graph, &table_names).into_ddl_result()?);
         all.extend(emit_pgq_schema_ddl(graph, &nodes, &rels, "postgres")?);
-        all.push(emit_pgq_drop_property_graph_ddl(graph));
+        all.push(emit_pgq_drop_property_graph_ddl(graph).into_ddl_result()?);
         all.push(emit_pgq_drop_property_graph_ddl_with_dialect(
             graph, "duckdb",
         )?);
@@ -933,43 +961,66 @@ fn probe_emit_ddl_all(rec: &CorpusRecord) {
         )?);
 
         // 38 SchemaRegistry::generate_*_ddl* methods
-        all.extend(reg.generate_cypher_ddl(false));
+        all.extend(reg.generate_cypher_ddl(false).into_ddl_result()?);
         all.extend(
             reg.generate_node_cypher_ddl(label, false)
+                .into_ddl_result()?
                 .unwrap_or_default(),
         );
         all.extend(
             reg.generate_rel_cypher_ddl(&rel_name, false)
+                .into_ddl_result()?
                 .unwrap_or_default(),
         );
-        all.extend(reg.generate_cypher_drop_ddl(false));
+        all.extend(reg.generate_cypher_drop_ddl(false).into_ddl_result()?);
         all.extend(
             reg.generate_node_cypher_drop_ddl(label, false)
+                .into_ddl_result()?
                 .unwrap_or_default(),
         );
         all.extend(
             reg.generate_rel_cypher_drop_ddl(&rel_name, false)
+                .into_ddl_result()?
                 .unwrap_or_default(),
         );
-        all.extend(reg.generate_memgraph_ddl());
-        all.extend(reg.generate_node_memgraph_ddl(label).unwrap_or_default());
-        all.extend(reg.generate_rel_memgraph_ddl(&rel_name).unwrap_or_default());
-        all.extend(reg.generate_memgraph_drop_ddl());
+        all.extend(reg.generate_memgraph_ddl().into_ddl_result()?);
+        all.extend(
+            reg.generate_node_memgraph_ddl(label)
+                .into_ddl_result()?
+                .unwrap_or_default(),
+        );
+        all.extend(
+            reg.generate_rel_memgraph_ddl(&rel_name)
+                .into_ddl_result()?
+                .unwrap_or_default(),
+        );
+        all.extend(reg.generate_memgraph_drop_ddl().into_ddl_result()?);
         all.extend(
             reg.generate_node_memgraph_drop_ddl(label)
+                .into_ddl_result()?
                 .unwrap_or_default(),
         );
         all.extend(
             reg.generate_rel_memgraph_drop_ddl(&rel_name)
+                .into_ddl_result()?
                 .unwrap_or_default(),
         );
-        all.push(reg.generate_gql_graph_type_ddl(graph));
-        all.push(reg.generate_gql_graph_type_ddl_for(graph, &model_names));
-        all.extend(reg.generate_gql_alter_node_ddl(label));
-        all.extend(reg.generate_gql_alter_rel_ddl(&rel_name, Some(label), Some(label)));
-        all.push(reg.generate_gql_drop_graph_type_ddl(graph));
-        all.push(reg.generate_cypher25_graph_type_ddl());
-        all.push(reg.generate_cypher25_graph_type_ddl_for(&model_names));
+        all.push(reg.generate_gql_graph_type_ddl(graph).into_ddl_result()?);
+        all.push(
+            reg.generate_gql_graph_type_ddl_for(graph, &model_names)
+                .into_ddl_result()?,
+        );
+        all.extend(reg.generate_gql_alter_node_ddl(label).into_ddl_result()?);
+        all.extend(
+            reg.generate_gql_alter_rel_ddl(&rel_name, Some(label), Some(label))
+                .into_ddl_result()?,
+        );
+        all.push(reg.generate_gql_drop_graph_type_ddl(graph).into_ddl_result()?);
+        all.push(reg.generate_cypher25_graph_type_ddl().into_ddl_result()?);
+        all.push(
+            reg.generate_cypher25_graph_type_ddl_for(&model_names)
+                .into_ddl_result()?,
+        );
         all.push(reg.generate_cypher25_drop_graph_type_ddl());
         all.push(reg.generate_pgq_ddl(graph)?);
         all.push(reg.generate_pgq_ddl_with_dialect(graph, "duckdb")?);
@@ -979,7 +1030,7 @@ fn probe_emit_ddl_all(rec: &CorpusRecord) {
         all.extend(reg.generate_table_ddl_for(&model_names, "duckdb")?);
         all.extend(reg.generate_pgq_schema_ddl(graph, "postgres")?);
         all.extend(reg.generate_pgq_schema_ddl_for(graph, &model_names, "postgres")?);
-        all.push(reg.generate_pgq_drop_ddl(graph));
+        all.push(reg.generate_pgq_drop_ddl(graph).into_ddl_result()?);
         all.push(reg.generate_pgq_drop_ddl_with_dialect(graph, "duckdb")?);
         all.extend(reg.generate_index_ddl("postgres", Some(&model_names))?);
         all.extend(reg.generate_index_ddl_with_graph("age", Some(&[label]), Some(graph))?);
@@ -1093,7 +1144,9 @@ fn probe_ddl_identifier(rec: &CorpusRecord) {
                         .map(|v| v.join("\n")),
                     "postgres_pgq" => emit_node_index_ddl_with_graph(&node, "postgres", None)
                         .map(|v| v.join("\n")),
-                    "cypher_neo4j" => Ok(emit_cypher_node_ddl(&node, false).join("\n")),
+                    "cypher_neo4j" => emit_cypher_node_ddl(&node, false)
+                        .into_ddl_result()
+                        .map(|v| v.join("\n")),
                     _ => continue,
                 };
                 emit_ddl_result_record(&rec.id, "rust_ddl_emit", target, res);
@@ -1169,7 +1222,7 @@ fn probe_ddl_identifier(rec: &CorpusRecord) {
                             allowed: false,
                             strictness_rank: 5,
                             class: "Error".to_string(),
-                            contains_mutation: false,
+                            contains_mutation: true,
                             contains_destructive: true,
                             recognized: false,
                             mutation_clause: None,

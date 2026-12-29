@@ -438,18 +438,14 @@ fn emitters_reject_special_graph_names_before_writing_a_statement() {
             )
             .primary_key(),
         );
-    let commands = voyager_ogm::emit_node_constraint_ddl_with_graph(
+    let err = voyager_ogm::emit_node_constraint_ddl_with_graph(
         &weird_node,
         "falkordb",
         false,
         Some("zz_graph"),
     )
-    .expect("FalkorDB label and property tokens keep main acceptance");
-    assert!(
-        commands.iter().any(|command| {
-            command.contains("UNIQUE NODE Pérson;DROP PROPERTIES 1 weird\"prop")
-        })
-    );
+    .expect_err("FalkorDB GRAPH.CONSTRAINT rejects non-plain ASCII label and property tokens");
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
 
 #[cfg(feature = "serde")]

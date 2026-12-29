@@ -10169,12 +10169,14 @@ impl PyNativeSchemaRegistry {
             if let Some(stmts) = self
                 .registry()
                 .generate_node_cypher_ddl(name, include_type_constraints)
+                .map_err(to_py_schema_err)?
             {
                 return Ok(stmts);
             }
             if let Some(stmts) = self
                 .registry()
                 .generate_rel_cypher_ddl(name, include_type_constraints)
+                .map_err(to_py_schema_err)?
             {
                 return Ok(stmts);
             }
@@ -10182,9 +10184,9 @@ impl PyNativeSchemaRegistry {
                 "No node or relationship registered with name '{name}'"
             )))
         } else {
-            Ok(self
-                .registry()
-                .generate_cypher_ddl(include_type_constraints))
+            self.registry()
+                .generate_cypher_ddl(include_type_constraints)
+                .map_err(to_py_schema_err)
         }
     }
 
@@ -10199,12 +10201,14 @@ impl PyNativeSchemaRegistry {
             if let Some(stmts) = self
                 .registry()
                 .generate_node_cypher_drop_ddl(name, include_type_constraints)
+                .map_err(to_py_schema_err)?
             {
                 return Ok(stmts);
             }
             if let Some(stmts) = self
                 .registry()
                 .generate_rel_cypher_drop_ddl(name, include_type_constraints)
+                .map_err(to_py_schema_err)?
             {
                 return Ok(stmts);
             }
@@ -10212,9 +10216,9 @@ impl PyNativeSchemaRegistry {
                 "No node or relationship registered with name '{name}'"
             )))
         } else {
-            Ok(self
-                .registry()
-                .generate_cypher_drop_ddl(include_type_constraints))
+            self.registry()
+                .generate_cypher_drop_ddl(include_type_constraints)
+                .map_err(to_py_schema_err)
         }
     }
 
@@ -10222,17 +10226,27 @@ impl PyNativeSchemaRegistry {
     #[pyo3(signature = (model_name=None))]
     fn generate_memgraph_ddl(&self, model_name: Option<&str>) -> PyResult<Vec<String>> {
         if let Some(name) = model_name {
-            if let Some(stmts) = self.registry().generate_node_memgraph_ddl(name) {
+            if let Some(stmts) = self
+                .registry()
+                .generate_node_memgraph_ddl(name)
+                .map_err(to_py_schema_err)?
+            {
                 return Ok(stmts);
             }
-            if let Some(stmts) = self.registry().generate_rel_memgraph_ddl(name) {
+            if let Some(stmts) = self
+                .registry()
+                .generate_rel_memgraph_ddl(name)
+                .map_err(to_py_schema_err)?
+            {
                 return Ok(stmts);
             }
             Err(PyValueError::new_err(format!(
                 "No node or relationship registered with name '{name}'"
             )))
         } else {
-            Ok(self.registry().generate_memgraph_ddl())
+            self.registry()
+                .generate_memgraph_ddl()
+                .map_err(to_py_schema_err)
         }
     }
 
@@ -10240,17 +10254,27 @@ impl PyNativeSchemaRegistry {
     #[pyo3(signature = (model_name=None))]
     fn generate_memgraph_drop_ddl(&self, model_name: Option<&str>) -> PyResult<Vec<String>> {
         if let Some(name) = model_name {
-            if let Some(stmts) = self.registry().generate_node_memgraph_drop_ddl(name) {
+            if let Some(stmts) = self
+                .registry()
+                .generate_node_memgraph_drop_ddl(name)
+                .map_err(to_py_schema_err)?
+            {
                 return Ok(stmts);
             }
-            if let Some(stmts) = self.registry().generate_rel_memgraph_drop_ddl(name) {
+            if let Some(stmts) = self
+                .registry()
+                .generate_rel_memgraph_drop_ddl(name)
+                .map_err(to_py_schema_err)?
+            {
                 return Ok(stmts);
             }
             Err(PyValueError::new_err(format!(
                 "No node or relationship registered with name '{name}'"
             )))
         } else {
-            Ok(self.registry().generate_memgraph_drop_ddl())
+            self.registry()
+                .generate_memgraph_drop_ddl()
+                .map_err(to_py_schema_err)
         }
     }
 
@@ -10263,17 +10287,21 @@ impl PyNativeSchemaRegistry {
     ) -> PyResult<String> {
         if let Some(names) = model_names {
             let str_names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-            Ok(self
-                .registry()
-                .generate_gql_graph_type_ddl_for(graph_type_name, &str_names))
+            self.registry()
+                .generate_gql_graph_type_ddl_for(graph_type_name, &str_names)
+                .map_err(to_py_schema_err)
         } else {
-            Ok(self.registry().generate_gql_graph_type_ddl(graph_type_name))
+            self.registry()
+                .generate_gql_graph_type_ddl(graph_type_name)
+                .map_err(to_py_schema_err)
         }
     }
 
     /// Emits an experimental ISO GQL `ALTER CURRENT GRAPH TYPE ADD NODE TYPE` DDL statement.
     fn generate_gql_alter_node_ddl(&self, node_name: &str) -> PyResult<Option<String>> {
-        Ok(self.registry().generate_gql_alter_node_ddl(node_name))
+        self.registry()
+            .generate_gql_alter_node_ddl(node_name)
+            .map_err(to_py_schema_err)
     }
 
     /// Emits an experimental ISO GQL `ALTER CURRENT GRAPH TYPE ADD RELATIONSHIP TYPE` DDL statement.
@@ -10284,16 +10312,16 @@ impl PyNativeSchemaRegistry {
         source_label: Option<&str>,
         target_label: Option<&str>,
     ) -> PyResult<Option<String>> {
-        Ok(self
-            .registry()
-            .generate_gql_alter_rel_ddl(rel_name, source_label, target_label))
+        self.registry()
+            .generate_gql_alter_rel_ddl(rel_name, source_label, target_label)
+            .map_err(to_py_schema_err)
     }
 
     /// Emits an ISO GQL `DROP GRAPH TYPE` DDL statement.
     fn generate_gql_drop_graph_type_ddl(&self, graph_type_name: &str) -> PyResult<String> {
-        Ok(self
-            .registry()
-            .generate_gql_drop_graph_type_ddl(graph_type_name))
+        self.registry()
+            .generate_gql_drop_graph_type_ddl(graph_type_name)
+            .map_err(to_py_schema_err)
     }
 
     /// Emits a SQL:2023 PGQ / DuckPGQ `CREATE PROPERTY GRAPH` DDL statement.
@@ -10371,11 +10399,13 @@ impl PyNativeSchemaRegistry {
     ) -> PyResult<String> {
         if let Some(names) = model_names {
             let str_names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-            Ok(self
-                .registry()
-                .generate_cypher25_graph_type_ddl_for(&str_names))
+            self.registry()
+                .generate_cypher25_graph_type_ddl_for(&str_names)
+                .map_err(to_py_schema_err)
         } else {
-            Ok(self.registry().generate_cypher25_graph_type_ddl())
+            self.registry()
+                .generate_cypher25_graph_type_ddl()
+                .map_err(to_py_schema_err)
         }
     }
 
@@ -10492,10 +10522,7 @@ fn emit_cypher_node_ddl(
     include_type_constraints: bool,
 ) -> PyResult<Vec<String>> {
     let schema = extract_node_schema(node)?;
-    Ok(voyager_ogm::emit_cypher_node_ddl(
-        &schema,
-        include_type_constraints,
-    ))
+    voyager_ogm::emit_cypher_node_ddl(&schema, include_type_constraints).map_err(to_py_schema_err)
 }
 
 /// Emits Cypher relationship DDL for one relationship schema.
@@ -10506,10 +10533,7 @@ fn emit_cypher_rel_ddl(
     include_type_constraints: bool,
 ) -> PyResult<Vec<String>> {
     let schema = extract_rel_schema(rel)?;
-    Ok(voyager_ogm::emit_cypher_rel_ddl(
-        &schema,
-        include_type_constraints,
-    ))
+    voyager_ogm::emit_cypher_rel_ddl(&schema, include_type_constraints).map_err(to_py_schema_err)
 }
 
 /// Emits Cypher DROP statements for one node schema's indexes and constraints.
@@ -10520,10 +10544,8 @@ fn emit_cypher_drop_node_ddl(
     include_type_constraints: bool,
 ) -> PyResult<Vec<String>> {
     let schema = extract_node_schema(node)?;
-    Ok(voyager_ogm::emit_cypher_drop_node_ddl(
-        &schema,
-        include_type_constraints,
-    ))
+    voyager_ogm::emit_cypher_drop_node_ddl(&schema, include_type_constraints)
+        .map_err(to_py_schema_err)
 }
 
 /// Emits Cypher DROP statements for one relationship schema's indexes and constraints.
@@ -10534,45 +10556,43 @@ fn emit_cypher_drop_rel_ddl(
     include_type_constraints: bool,
 ) -> PyResult<Vec<String>> {
     let schema = extract_rel_schema(rel)?;
-    Ok(voyager_ogm::emit_cypher_drop_rel_ddl(
-        &schema,
-        include_type_constraints,
-    ))
+    voyager_ogm::emit_cypher_drop_rel_ddl(&schema, include_type_constraints)
+        .map_err(to_py_schema_err)
 }
 
 /// Emits Memgraph node DDL for one node schema.
 #[pyfunction]
 fn emit_memgraph_node_ddl(node: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_node_schema(node)?;
-    Ok(voyager_ogm::emit_memgraph_node_ddl(&schema))
+    voyager_ogm::emit_memgraph_node_ddl(&schema).map_err(to_py_schema_err)
 }
 
 /// Emits Memgraph relationship DDL for one relationship schema.
 #[pyfunction]
 fn emit_memgraph_rel_ddl(rel: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_rel_schema(rel)?;
-    Ok(voyager_ogm::emit_memgraph_rel_ddl(&schema))
+    voyager_ogm::emit_memgraph_rel_ddl(&schema).map_err(to_py_schema_err)
 }
 
 /// Emits Memgraph DROP statements for one node schema.
 #[pyfunction]
 fn emit_memgraph_drop_node_ddl(node: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_node_schema(node)?;
-    Ok(voyager_ogm::emit_memgraph_drop_node_ddl(&schema))
+    voyager_ogm::emit_memgraph_drop_node_ddl(&schema).map_err(to_py_schema_err)
 }
 
 /// Emits Memgraph DROP statements for one relationship schema.
 #[pyfunction]
 fn emit_memgraph_drop_rel_ddl(rel: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let schema = extract_rel_schema(rel)?;
-    Ok(voyager_ogm::emit_memgraph_drop_rel_ddl(&schema))
+    voyager_ogm::emit_memgraph_drop_rel_ddl(&schema).map_err(to_py_schema_err)
 }
 
 /// Emits an ISO GQL ALTER GRAPH TYPE node-type DDL statement.
 #[pyfunction]
 fn emit_gql_alter_node_ddl(node: &Bound<'_, PyAny>) -> PyResult<String> {
     let schema = extract_node_schema(node)?;
-    Ok(voyager_ogm::emit_gql_alter_node_ddl(&schema))
+    voyager_ogm::emit_gql_alter_node_ddl(&schema).map_err(to_py_schema_err)
 }
 
 /// Emits an ISO GQL ALTER GRAPH TYPE relationship-type DDL statement.
@@ -10584,11 +10604,8 @@ fn emit_gql_alter_rel_ddl(
     target_label: Option<&str>,
 ) -> PyResult<String> {
     let schema = extract_rel_schema(rel)?;
-    Ok(voyager_ogm::emit_gql_alter_rel_ddl(
-        &schema,
-        source_label,
-        target_label,
-    ))
+    voyager_ogm::emit_gql_alter_rel_ddl(&schema, source_label, target_label)
+        .map_err(to_py_schema_err)
 }
 
 /// Emits an ISO GQL CREATE GRAPH TYPE statement for the supplied schemas.
@@ -10613,17 +10630,14 @@ fn emit_gql_graph_type_ddl(
     }
     let node_refs: Vec<&NodeSchema> = node_schemas.iter().collect();
     let rel_refs: Vec<&RelationshipSchema> = rel_schemas.iter().collect();
-    Ok(voyager_ogm::emit_gql_graph_type_ddl(
-        graph_type_name,
-        &node_refs,
-        &rel_refs,
-    ))
+    voyager_ogm::emit_gql_graph_type_ddl(graph_type_name, &node_refs, &rel_refs)
+        .map_err(to_py_schema_err)
 }
 
 /// Emits an ISO GQL DROP GRAPH TYPE statement.
 #[pyfunction]
 fn emit_gql_drop_graph_type_ddl(graph_type_name: &str) -> PyResult<String> {
-    Ok(voyager_ogm::emit_gql_drop_graph_type_ddl(graph_type_name))
+    voyager_ogm::emit_gql_drop_graph_type_ddl(graph_type_name).map_err(to_py_schema_err)
 }
 
 /// Emits a SQL:2023 PGQ or DuckPGQ CREATE PROPERTY GRAPH statement.
@@ -10736,9 +10750,7 @@ fn emit_cypher25_graph_type_ddl(
     }
     let node_refs: Vec<&NodeSchema> = node_schemas.iter().collect();
     let rel_refs: Vec<&RelationshipSchema> = rel_schemas.iter().collect();
-    Ok(voyager_ogm::emit_cypher25_graph_type_ddl(
-        &node_refs, &rel_refs,
-    ))
+    voyager_ogm::emit_cypher25_graph_type_ddl(&node_refs, &rel_refs).map_err(to_py_schema_err)
 }
 
 /// Emits a Cypher 25 ALTER CURRENT GRAPH TYPE SET {} reset statement.

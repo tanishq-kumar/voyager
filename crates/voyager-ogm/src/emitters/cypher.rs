@@ -600,7 +600,7 @@ impl CypherEmitter {
         if self.age_quote_reserved && is_age_reserved_word(alias) {
             format!("`{alias}`")
         } else {
-            crate::emitters::ddl::escape_cypher_ident(alias)
+            crate::emitters::union_output_identifier(alias)
         }
     }
 

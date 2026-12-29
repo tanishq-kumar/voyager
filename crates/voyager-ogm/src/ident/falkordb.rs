@@ -3,9 +3,29 @@
 use super::{IdentKind, invalid_identifier, is_ascii_plain_identifier, reject_empty_or_nul};
 use crate::error::{Error, Result};
 
+/// Maximum length (in ASCII characters) accepted by FalkorDB `GRAPH.CONSTRAINT`
+/// for a label, relationship type, or property name.
+pub const MAX_CONSTRAINT_TOKEN_LEN: usize = 512;
+
 /// Returns `true` when `value` is a plain ASCII FalkorDB identifier.
 pub fn is_plain_identifier(value: &str) -> bool {
     is_ascii_plain_identifier(value)
+}
+
+/// Validates a FalkorDB `GRAPH.CONSTRAINT` label, relationship type, or property name.
+///
+/// FalkorDB's `GRAPH.CONSTRAINT CREATE|DROP` command accepts only plain ASCII
+/// identifiers (`[A-Za-z_][A-Za-z0-9_]*`) of 1-512 characters.
+pub fn validate_constraint_token(kind: IdentKind, value: &str) -> Result<()> {
+    if value.len() <= MAX_CONSTRAINT_TOKEN_LEN && is_ascii_plain_identifier(value) {
+        Ok(())
+    } else {
+        Err(invalid_identifier(
+            kind,
+            value,
+            "FalkorDB GRAPH.CONSTRAINT tokens must be 1-512 ASCII letters, digits, or underscores starting with a letter or underscore",
+        ))
+    }
 }
 
 /// Validates a FalkorDB graph name used in text commands.

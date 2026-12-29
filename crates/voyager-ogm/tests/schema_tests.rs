@@ -1490,7 +1490,7 @@ fn test_pre_inference_snapshot_keeps_existence_constraint_ddl() {
 
     let registry = SchemaRegistry::new();
     registry.from_json(old_snapshot_json).unwrap();
-    let ddl = registry.generate_cypher_ddl(false);
+    let ddl = registry.generate_cypher_ddl(false).unwrap();
     assert!(
         ddl.iter().any(|s| s.contains("legacy_code_not_null")),
         "old snapshots treated non-nullable fields as explicit: {ddl:?}"
@@ -1522,7 +1522,7 @@ fn test_node_primary_key_ddl_does_not_emit_node_key() {
         .with_field(FieldDescriptor::new("account_id", FieldType::String).primary_key())
         .with_description("User financial account entity");
 
-    let statements = emit_cypher_node_ddl(&node_schema, false);
+    let statements = emit_cypher_node_ddl(&node_schema, false).unwrap();
     for stmt in &statements {
         assert!(
             !stmt.contains("IS NODE KEY"),
@@ -1543,6 +1543,6 @@ fn test_node_primary_key_ddl_does_not_emit_node_key() {
 
     let undescribed_node = NodeSchema::new("Account", vec!["Account".to_string()])
         .with_field(FieldDescriptor::new("account_id", FieldType::String).primary_key());
-    let undescribed_statements = emit_cypher_node_ddl(&undescribed_node, false);
+    let undescribed_statements = emit_cypher_node_ddl(&undescribed_node, false).unwrap();
     assert_eq!(statements, undescribed_statements);
 }
