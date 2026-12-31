@@ -27,6 +27,7 @@ from voyager_ogm.bridges.base import (
     ServerInfo,
     _infer_record_columns,
     apply_bridge_options,
+    validate_call_options,
     validate_pagination_parameters,
 )
 from voyager_ogm.codecs import (
@@ -836,6 +837,7 @@ class Neo4jBoltBridge:
         *,
         engine: str | None = None,
         read_only: bool = False,
+        query_timeout: float | None = None,
     ) -> None:
         """Initializes Neo4jBoltBridge.
 
@@ -855,11 +857,15 @@ class Neo4jBoltBridge:
                 explicit read-only transaction for auto-commit statements and
                 streams; recognised Neo4j and Memgraph bridge sessions rely on
                 server-side read mode.
+            query_timeout: Optional default per-call timeout in seconds (e.g. from URI
+                ``?query_timeout=``). Explicit per-call ``timeout`` wins.
         """
+        _, clean_qt, _, _ = validate_call_options(timeout=query_timeout)
         self.driver = driver
         self.database = database
         self.engine = _resolve_bolt_engine(engine)
         self.read_only = bool(read_only)
+        self.query_timeout: float | None = clean_qt
         self._read_only_policy_cache: tuple[str, bool, str | None] | None = None
         self._server_info_cache: ServerInfo | None = None
 
@@ -901,6 +907,7 @@ class Neo4jBoltBridge:
         bookmarks: Sequence[str] | None = None,
         engine: str | None = None,
     ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+        effective_timeout = timeout if timeout is not None else self.query_timeout
         if engine is None:
             engine = self._engine_name()
         if engine == "memgraph":
@@ -908,7 +915,7 @@ class Neo4jBoltBridge:
                 engine,
                 supported=frozenset({"timeout", "tx_metadata"}),
                 database=database,
-                timeout=timeout,
+                timeout=effective_timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
                 fixed_database="memgraph",
@@ -917,7 +924,7 @@ class Neo4jBoltBridge:
             engine,
             supported=frozenset({"database", "timeout", "tx_metadata", "bookmarks"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
@@ -1813,6 +1820,7 @@ class AsyncNeo4jBoltBridge:
         *,
         engine: str | None = None,
         read_only: bool = False,
+        query_timeout: float | None = None,
     ) -> None:
         """Initializes AsyncNeo4jBoltBridge.
 
@@ -1832,11 +1840,15 @@ class AsyncNeo4jBoltBridge:
                 uses an explicit read-only transaction for auto-commit statements
                 and streams; recognised Neo4j and Memgraph bridge sessions rely on
                 server-side read mode.
+            query_timeout: Optional default per-call timeout in seconds (e.g. from URI
+                ``?query_timeout=``). Explicit per-call ``timeout`` wins.
         """
+        _, clean_qt, _, _ = validate_call_options(timeout=query_timeout)
         self.driver = driver
         self.database = database
         self.engine = _resolve_bolt_engine(engine)
         self.read_only = bool(read_only)
+        self.query_timeout: float | None = clean_qt
         self._read_only_policy_cache: tuple[str, bool, str | None] | None = None
         self._server_info_cache: ServerInfo | None = None
 
@@ -1878,6 +1890,7 @@ class AsyncNeo4jBoltBridge:
         bookmarks: Sequence[str] | None = None,
         engine: str | None = None,
     ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+        effective_timeout = timeout if timeout is not None else self.query_timeout
         if engine is None:
             engine = self._engine_name()
         if engine == "memgraph":
@@ -1885,7 +1898,7 @@ class AsyncNeo4jBoltBridge:
                 engine,
                 supported=frozenset({"timeout", "tx_metadata"}),
                 database=database,
-                timeout=timeout,
+                timeout=effective_timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
                 fixed_database="memgraph",
@@ -1894,7 +1907,7 @@ class AsyncNeo4jBoltBridge:
             engine,
             supported=frozenset({"database", "timeout", "tx_metadata", "bookmarks"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )

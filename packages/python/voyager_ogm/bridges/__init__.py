@@ -9,9 +9,12 @@ remains a compatibility shim over these modules.
 from __future__ import annotations
 
 import inspect
+import ssl
 from collections.abc import Callable
 from typing import Any, Literal, overload
+from urllib.parse import quote, urlencode
 
+from voyager_ogm._voyager_rs import ParsedUri
 from voyager_ogm.bridges.base import (
     AsyncDatabaseBridge,
     DatabaseBridge,
@@ -249,9 +252,234 @@ def _bridge_dialects_conflict(bridge_dialect: str, requested_dialect: str) -> bo
     return _canonical_bridge_dialect(bridge_dialect) != _canonical_bridge_dialect(requested_dialect)
 
 
+_PG_NON_LIBPQ_PARAMS = frozenset(
+    {
+        "database",
+        "graph",
+        "graph_name",
+        "age",
+        "dialect",
+        "query_timeout",
+        "prepared_statement_cache_size",
+        "ssl",
+        "tls",
+        "tls_ca_file",
+        "tls_cert_file",
+        "tls_key_file",
+        "tls_server_name",
+    }
+)
+
+
+def _uri_has_explicit_host(raw_uri: str) -> bool:
+    """Returns whether ``raw_uri`` specifies a non-empty host in its authority."""
+    stripped = _strip_uri_namespace_prefix(raw_uri)
+    if "://" not in stripped:
+        return False
+    rest = stripped.split("://", 1)[1]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    hostport = authority.rsplit("@", 1)[-1]
+    return bool(hostport) and not hostport.startswith(":")
+
+
+def _uri_has_explicit_port(raw_uri: str) -> bool:
+    """Returns whether ``raw_uri`` specifies an explicit ``:port`` in its authority."""
+    stripped = _strip_uri_namespace_prefix(raw_uri)
+    if "://" not in stripped:
+        return False
+    rest = stripped.split("://", 1)[1]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    hostport = authority.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        bracket_end = hostport.find("]")
+        if bracket_end == -1:
+            return False
+        after_bracket = hostport[bracket_end + 1 :]
+        return after_bracket.startswith(":") and len(after_bracket) > 1
+    return ":" in hostport and bool(hostport.split(":", 1)[1])
+
+
+def _format_uri_authority(
+    parsed: ParsedUri,
+    *,
+    include_auth: bool = False,
+    omit_host_if_implicit: bool = False,
+    omit_port_if_implicit: bool = False,
+) -> str:
+    """Formats ``[user[:password]@]host[:port]`` from a ``ParsedUri``."""
+    if omit_host_if_implicit and not _uri_has_explicit_host(parsed.raw):
+        hostport = ""
+    else:
+        host = (
+            f"[{parsed.host}]"
+            if ":" in parsed.host and not parsed.host.startswith("[")
+            else parsed.host
+        )
+        include_port = parsed.port is not None and (
+            not omit_port_if_implicit or _uri_has_explicit_port(parsed.raw)
+        )
+        hostport = f"{host}:{parsed.port}" if include_port else host
+    if include_auth and (parsed.username is not None or parsed.password is not None):
+        user_q = quote(parsed.username or "", safe="")
+        if parsed.password is not None:
+            return f"{user_q}:{quote(parsed.password, safe='')}@{hostport}"
+        return f"{user_q}@{hostport}"
+    return hostport
+
+
+def _resolve_bridge_query_timeout(parsed_uri: ParsedUri) -> float | None:
+    """Parses and validates ``?query_timeout=`` (integer seconds) for bridges."""
+    raw_qt = parsed_uri.params.get("query_timeout")
+    if raw_qt is None:
+        return None
+    if parsed_uri.protocol not in ("bolt", "redis", "postgres"):
+        raise VoyagerInputValueError(
+            f"URI parameter 'query_timeout' is not supported by the {parsed_uri.protocol} bridge",
+            code="INVALID_INPUT",
+        )
+    if not raw_qt.isascii() or not raw_qt.isdigit():
+        raise VoyagerInputValueError(
+            f"Invalid URI parameter 'query_timeout={raw_qt}': expected a positive integer number of seconds",
+            code="INVALID_INPUT",
+        )
+    seconds = int(raw_qt)
+    if seconds <= 0 or seconds > (2**64 - 1):
+        raise VoyagerInputValueError(
+            f"Invalid URI parameter 'query_timeout={raw_qt}': expected a positive integer number of seconds",
+            code="INVALID_INPUT",
+        )
+    return float(seconds)
+
+
+def _resolve_duckdb_uri_read_only(parsed_uri: ParsedUri, *, explicit_read_only: bool) -> bool:
+    """Resolves DuckDB read-only mode from ``access_mode``/``read_only`` URI params and ``read_only`` arg."""
+    am_ro: bool | None = None
+    ro_ro: bool | None = None
+    for key, val in parsed_uri.params.items():
+        lower = key.lower()
+        if lower == "access_mode":
+            norm = val.strip().lower()
+            if norm == "read_only":
+                parsed_am = True
+            elif norm == "read_write":
+                parsed_am = False
+            else:
+                raise VoyagerInputValueError(
+                    f"Invalid DuckDB URI parameter 'access_mode={val}': expected 'read_only' or 'read_write'",
+                    code="INVALID_INPUT",
+                )
+            if am_ro is not None and am_ro != parsed_am:
+                raise VoyagerInputValueError(
+                    "Conflicting DuckDB URI 'access_mode' values",
+                    code="INVALID_INPUT",
+                )
+            am_ro = parsed_am
+        elif lower == "read_only":
+            norm = val.strip().lower()
+            if norm == "true":
+                parsed_ro = True
+            elif norm == "false":
+                parsed_ro = False
+            else:
+                raise VoyagerInputValueError(
+                    f"Invalid DuckDB URI parameter 'read_only={val}': expected 'true' or 'false'",
+                    code="INVALID_INPUT",
+                )
+            if ro_ro is not None and ro_ro != parsed_ro:
+                raise VoyagerInputValueError(
+                    "Conflicting DuckDB URI 'read_only' values",
+                    code="INVALID_INPUT",
+                )
+            ro_ro = parsed_ro
+    if am_ro is not None and ro_ro is not None and am_ro != ro_ro:
+        raise VoyagerInputValueError(
+            "Conflicting DuckDB URI parameters 'access_mode' and 'read_only'",
+            code="INVALID_INPUT",
+        )
+    uri_ro = am_ro if am_ro is not None else (ro_ro if ro_ro is not None else False)
+    return bool(explicit_read_only) or uri_ro
+
+
+def _validate_bridge_tls_params(parsed_uri: ParsedUri) -> None:
+    """Validates TLS parameters supported by Python driver bridges before any I/O."""
+    if parsed_uri.server_name is not None:
+        raise VoyagerInputValueError(
+            f"URI parameter 'tls_server_name' is not supported by the Python {parsed_uri.protocol} "
+            "bridge; use backend='native' (NativeClient) to override the TLS server name.",
+            code="INVALID_INPUT",
+        )
+    if parsed_uri.protocol in ("bolt", "redis"):
+        if "sslnegotiation" in parsed_uri.params:
+            raise VoyagerInputValueError(
+                f"URI parameter 'sslnegotiation' is only supported for PostgreSQL URIs, "
+                f"not '{parsed_uri.scheme}://'.",
+                code="INVALID_INPUT",
+            )
+        has_cert_options = any(
+            v is not None
+            for v in (
+                parsed_uri.ca_file,
+                parsed_uri.client_cert_file,
+                parsed_uri.client_key_file,
+            )
+        )
+        if parsed_uri.tls == "disabled" and has_cert_options:
+            raise VoyagerInputValueError(
+                f"TLS certificate parameters require TLS to be enabled on '{parsed_uri.scheme}://' "
+                "(use '+s', '+ssc', or '?tls=true').",
+                code="INVALID_INPUT",
+            )
+        if (parsed_uri.client_cert_file is None) != (parsed_uri.client_key_file is None):
+            raise VoyagerInputValueError(
+                "TLS client authentication requires both 'tls_cert_file'/'sslcert' "
+                "and 'tls_key_file'/'sslkey'.",
+                code="INVALID_INPUT",
+            )
+
+
+def _parse_bridge_uri(
+    uri: str,
+    *,
+    fallback: str | None = None,
+    allow_fallback_on_unrecognized: bool = False,
+) -> tuple[ParsedUri | None, str | None, str | None]:
+    """Parses a bridge URI via the shared Rust ``ParsedUri`` parser.
+
+    Returns ``(parsed, unrecognized_reason, unrecognized_scheme)`` where
+    ``unrecognized_reason`` is ``"missing_scheme"`` or ``"unsupported_scheme"``
+    when the URI has no valid Voyager scheme.
+    """
+    parsed, reason, bad_scheme = ParsedUri.parse_or_classify(uri)
+    if parsed is not None:
+        return parsed, None, None
+    stripped = _strip_uri_namespace_prefix(uri)
+    if reason == "missing_scheme":
+        if allow_fallback_on_unrecognized or fallback == "mock":
+            return None, "missing_scheme", None
+        raise VoyagerInputValueError(
+            f"Invalid connection URI: '{mask_uri_password(stripped)}'. Expected a valid URI scheme (e.g. 'bolt://', 'duckdb://', 'postgresql://', 'falkordb://', or 'mock://').",
+            code="INVALID_INPUT",
+        )
+    if reason == "unsupported_scheme":
+        if allow_fallback_on_unrecognized or fallback == "mock":
+            return None, "unsupported_scheme", bad_scheme
+        raise VoyagerInputValueError(
+            f"No bridge available for URI '{mask_uri_password(stripped)}' (unrecognized scheme: '{bad_scheme}'). "
+            "Tried adapters: bolt, duckdb, postgres, falkordb, relate. "
+            "Install required driver or check the URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing.",
+            code="INVALID_INPUT",
+        )
+    raise VoyagerInputValueError(
+        f"Invalid connection URI: '{mask_uri_password(stripped)}'.",
+        code="INVALID_INPUT",
+    )
+
+
 def _resolve_bridge_dialect(
     driver_or_connection: Any,
     dialect: str | None,
+    *,
+    parsed_uri: ParsedUri | None = None,
 ) -> tuple[str | None, bool]:
     """Resolves the single effective dialect for ``create_bridge`` before any I/O.
 
@@ -263,71 +491,84 @@ def _resolve_bridge_dialect(
     norm_dialect = _normalize_bridge_dialect_arg(dialect) if dialect is not None else None
 
     if isinstance(driver_or_connection, str):
-        stripped_uri = _strip_uri_namespace_prefix(driver_or_connection)
-        if stripped_uri.startswith("mock://"):
+        parsed = parsed_uri
+        if parsed is None:
+            parsed, reason, _ = _parse_bridge_uri(
+                driver_or_connection,
+                allow_fallback_on_unrecognized=True,
+            )
+            if reason is not None or parsed is None:
+                return dialect, True
+        scheme = parsed.scheme
+        if parsed.protocol == "mock":
             return dialect, True
-        if "://" in stripped_uri:
-            scheme = stripped_uri.split("://", 1)[0].lower()
-            if scheme in _AGE_URI_SCHEMES:
+        if scheme in _AGE_URI_SCHEMES:
+            if norm_dialect is not None and norm_dialect not in _AGE_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'age')",
+                    code="INVALID_INPUT",
+                )
+            return "age", True
+        if parsed.protocol == "duckdb":
+            if norm_dialect is not None and norm_dialect not in _DUCK_PGQ_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'duck_pgq')",
+                    code="INVALID_INPUT",
+                )
+            return "duck_pgq", True
+        if scheme in _PG_URI_SCHEMES:
+            if parsed.uses_age():
                 if norm_dialect is not None and norm_dialect not in _AGE_DIALECT_ALIASES:
                     raise VoyagerInputValueError(
-                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'age')",
+                        f"Dialect {dialect!r} conflicts with Apache AGE query selector in URI '{scheme}://' (fixed dialect 'age')",
                         code="INVALID_INPUT",
                     )
                 return "age", True
-            if scheme == "duckdb":
-                if norm_dialect is not None and norm_dialect not in _DUCK_PGQ_DIALECT_ALIASES:
-                    raise VoyagerInputValueError(
-                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'duck_pgq')",
-                        code="INVALID_INPUT",
-                    )
-                return "duck_pgq", True
-            if scheme in _PG_URI_SCHEMES:
-                if norm_dialect is None:
-                    return "sql_pgq", True
-                if norm_dialect in _AGE_DIALECT_ALIASES:
-                    return "age", True
-                if norm_dialect in _SQL_PGQ_DIALECT_ALIASES:
-                    return "sql_pgq", True
+            if norm_dialect is None:
+                return "sql_pgq", True
+            if norm_dialect in _AGE_DIALECT_ALIASES:
+                return "age", True
+            if norm_dialect in _SQL_PGQ_DIALECT_ALIASES:
+                return "sql_pgq", True
+            raise VoyagerInputValueError(
+                f"Invalid dialect {dialect!r} for URI scheme '{scheme}://'; expected 'age' or 'sql_pgq'",
+                code="INVALID_INPUT",
+            )
+        if parsed.protocol == "redis":
+            if norm_dialect is not None and norm_dialect not in _FALKORDB_DIALECT_ALIASES:
                 raise VoyagerInputValueError(
-                    f"Invalid dialect {dialect!r} for URI scheme '{scheme}://'; expected 'age' or 'sql_pgq'",
+                    f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'falkordb')",
                     code="INVALID_INPUT",
                 )
-            if scheme in _FALKORDB_URI_SCHEMES:
-                if norm_dialect is not None and norm_dialect not in _FALKORDB_DIALECT_ALIASES:
-                    raise VoyagerInputValueError(
-                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'falkordb')",
-                        code="INVALID_INPUT",
-                    )
-                return "falkordb", True
-            if scheme in _NEO4J_URI_SCHEMES:
-                if norm_dialect is not None and norm_dialect not in _NEO4J_DIALECT_ALIASES:
-                    raise VoyagerInputValueError(
-                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'neo4j')",
-                        code="INVALID_INPUT",
-                    )
-                return dialect or "cypher", True
-            if scheme in _MEMGRAPH_URI_SCHEMES:
-                if norm_dialect is not None and norm_dialect not in _MEMGRAPH_DIALECT_ALIASES:
-                    raise VoyagerInputValueError(
-                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'memgraph')",
-                        code="INVALID_INPUT",
-                    )
-                return dialect or "memgraph", True
-            if scheme in _BOLT_URI_SCHEMES:
-                if norm_dialect is not None and norm_dialect not in _BOLT_DIALECT_ALIASES:
-                    raise VoyagerInputValueError(
-                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (expected a Bolt Cypher dialect)",
-                        code="INVALID_INPUT",
-                    )
-                return dialect or "cypher", True
-            if scheme in _RELATE_URI_SCHEMES:
-                if norm_dialect is not None and norm_dialect not in _RELATE_DIALECT_ALIASES:
-                    raise VoyagerInputValueError(
-                        f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'relate')",
-                        code="INVALID_INPUT",
-                    )
-                return dialect or "relate", True
+            return "falkordb", True
+        if scheme in _NEO4J_URI_SCHEMES:
+            if norm_dialect is not None and norm_dialect not in _NEO4J_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'neo4j')",
+                    code="INVALID_INPUT",
+                )
+            return dialect or "cypher", True
+        if scheme in _MEMGRAPH_URI_SCHEMES:
+            if norm_dialect is not None and norm_dialect not in _MEMGRAPH_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'memgraph')",
+                    code="INVALID_INPUT",
+                )
+            return dialect or "memgraph", True
+        if scheme in _BOLT_URI_SCHEMES:
+            if norm_dialect is not None and norm_dialect not in _BOLT_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (expected a Bolt Cypher dialect)",
+                    code="INVALID_INPUT",
+                )
+            return dialect or "cypher", True
+        if scheme in _RELATE_URI_SCHEMES:
+            if norm_dialect is not None and norm_dialect not in _RELATE_DIALECT_ALIASES:
+                raise VoyagerInputValueError(
+                    f"Dialect {dialect!r} conflicts with URI scheme '{scheme}://' (fixed dialect 'relate')",
+                    code="INVALID_INPUT",
+                )
+            return dialect or "relate", True
         return dialect, True
 
     if isinstance(driver_or_connection, (DatabaseBridge, AsyncDatabaseBridge)):
@@ -512,6 +753,15 @@ def create_bridge(
             ``dialect`` for graph-name validation. Graph-name validation and bridge
             construction both use this single resolved dialect.
 
+    Notes:
+        URI parameters ``query_timeout`` (positive integer seconds on Bolt, FalkorDB,
+        and PostgreSQL bridges; refused on DuckDB, Relate, and Mock) and DuckDB
+        ``access_mode=read_only|read_write`` / ``read_only=true|false`` are validated
+        before I/O. PostgreSQL URIs strip Voyager-only parameters such as
+        ``prepared_statement_cache_size`` (a native-only performance setting) before
+        passing the URI to ``psycopg``, and omit ``:5432`` when no explicit port was
+        given so ``PGPORT`` and service files continue to apply.
+
     Returns:
         Configured database bridge adapter.
 
@@ -675,16 +925,17 @@ def create_bridge(
                         read_only=read_only,
                     )
 
-    # If a database connection URI string was provided, attempt to auto-instantiate the official driver
+    # If a database connection URI string was provided, parse it through the shared
+    # Rust ParsedUri parser so bridges and native drivers agree on syntax and defaults.
     if isinstance(driver_or_connection, str):
-        driver_or_connection = _strip_uri_namespace_prefix(driver_or_connection)
-        if driver_or_connection.startswith("mock://"):
-            from urllib.parse import parse_qs, urlsplit
+        parsed_uri, reason, _ = _parse_bridge_uri(driver_or_connection, fallback=fallback)
+        if reason is not None or parsed_uri is None:
+            return AsyncMockBridge() if is_async else MockBridge()
 
-            parsed_mock = urlsplit(driver_or_connection)
-            qs_mock = parse_qs(parsed_mock.query)
-            uri_mock_graph = qs_mock.get("graph", qs_mock.get("graph_name", [None]))[0]
-            resolved_mock_graph = graph_name if graph_name is not None else uri_mock_graph
+        scheme = parsed_uri.scheme
+        query_timeout = _resolve_bridge_query_timeout(parsed_uri)
+        if parsed_uri.protocol == "mock":
+            resolved_mock_graph = graph_name if graph_name is not None else parsed_uri.graph_name
             if resolved_mock_graph is not None:
                 validate_graph_name(resolved_mock_graph, dialect=resolved_dialect)
             if is_async:
@@ -695,106 +946,105 @@ def create_bridge(
             mock.graph_name = resolved_mock_graph
             return mock
 
-        if "://" not in driver_or_connection:
-            if fallback == "mock":
-                return AsyncMockBridge() if is_async else MockBridge()
-            raise VoyagerInputValueError(
-                f"Invalid connection URI: '{mask_uri_password(driver_or_connection)}'. Expected a valid URI scheme (e.g. 'bolt://', 'duckdb://', 'postgresql://', 'falkordb://', or 'mock://').",
-                code="INVALID_INPUT",
-            )
-
-        scheme = driver_or_connection.split("://", 1)[0].lower()
-        if scheme in (
-            "bolt",
-            "neo4j",
-            "memgraph",
-            "bolt+s",
-            "neo4j+s",
-            "memgraph+s",
-            "bolt+ssc",
-            "neo4j+ssc",
-            "memgraph+ssc",
-        ):
+        if parsed_uri.protocol == "bolt":
+            _validate_bridge_tls_params(parsed_uri)
             try:
                 import neo4j
             except ImportError as e:
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
                 raise ImportError(
-                    f"The 'neo4j' Python package is required to connect to URI '{mask_uri_password(driver_or_connection)}'. "
+                    f"The 'neo4j' Python package is required to connect to URI '{mask_uri_password(parsed_uri.raw)}'. "
                     "Install the optional extra with: "
                     "pip install \"voyager-ogm[neo4j]\", or pass fallback='mock' for offline testing."
                 ) from e
-            from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
-            parsed_bolt = urlsplit(driver_or_connection)
-            bolt_scheme = parsed_bolt.scheme.lower()
-            bolt_engine = "memgraph" if bolt_scheme.startswith("memgraph") else "neo4j"
-            if bolt_scheme.startswith("memgraph"):
-                # neo4j driver rejects memgraph* schemes; Memgraph speaks direct Bolt.
-                bolt_scheme = bolt_scheme.replace("memgraph", "bolt", 1)
-            netloc = parsed_bolt.netloc
-            hostport = netloc.rsplit("@", 1)[-1]
-            bolt_clean_uri = urlunsplit(
-                (
-                    bolt_scheme,
-                    hostport,
-                    parsed_bolt.path,
-                    "",
-                    "",
+            bolt_engine = "memgraph" if scheme.startswith("memgraph") else "neo4j"
+            base_scheme = "neo4j" if scheme.startswith("neo4j") else "bolt"
+            has_cert_options = any(
+                v is not None
+                for v in (
+                    parsed_uri.ca_file,
+                    parsed_uri.client_cert_file,
+                    parsed_uri.client_key_file,
                 )
             )
             bolt_kwargs: dict[str, Any] = {}
-            if parsed_bolt.query:
-                qs = parse_qs(parsed_bolt.query)
-                if "connect_timeout" in qs:
+            if has_cert_options and parsed_uri.tls != "disabled":
+                target_scheme = base_scheme
+                if parsed_uri.tls == "required":
+                    ssl_ctx = ssl.create_default_context(cafile=parsed_uri.ca_file)
+                else:
+                    ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ssl_ctx.check_hostname = False
+                    ssl_ctx.verify_mode = ssl.CERT_NONE
+                if parsed_uri.client_cert_file is not None:
+                    ssl_ctx.load_cert_chain(
+                        certfile=parsed_uri.client_cert_file,
+                        keyfile=parsed_uri.client_key_file,
+                    )
+                bolt_kwargs["ssl_context"] = ssl_ctx
+            else:
+                tls_suffix = {
+                    "disabled": "",
+                    "required": "+s",
+                    "self_signed": "+ssc",
+                }[parsed_uri.tls]
+                target_scheme = f"{base_scheme}{tls_suffix}"
+
+            db_path = f"/{quote(parsed_uri.database, safe='/')}" if parsed_uri.database else ""
+            bolt_clean_uri = f"{target_scheme}://{_format_uri_authority(parsed_uri)}{db_path}"
+
+            for timeout_key in ("connect_timeout", "connection_timeout"):
+                raw_timeout = parsed_uri.params.get(timeout_key)
+                if raw_timeout is not None:
                     try:
-                        bolt_kwargs["connection_timeout"] = float(qs["connect_timeout"][0])
-                    except ValueError:
-                        pass
-                if "connection_timeout" in qs:
-                    try:
-                        bolt_kwargs["connection_timeout"] = float(qs["connection_timeout"][0])
+                        bolt_kwargs["connection_timeout"] = float(raw_timeout)
                     except ValueError:
                         pass
 
-            effective_auth = None
+            effective_auth: Any = None
             if auth is not None:
                 effective_auth = auth
-            elif "@" in netloc:
-                userinfo = netloc.rsplit("@", 1)[0]
-                if ":" in userinfo:
-                    u_raw, p_raw = userinfo.split(":", 1)
-                    effective_auth = (unquote(u_raw), unquote(p_raw))
-                else:
-                    effective_auth = (unquote(userinfo), "")
+            elif parsed_uri.username is not None or parsed_uri.password is not None:
+                effective_auth = (parsed_uri.username or "", parsed_uri.password or "")
 
             if effective_auth is not None:
                 bolt_kwargs["auth"] = effective_auth
 
             if is_async and hasattr(neo4j, "AsyncGraphDatabase"):
                 async_drv = neo4j.AsyncGraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return AsyncNeo4jBoltBridge(async_drv, engine=bolt_engine, read_only=read_only)
+                return AsyncNeo4jBoltBridge(
+                    async_drv,
+                    database=parsed_uri.database,
+                    engine=bolt_engine,
+                    read_only=read_only,
+                    query_timeout=query_timeout,
+                )
             elif hasattr(neo4j, "GraphDatabase"):
                 sync_drv = neo4j.GraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return Neo4jBoltBridge(sync_drv, engine=bolt_engine, read_only=read_only)
+                return Neo4jBoltBridge(
+                    sync_drv,
+                    database=parsed_uri.database,
+                    engine=bolt_engine,
+                    read_only=read_only,
+                    query_timeout=query_timeout,
+                )
             else:
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
                 raise RuntimeError(
-                    f"Unable to instantiate neo4j driver from '{mask_uri_password(driver_or_connection)}'."
+                    f"Unable to instantiate neo4j driver from '{mask_uri_password(parsed_uri.raw)}'."
                 )
-        elif scheme == "duckdb":
+        elif parsed_uri.protocol == "duckdb":
             if auth is not None:
                 raise TypeError("DuckDB does not accept auth credentials")
-            from urllib.parse import parse_qs, urlsplit
-
-            parsed_duck = urlsplit(driver_or_connection)
-            qs = parse_qs(parsed_duck.query)
-            uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
-            resolved_graph = graph_name if graph_name is not None else uri_graph
+            resolved_graph = graph_name if graph_name is not None else parsed_uri.graph_name
             if resolved_graph is not None:
                 validate_graph_name(resolved_graph, dialect=resolved_dialect)
+            effective_read_only = _resolve_duckdb_uri_read_only(
+                parsed_uri, explicit_read_only=read_only
+            )
 
             try:
                 import duckdb
@@ -802,46 +1052,39 @@ def create_bridge(
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
                 raise ImportError(
-                    f"The 'duckdb' Python package is required to connect to URI '{mask_uri_password(driver_or_connection)}'. "
+                    f"The 'duckdb' Python package is required to connect to URI '{mask_uri_password(parsed_uri.raw)}'. "
                     "Install the optional extra with: "
                     "pip install \"voyager-ogm[duckdb]\", or pass fallback='mock' for offline testing."
                 ) from e
 
-            path = f"{parsed_duck.netloc}{parsed_duck.path}" or ":memory:"
-            if read_only and path in (":memory:", ""):
+            path = parsed_uri.database or ":memory:"
+            if effective_read_only and path in (":memory:", ""):
                 raise VoyagerInputValueError(
                     "In-memory DuckDB cannot be opened read-only; use a file-backed duckdb:// URI",
                     code="READ_ONLY_UNSUPPORTED",
                 )
-            duck_conn = duckdb.connect(path, read_only=True) if read_only else duckdb.connect(path)
+            duck_conn = (
+                duckdb.connect(path, read_only=True)
+                if effective_read_only
+                else duckdb.connect(path)
+            )
             duck_bridge = DuckDbBridge(duck_conn, graph_name=resolved_graph)
-            duck_bridge.read_only = bool(read_only)
+            duck_bridge.read_only = effective_read_only
             if is_async:
                 async_bridge = AsyncDuckDbBridge(duck_conn, graph_name=resolved_graph)
-                async_bridge.read_only = bool(read_only)
+                async_bridge.read_only = effective_read_only
                 return async_bridge
             return duck_bridge
-        elif scheme in _PG_URI_SCHEMES | _AGE_URI_SCHEMES:
-            from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
-
-            is_age_scheme = scheme in _AGE_URI_SCHEMES
-            is_ssl_scheme = scheme in (
-                "postgresql+s",
-                "postgres+s",
-                "age+s",
-                "postgresql+ssc",
-                "postgres+ssc",
-                "age+ssc",
-            )
-
-            parsed_pg = urlsplit(driver_or_connection)
-            target_scheme = "postgresql" if (is_age_scheme or is_ssl_scheme) else parsed_pg.scheme
-            qs = parse_qs(parsed_pg.query)
-            uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
-            resolved_graph = graph_name if graph_name is not None else uri_graph
-            pg_dialect = resolved_dialect or ("age" if is_age_scheme else "sql_pgq")
+        elif parsed_uri.protocol == "postgres":
+            _validate_bridge_tls_params(parsed_uri)
+            is_age_target = parsed_uri.uses_age()
+            resolved_graph = graph_name if graph_name is not None else parsed_uri.graph_name
+            pg_dialect = resolved_dialect or ("age" if is_age_target else "sql_pgq")
             if resolved_graph is not None:
                 validate_graph_name(resolved_graph, dialect=pg_dialect)
+
+            eff_sslmode = parsed_uri.sslmode
+            eff_sslneg = parsed_uri.sslnegotiation
 
             try:
                 import psycopg
@@ -849,35 +1092,79 @@ def create_bridge(
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
                 raise ImportError(
-                    f"The 'psycopg' Python package is required to connect to URI '{mask_uri_password(driver_or_connection)}'. "
+                    f"The 'psycopg' Python package is required to connect to URI '{mask_uri_password(parsed_uri.raw)}'. "
                     "Install the optional extra with: "
                     "pip install \"voyager-ogm[age]\", or pass fallback='mock' for offline testing."
                 ) from e
 
-            # psycopg rejects unknown libpq keywords, so the graph selectors are
-            # consumed here and must not reach the connection string.
-            pg_query_pairs = [
-                (key, value)
-                for key, value in parse_qsl(parsed_pg.query, keep_blank_values=True)
-                if key not in ("graph", "graph_name")
-            ]
-            if is_ssl_scheme and "sslmode" not in qs and "ssl" not in qs:
-                pg_query_pairs.append(("sslmode", "require"))
-            new_query = urlencode(pg_query_pairs)
+            # psycopg rejects Voyager-only keywords, so they are stripped case-insensitively
+            # before handing the connection string to libpq while TLS settings pass through.
+            pg_params = {
+                k: v for k, v in parsed_uri.params.items() if k.lower() not in _PG_NON_LIBPQ_PARAMS
+            }
+            if (
+                parsed_uri.tls != "disabled"
+                or "ssl" in parsed_uri.params
+                or "tls" in parsed_uri.params
+            ) and "sslmode" not in pg_params:
+                pg_params["sslmode"] = eff_sslmode
+            elif (
+                eff_sslmode == "verify-full"
+                and (
+                    parsed_uri.params.get("sslrootcert") == "system"
+                    or parsed_uri.params.get("tls_ca_file") == "system"
+                )
+                and "sslmode" not in pg_params
+            ):
+                pg_params["sslmode"] = eff_sslmode
 
-            clean_pg_uri = urlunsplit(
-                (target_scheme, parsed_pg.netloc, parsed_pg.path, new_query, parsed_pg.fragment)
+            pg_authority = _format_uri_authority(
+                parsed_uri,
+                include_auth=True,
+                omit_host_if_implicit=True,
+                omit_port_if_implicit=True,
             )
+            if not _uri_has_explicit_host(parsed_uri.raw) and parsed_uri.port is not None:
+                stripped_raw = _strip_uri_namespace_prefix(parsed_uri.raw)
+                raw_auth = (
+                    stripped_raw.split("://", 1)[1]
+                    .split("/", 1)[0]
+                    .split("?", 1)[0]
+                    .split("#", 1)[0]
+                )
+                raw_hostport = raw_auth.rsplit("@", 1)[-1]
+                if raw_hostport.startswith(":"):
+                    pg_params.setdefault("port", str(parsed_uri.port))
+
+            pg_query_pairs = sorted(
+                pg_params.items(),
+                key=lambda kv: (0 if kv[0] == "sslmode" else 1, kv[0]),
+            )
+            new_query = urlencode(pg_query_pairs)
+            db_path = f"/{quote(parsed_uri.database, safe='/')}" if parsed_uri.database else ""
+            clean_pg_uri = f"postgresql://{pg_authority}{db_path}"
+            if new_query:
+                clean_pg_uri = f"{clean_pg_uri}?{new_query}"
 
             pg_kwargs: dict[str, Any] = {"autocommit": True}
             if read_only:
-                existing_opts = qs.get("options", [""])[0].strip()
+                existing_opts = pg_params.get("options", "").strip()
                 ro_opt = "-c default_transaction_read_only=on"
                 pg_kwargs["options"] = (
                     f"{existing_opts} {ro_opt}".strip() if existing_opts else ro_opt
                 )
-            if is_ssl_scheme:
-                pg_kwargs["sslmode"] = "require"
+            if parsed_uri.tls != "disabled" or "sslmode" in pg_params or eff_sslmode != "disable":
+                pg_kwargs["sslmode"] = eff_sslmode
+            if "sslnegotiation" in parsed_uri.params:
+                pg_kwargs["sslnegotiation"] = eff_sslneg
+            if parsed_uri.ca_file is not None:
+                pg_kwargs["sslrootcert"] = parsed_uri.ca_file
+            elif parsed_uri.params.get("tls_ca_file") == "system":
+                pg_kwargs["sslrootcert"] = "system"
+            if parsed_uri.client_cert_file is not None:
+                pg_kwargs["sslcert"] = parsed_uri.client_cert_file
+            if parsed_uri.client_key_file is not None:
+                pg_kwargs["sslkey"] = parsed_uri.client_key_file
 
             if auth is not None:
                 if not isinstance(auth, tuple) or len(auth) != 2:
@@ -889,13 +1176,21 @@ def create_bridge(
 
             pg_conn = psycopg.connect(clean_pg_uri, **pg_kwargs)
             try:
-                setup_postgres_age(pg_conn, force=is_age_scheme, read_only=read_only)
+                setup_postgres_age(pg_conn, force=is_age_target, read_only=read_only)
                 if is_async:
                     return AsyncPostgresBridge(
-                        pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
+                        pg_conn,
+                        graph_name=resolved_graph,
+                        dialect=pg_dialect,
+                        read_only=read_only,
+                        query_timeout=query_timeout,
                     )
                 return PostgresBridge(
-                    pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
+                    pg_conn,
+                    graph_name=resolved_graph,
+                    dialect=pg_dialect,
+                    read_only=read_only,
+                    query_timeout=query_timeout,
                 )
             except BaseException:
                 try:
@@ -903,46 +1198,46 @@ def create_bridge(
                 except Exception:
                     pass
                 raise
-        elif scheme in (
-            "falkordb",
-            "falkordbs",
-            "falkor",
-            "redis",
-            "rediss",
-            "valkey",
-            "valkeys",
-        ):
+        elif parsed_uri.protocol == "redis":
+            _validate_bridge_tls_params(parsed_uri)
             try:
                 from falkordb import FalkorDB
             except ImportError as e:
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
                 raise ImportError(
-                    f"The 'falkordb' Python package is required to connect to URI '{mask_uri_password(driver_or_connection)}'. "
+                    f"The 'falkordb' Python package is required to connect to URI '{mask_uri_password(parsed_uri.raw)}'. "
                     f"Install it with 'pip install falkordb', or pass fallback='mock' for offline testing."
                 ) from e
-            from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
-            parsed_url = urlsplit(driver_or_connection)
-            redis_scheme = "rediss" if scheme in ("rediss", "falkordbs", "valkeys") else "redis"
-            qs = parse_qs(parsed_url.query)
-            redis_qs = {}
-            for k, vals in qs.items():
+            redis_scheme = "rediss" if parsed_uri.tls != "disabled" else "redis"
+            redis_qs: dict[str, str] = {}
+            for k, val in sorted(parsed_uri.params.items()):
                 if k == "connect_timeout":
-                    redis_qs["socket_connect_timeout"] = vals[0]
+                    redis_qs.setdefault("socket_connect_timeout", val)
                 elif k in (
                     "socket_timeout",
                     "socket_connect_timeout",
                     "password",
-                    "db",
                     "username",
                     "decode_responses",
-                    "ssl",
-                    "ssl_cert_reqs",
                 ):
-                    redis_qs[k] = vals[0]
+                    redis_qs[k] = val
+            if parsed_uri.tls == "required":
+                redis_qs["ssl_cert_reqs"] = "required"
+            elif parsed_uri.tls == "self_signed":
+                redis_qs["ssl_cert_reqs"] = "none"
 
             falkor_kwargs: dict[str, Any] = {}
+            if parsed_uri.logical_database is not None:
+                falkor_kwargs["db"] = parsed_uri.logical_database
+            if parsed_uri.tls == "required" and parsed_uri.ca_file is not None:
+                falkor_kwargs["ssl_ca_certs"] = parsed_uri.ca_file
+            if parsed_uri.tls != "disabled":
+                if parsed_uri.client_cert_file is not None:
+                    falkor_kwargs["ssl_certfile"] = parsed_uri.client_cert_file
+                if parsed_uri.client_key_file is not None:
+                    falkor_kwargs["ssl_keyfile"] = parsed_uri.client_key_file
             if auth is not None:
                 if not isinstance(auth, tuple) or len(auth) != 2:
                     raise TypeError(
@@ -951,34 +1246,32 @@ def create_bridge(
                 falkor_kwargs["username"] = auth[0]
                 falkor_kwargs["password"] = auth[1]
 
-            clean_url = urlunsplit(
-                (
-                    redis_scheme,
-                    parsed_url.netloc,
-                    parsed_url.path,
-                    urlencode(redis_qs),
-                    parsed_url.fragment,
-                )
-            )
-            uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
-            if not uri_graph and parsed_url.path and parsed_url.path != "/":
-                uri_graph = parsed_url.path.lstrip("/")
+            clean_url = f"{redis_scheme}://{_format_uri_authority(parsed_uri, include_auth=True)}"
+            if redis_qs:
+                clean_url = f"{clean_url}?{urlencode(sorted(redis_qs.items()))}"
+
             resolved_graph = (
-                graph_name
-                if graph_name is not None
-                else (uri_graph if uri_graph else "voyager_graph")
+                graph_name if graph_name is not None else (parsed_uri.graph_name or "voyager_graph")
             )
-            parsed = FalkorDB.from_url(clean_url, **falkor_kwargs)
+            parsed_client = FalkorDB.from_url(clean_url, **falkor_kwargs)
             if is_async:
                 falkor_async_bridge = AsyncFalkorDBBridge(
-                    parsed, graph_name=resolved_graph, read_only=read_only
+                    parsed_client,
+                    graph_name=resolved_graph,
+                    read_only=read_only,
+                    query_timeout=query_timeout,
                 )
                 falkor_async_bridge.sync_bridge._owns_client = True
                 return falkor_async_bridge
-            f_bridge = FalkorDBBridge(parsed, graph_name=resolved_graph, read_only=read_only)
+            f_bridge = FalkorDBBridge(
+                parsed_client,
+                graph_name=resolved_graph,
+                read_only=read_only,
+                query_timeout=query_timeout,
+            )
             f_bridge._owns_client = True
             return f_bridge
-        elif scheme in ("relate", "relatedb"):
+        elif parsed_uri.protocol == "relate":
             if auth is not None:
                 raise TypeError("Relate does not accept auth credentials")
             if read_only:
@@ -987,18 +1280,20 @@ def create_bridge(
                     "drop read_only or use an engine with a read-only mode",
                     code="READ_ONLY_UNSUPPORTED",
                 )
+            resolved_graph = graph_name if graph_name is not None else parsed_uri.graph_name
+            if resolved_graph is not None:
+                validate_graph_name(resolved_graph, dialect=resolved_dialect)
             try:
                 import relate
             except ImportError as e:
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
                 raise ImportError(
-                    f"The 'relate-db' Python package is required to connect to URI '{mask_uri_password(driver_or_connection)}'. "
+                    f"The 'relate-db' Python package is required to connect to URI '{mask_uri_password(parsed_uri.raw)}'. "
                     "Install the optional extra with: "
                     "pip install \"voyager-ogm[relate]\", or pass fallback='mock' for offline testing."
                 ) from e
-            path = driver_or_connection.split("://", 1)[1]
-            target_path = ":memory:" if (not path or path == ":memory:") else path
+            target_path = parsed_uri.database or ":memory:"
             relate_conn = relate.connect(target_path)
             r_bridge = RelateBridge(relate_conn)
             return AsyncRelateBridge(relate_conn) if is_async else r_bridge
@@ -1006,9 +1301,9 @@ def create_bridge(
             if fallback == "mock":
                 return AsyncMockBridge() if is_async else MockBridge()
             raise VoyagerInputValueError(
-                f"No bridge available for URI '{mask_uri_password(driver_or_connection)}' (unrecognized scheme: '{scheme}'). "
-                f"Tried adapters: bolt, duckdb, postgres, falkordb, relate. "
-                f"Install required driver or check the URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing.",
+                f"No bridge available for URI '{mask_uri_password(parsed_uri.raw)}' (unrecognized scheme: '{scheme}'). "
+                "Tried adapters: bolt, duckdb, postgres, falkordb, relate. "
+                "Install required driver or check the URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing.",
                 code="INVALID_INPUT",
             )
 

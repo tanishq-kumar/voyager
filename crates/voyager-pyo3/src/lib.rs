@@ -5,6 +5,7 @@ mod governance;
 mod ident;
 mod lex;
 mod stream_schema;
+mod uri;
 mod values;
 
 use std::sync::Arc;
@@ -10970,9 +10971,32 @@ fn resolve_fulltext_search<'py>(
 /// driver error code; Apache AGE and DuckDB raise `VoyagerError` with code
 /// `UNSUPPORTED_FEATURE`.
 #[pyfunction]
-#[pyo3(signature = (uri, sample_size=voyager_drivers::introspect::DEFAULT_SAMPLE_SIZE))]
-fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyResult<String> {
-    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+#[pyo3(signature = (uri, sample_size=voyager_drivers::introspect::DEFAULT_SAMPLE_SIZE, database=None, graph_name=None, dialect=None))]
+fn introspect_schema_json(
+    py: Python<'_>,
+    uri: &str,
+    sample_size: usize,
+    database: Option<String>,
+    graph_name: Option<String>,
+    dialect: Option<String>,
+) -> PyResult<String> {
+    let mut parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+    if let Some(db) = database.filter(|value| !value.is_empty()) {
+        parsed.database = Some(db);
+    }
+    if let Some(graph) = graph_name.filter(|value| !value.is_empty()) {
+        if parsed.protocol == voyager_drivers::uri::DatabaseProtocol::Redis {
+            parsed.database = Some(graph.clone());
+        }
+        parsed.params.insert("graph".to_string(), graph);
+    }
+    if parsed.protocol == voyager_drivers::uri::DatabaseProtocol::Postgres
+        && voyager_drivers::uri::dialect_requests_age(dialect.as_deref())
+    {
+        parsed
+            .params
+            .insert("dialect".to_string(), "age".to_string());
+    }
     let options = voyager_drivers::IntrospectOptions::new().with_sample_size(sample_size);
     let schema = py
         .detach(|| {
@@ -11892,6 +11916,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(errors::redact_libpq_dsn, m)?)?;
     m.add_function(wrap_pyfunction!(errors::redact_connection_credentials, m)?)?;
     m.add_function(wrap_pyfunction!(errors::mask_uri_password, m)?)?;
+    m.add_class::<uri::PyParsedUri>()?;
     m.add_class::<PyQueryBuilder>()?;
     m.add_class::<PyAstExpr>()?;
     m.add_class::<PyArrowStream>()?;
