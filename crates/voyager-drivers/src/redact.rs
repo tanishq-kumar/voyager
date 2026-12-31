@@ -510,6 +510,9 @@ fn spaced_password_action(text: &str, sep: usize, span_end: usize) -> Option<Spa
     }
     let authority_end = userinfo.find(['/', '?', '#']).unwrap_or(userinfo.len());
     let authority = &userinfo[..authority_end];
+    if authority.eq_ignore_ascii_case(":memory:") {
+        return None;
+    }
     let colon = authority.find(':')?;
     if colon + 1 == authority.len() {
         // A trailing colon with no password prefix is not a credential.
@@ -621,24 +624,31 @@ pub fn redact_uri_credentials(text: &str) -> String {
             search_from = sep + 3;
             continue;
         }
-        match spaced_password_action(text, sep, span_end) {
-            Some(SpacedPasswordAction::Extend(extended)) => {
-                span_end = extended;
-                while span_end < bytes.len() && !is_uri_span_stop_byte(bytes[span_end]) {
-                    span_end += 1;
+        let scheme = &text[scheme_start..sep];
+        let is_embedded_or_mock = scheme.eq_ignore_ascii_case("duckdb")
+            || scheme.eq_ignore_ascii_case("relate")
+            || scheme.eq_ignore_ascii_case("relatedb")
+            || scheme.eq_ignore_ascii_case("mock");
+        if !is_embedded_or_mock {
+            match spaced_password_action(text, sep, span_end) {
+                Some(SpacedPasswordAction::Extend(extended)) => {
+                    span_end = extended;
+                    while span_end < bytes.len() && !is_uri_span_stop_byte(bytes[span_end]) {
+                        span_end += 1;
+                    }
                 }
-            }
-            Some(SpacedPasswordAction::Mask { start, end }) => {
-                if scheme_start > copied {
-                    out.push_str(&text[copied..scheme_start]);
+                Some(SpacedPasswordAction::Mask { start, end }) => {
+                    if scheme_start > copied {
+                        out.push_str(&text[copied..scheme_start]);
+                    }
+                    out.push_str(&text[scheme_start..start]);
+                    out.push_str("***");
+                    copied = end;
+                    search_from = end;
+                    continue;
                 }
-                out.push_str(&text[scheme_start..start]);
-                out.push_str("***");
-                copied = end;
-                search_from = end;
-                continue;
+                None => {}
             }
-            None => {}
         }
         if scheme_start > copied {
             out.push_str(&text[copied..scheme_start]);
@@ -797,14 +807,48 @@ pub fn redact_connection_credentials(text: &str) -> String {
     redact_libpq_dsn(&redact_uri_credentials(text))
 }
 
+/// Masks `password` when the whole input reads as `user:password@host`.
+///
+/// The username and the text after the last `@` must look like a username and a host,
+/// so sentences, SQL text and Windows paths stay unchanged. The password itself may hold
+/// any character, including `?`, `#`, `/`, `@` and spaces.
+fn redact_schemeless_userinfo(raw: &mut String) {
+    let (Some(colon), Some(last_at)) = (raw.find(':'), raw.rfind('@')) else {
+        return;
+    };
+    if colon > last_at {
+        return;
+    }
+    let username = &raw[..colon];
+    let password = &raw[colon + 1..last_at];
+    let host = raw[last_at + 1..].split(['/', '?', '#']).next();
+    let is_username = username
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@'));
+    let is_host = host.is_some_and(|h| {
+        h.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '[' | ']'))
+    });
+    let is_drive_path = username.len() == 1 && password.starts_with('\\');
+    if !is_username || !is_host || is_drive_path {
+        return;
+    }
+    let mask_start = if username.contains('@') { 0 } else { colon + 1 };
+    *raw = format!("{}***{}", &raw[..mask_start], &raw[last_at..]);
+}
+
 /// Masks password credentials in a database URI (any scheme) or libpq DSN.
 ///
-/// Plain strings without `://` or a libpq DSN are returned unchanged.
+/// Handles URIs with `://` (including unknown schemes), inputs without `://`
+/// carrying `user:password@host` or `?password=` secrets, and libpq key/value DSNs.
 pub fn mask_uri_password(uri: &str) -> String {
     if uri.contains("://") {
         redact_uri(uri)
     } else {
-        redact_libpq_dsn(uri)
+        let mut out = redact_libpq_dsn(uri);
+        redact_query_secrets(&mut out);
+        redact_schemeless_userinfo(&mut out);
+        out
     }
 }
 
@@ -1109,10 +1153,56 @@ mod tests {
             "mysql://u:***@host:3306/db"
         );
         assert_eq!(
+            mask_uri_password("not_a_uri_u:S3cr3tVal@host"),
+            "not_a_uri_u:***@host"
+        );
+        assert_eq!(
+            mask_uri_password("not_a_uri?password=S3cr3tVal"),
+            "not_a_uri?password=***"
+        );
+        assert_eq!(
+            mask_uri_password("mysql://host?password=S3cr3tVal"),
+            "mysql://host?password=***"
+        );
+        assert_eq!(
             mask_uri_password("host=db.local user=alice password=secret"),
             "host=db.local user=alice password=***"
         );
         assert_eq!(mask_uri_password("plain_string"), "plain_string");
+        for raw in [
+            "not_a_uri_u:pa?ss@host",
+            "not_a_uri_u:pa#ss@host",
+            "not_a_uri_u:pa/s s@host",
+            "not_a_uri_u:p@ss@host",
+        ] {
+            assert_eq!(mask_uri_password(raw), "not_a_uri_u:***@host", "{raw}");
+        }
+        assert_eq!(
+            mask_uri_password("u:pw@[::1]:7687/db?x=1"),
+            "u:***@[::1]:7687/db?x=1"
+        );
+        for text in [
+            r"C:\Users\alice\file@2x.png",
+            "Connection to 127.0.0.1:5432 failed for ops@example.com",
+            "SELECT 'a:b@c' AS val",
+            "MATCH (n {email: 'alice@example.com', tag: 'x:y'}) RETURN n",
+            "[::1]:7687 contact=ops@example.com",
+        ] {
+            assert_eq!(mask_uri_password(text), text);
+        }
+        assert_eq!(
+            redact_uri_credentials("relate://:memory:?graph=rg"),
+            "relate://:memory:?graph=rg"
+        );
+        assert_eq!(
+            redact_uri_credentials("duckdb://:memory:"),
+            "duckdb://:memory:"
+        );
+        assert_eq!(
+            mask_uri_password("relate://:memory:?graph=rg"),
+            "relate://:memory:?graph=rg"
+        );
+        assert_eq!(mask_uri_password("duckdb://:memory:"), "duckdb://:memory:");
     }
 
     #[test]

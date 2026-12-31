@@ -166,6 +166,14 @@ pub async fn connect_any_with_options(
             "Embedded DuckDB does not use TCP network connections; use voyager's DuckDbBridge instead"
                 .to_string(),
         )),
+        DatabaseProtocol::Relate => Err(NetError::ProtocolError(
+            "Embedded Relate does not use TCP network connections; use voyager's RelateBridge instead"
+                .to_string(),
+        )),
+        DatabaseProtocol::Mock => Err(NetError::ProtocolError(
+            "Mock endpoints do not use TCP network connections; use voyager's MockBridge instead"
+                .to_string(),
+        )),
     }
 }
 

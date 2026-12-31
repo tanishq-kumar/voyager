@@ -12,6 +12,7 @@ from typing import Any
 
 import polars as pl
 
+from voyager_ogm.bridges._governance import enforce_statement_policy
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BufferedBridgeStream,
@@ -20,6 +21,7 @@ from voyager_ogm.bridges.base import (
     ServerInfo,
     SyncBridgeStreamAsAsync,
     apply_bridge_options,
+    validate_call_options,
     validate_graph_name,
     validate_pagination_parameters,
 )
@@ -353,6 +355,7 @@ class FalkorDBBridge:
         graph_name: str = "voyager_graph",
         *,
         read_only: bool = False,
+        query_timeout: float | None = None,
     ) -> None:
         """Initializes FalkorDBBridge.
 
@@ -366,9 +369,13 @@ class FalkorDBBridge:
             graph_name: Name of the graph to use when a FalkorDB client is provided.
                 Ignored when a Graph instance is passed; its own name is used.
             read_only: Route queries through ``GRAPH.RO_QUERY`` and reject constraint mutations.
+            query_timeout: Optional default per-call timeout in seconds (e.g. from URI
+                ``?query_timeout=``). Explicit per-call ``timeout`` wins.
         """
+        _, clean_qt, _, _ = validate_call_options(timeout=query_timeout)
         self.dialect = "falkordb"
         self.read_only = bool(read_only)
+        self.query_timeout: float | None = clean_qt
         self._graph_name = graph_name
         self._owns_client = False
         if hasattr(connection, "select_graph"):
@@ -414,11 +421,12 @@ class FalkorDBBridge:
         is forwarded as ``TIMEOUT <ms>`` on ``GRAPH.QUERY``.
         """
         validate_pagination_parameters(statement, parameters, dialect=self.dialect)
+        effective_timeout = timeout if timeout is not None else self.query_timeout
         db, to, _, _ = apply_bridge_options(
             "falkordb",
             supported=frozenset({"database", "timeout"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
@@ -439,6 +447,15 @@ class FalkorDBBridge:
                     backend="bridge",
                 )
             return self._execute_constraint_command(parsed_constraint, db=db, timeout=to)
+        if self.read_only:
+            enforce_statement_policy(
+                statement,
+                "cypher_falkordb",
+                read_only=True,
+                server_enforced_ro=True,
+                engine="falkordb",
+                layer="bridge",
+            )
         params = _adapt_falkordb_parameters(parameters or {})
         target_graph = (
             client.select_graph(db)
@@ -859,6 +876,7 @@ class AsyncFalkorDBBridge:
         graph_name: str = "voyager_graph",
         *,
         read_only: bool = False,
+        query_timeout: float | None = None,
     ) -> None:
         """Initializes AsyncFalkorDBBridge.
 
@@ -868,8 +886,25 @@ class AsyncFalkorDBBridge:
                 Defaults to ``voyager_graph``, matching ``FalkorDBBridge`` and the
                 native FalkorDB client.
             read_only: Route queries through ``GRAPH.RO_QUERY``.
+            query_timeout: Optional default per-call timeout in seconds (e.g. from URI
+                ``?query_timeout=``). Explicit per-call ``timeout`` wins.
         """
-        self.sync_bridge = FalkorDBBridge(connection, graph_name=graph_name, read_only=read_only)
+        self.sync_bridge = FalkorDBBridge(
+            connection,
+            graph_name=graph_name,
+            read_only=read_only,
+            query_timeout=query_timeout,
+        )
+
+    @property
+    def query_timeout(self) -> float | None:
+        """Default per-call timeout in seconds, or None."""
+        return self.sync_bridge.query_timeout
+
+    @query_timeout.setter
+    def query_timeout(self, value: float | None) -> None:
+        _, clean_qt, _, _ = validate_call_options(timeout=value)
+        self.sync_bridge.query_timeout = clean_qt
 
     @property
     def read_only(self) -> bool:
@@ -906,11 +941,12 @@ class AsyncFalkorDBBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Asynchronously executes query."""
+        effective_timeout = timeout if timeout is not None else self.sync_bridge.query_timeout
         db, to, _, _ = apply_bridge_options(
             "falkordb",
             supported=frozenset({"database", "timeout"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
@@ -930,11 +966,12 @@ class AsyncFalkorDBBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> SyncBridgeStreamAsAsync:
         """Slices a fully-buffered FalkorDB result into batches off the event loop."""
+        effective_timeout = timeout if timeout is not None else self.sync_bridge.query_timeout
         db, to, _, _ = apply_bridge_options(
             "falkordb",
             supported=frozenset({"database", "timeout"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
@@ -956,11 +993,12 @@ class AsyncFalkorDBBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Asynchronously executes query returning a canonical Apache Arrow Table."""
+        effective_timeout = timeout if timeout is not None else self.sync_bridge.query_timeout
         db, to, _, _ = apply_bridge_options(
             "falkordb",
             supported=frozenset({"database", "timeout"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
@@ -981,11 +1019,12 @@ class AsyncFalkorDBBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Asynchronously streams query results to Polars DataFrame."""
+        effective_timeout = timeout if timeout is not None else self.sync_bridge.query_timeout
         db, to, _, _ = apply_bridge_options(
             "falkordb",
             supported=frozenset({"database", "timeout"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )

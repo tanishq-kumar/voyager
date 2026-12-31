@@ -662,6 +662,14 @@ pub async fn introspect(uri: &ParsedUri, options: &IntrospectOptions) -> Result<
             "DuckDB",
             "DuckDB is embedded and has no network connection",
         )),
+        DatabaseProtocol::Relate => Err(unsupported(
+            "Relate",
+            "Relate is embedded and has no network connection",
+        )),
+        DatabaseProtocol::Mock => Err(unsupported(
+            "Mock",
+            "Mock endpoints have no live database schema",
+        )),
     }
 }
 

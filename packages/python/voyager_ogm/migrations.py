@@ -8,6 +8,7 @@ import os
 from collections.abc import Sequence
 from typing import Any
 
+from voyager_ogm._context import SessionContext, resolve_session_context
 from voyager_ogm._voyager_rs import (
     VoyagerError,
     migrate_apply_json,
@@ -70,6 +71,9 @@ def _emit_plan_step_warnings(plan: dict[str, Any]) -> None:
 def _resolve_graph_name(source: Any, graph_name: str | None) -> str | None:
     if graph_name is not None:
         return graph_name
+    ctx = resolve_session_context(source)
+    if ctx is not None and isinstance(ctx.graph_name, str) and ctx.graph_name:
+        return ctx.graph_name
     for attr in ("_graph_name", "graph_name"):
         candidate = getattr(source, attr, None)
         if isinstance(candidate, str) and candidate:
@@ -193,12 +197,35 @@ def validate_migrations(
         ``checksum_manifest_present``, ``wrote_sum``, and ``errors``.
     """
     uri = _introspection_uri(source) if source is not None else None
+    ctx = resolve_session_context(source) if source is not None else None
     resolved_graph = _resolve_graph_name(source, graph_name) if source is not None else graph_name
+    eff_database = (
+        database
+        if database is not None
+        else (
+            ctx.database
+            if ctx is not None
+            else getattr(source, "database", None)
+            if source is not None
+            else None
+        )
+    )
+    eff_dialect = (
+        dialect
+        if dialect is not None
+        else (
+            ctx.dialect
+            if ctx is not None
+            else getattr(source, "dialect", None)
+            if source is not None
+            else None
+        )
+    )
     sum_arg = os.fspath(sum_file) if sum_file is not None else None
     options = {
         "allow_missing_sum": allow_missing_sum,
-        "database": database,
-        "dialect": dialect,
+        "database": eff_database,
+        "dialect": eff_dialect,
     }
     result: dict[str, Any] = json.loads(
         migrate_validate_json(
@@ -241,11 +268,22 @@ def drift_report(
     """
     _validate_sample_size(sample_size)
     uri = _introspection_uri(source)
+    ctx = resolve_session_context(source)
     resolved_graph = _resolve_graph_name(source, graph_name)
     declared_json = _resolve_declared_schema_json(models_or_schema)
+    eff_database = (
+        database
+        if database is not None
+        else (ctx.database if ctx is not None else getattr(source, "database", None))
+    )
+    eff_dialect = (
+        dialect
+        if dialect is not None
+        else (ctx.dialect if ctx is not None else getattr(source, "dialect", None))
+    )
     options = {
-        "database": database,
-        "dialect": dialect,
+        "database": eff_database,
+        "dialect": eff_dialect,
     }
     result: dict[str, Any] = json.loads(
         migrate_drift_json(
@@ -285,10 +323,14 @@ class MigrationRunner:
                 f"lock_ttl_seconds must be at least {_MIN_LOCK_TTL_SECONDS}, got {lock_ttl_seconds!r}"
             )
         self._uri = _introspection_uri(source)
+        self._context: SessionContext | None = resolve_session_context(source)
+        ctx = self._context
         self._migrations_dir = os.fspath(migrations_dir)
         # A read-only or protected source (Session / NativeClient) keeps its
         # guardrails: never silently loosen them when constructing a runner.
-        self._source_read_only = bool(getattr(source, "read_only", False))
+        self._source_read_only = (
+            ctx.read_only if ctx is not None else bool(getattr(source, "read_only", False))
+        )
         if self._source_read_only and read_only is False:
             raise ReadOnlyViolation(
                 "Cannot construct MigrationRunner with read_only=False from a read-only source",
@@ -300,7 +342,9 @@ class MigrationRunner:
             if read_only is None
             else (bool(read_only) or self._source_read_only)
         )
-        self._source_protected = bool(getattr(source, "protected", False))
+        self._source_protected = (
+            ctx.protected if ctx is not None else bool(getattr(source, "protected", False))
+        )
         if self._source_protected and protected is False and not allow_destructive:
             raise VoyagerError(
                 "Cannot construct MigrationRunner with protected=False from a protected source without allow_destructive=True",
@@ -323,12 +367,12 @@ class MigrationRunner:
         )
         resolved_database = database
         if resolved_database is None:
-            source_database = getattr(source, "database", None)
+            source_database = ctx.database if ctx is not None else getattr(source, "database", None)
             if isinstance(source_database, str) and source_database:
                 resolved_database = source_database
         resolved_dialect = dialect
         if resolved_dialect is None:
-            source_dialect = getattr(source, "dialect", None)
+            source_dialect = ctx.dialect if ctx is not None else getattr(source, "dialect", None)
             if isinstance(source_dialect, str) and source_dialect:
                 resolved_dialect = source_dialect
         self._database = resolved_database

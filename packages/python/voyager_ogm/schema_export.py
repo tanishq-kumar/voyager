@@ -21,6 +21,7 @@ import typing
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from voyager_ogm._context import resolve_session_context
 from voyager_ogm.models import (
     _BUILTIN_TYPES,
     Mapped,
@@ -223,14 +224,34 @@ def diff_schemas(
     return result
 
 
+def _is_introspection_uri(value: Any) -> bool:
+    """Returns whether ``value`` is a connection URI accepted by Rust introspection."""
+    if not isinstance(value, str):
+        return False
+    if "://" in value:
+        return True
+    from voyager_ogm._voyager_rs import ParsedUri
+
+    try:
+        parsed, _, _ = ParsedUri.parse_or_classify(value)
+        return parsed is not None
+    except Exception:
+        return False
+
+
 def _introspection_uri(source: Any) -> str:
-    """Returns the connection URI of a URI string, ``NativeClient`` or session."""
+    """Returns the connection URI of a URI string, ``SessionContext``, ``NativeClient``, or session."""
     if isinstance(source, str):
         return source
+    ctx = resolve_session_context(source)
+    if ctx is not None and _is_introspection_uri(ctx.uri):
+        assert isinstance(ctx.uri, str)
+        return ctx.uri
     native = getattr(source, "_native_client", None)
     for candidate in (native, source):
         uri = getattr(candidate, "uri", None) if candidate is not None else None
-        if isinstance(uri, str) and "://" in uri:
+        if _is_introspection_uri(uri):
+            assert isinstance(uri, str)
             return uri
     raise TypeError(
         "introspect_schema expects a connection URI, a NativeClient, or a Session or "
@@ -239,7 +260,14 @@ def _introspection_uri(source: Any) -> str:
     )
 
 
-def introspect_schema(source: Any, *, sample_size: int = DEFAULT_SAMPLE_SIZE) -> dict[str, Any]:
+def introspect_schema(
+    source: Any,
+    *,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    database: str | None = None,
+    graph_name: str | None = None,
+    dialect: str | None = None,
+) -> dict[str, Any]:
     """Reads a live database's graph schema in the shape of ``export_schema``.
 
     Introspection runs in Rust (``voyager_drivers::introspect``), the same code
@@ -271,6 +299,9 @@ def introspect_schema(source: Any, *, sample_size: int = DEFAULT_SAMPLE_SIZE) ->
             native backend.
         sample_size: Maximum entities sampled per label or relationship type;
             ``0`` disables sampling.
+        database: Optional target database override (defaults to session context).
+        graph_name: Optional target graph name override (defaults to session context).
+        dialect: Optional target dialect override (defaults to session context).
 
     Returns:
         ``{"nodes": [...], "relationships": [...], "constraints": [...],
@@ -292,8 +323,30 @@ def introspect_schema(source: Any, *, sample_size: int = DEFAULT_SAMPLE_SIZE) ->
         raise ValueError(f"sample_size must be a non-negative integer, got {sample_size!r}")
     from voyager_ogm._voyager_rs import introspect_schema_json
 
+    ctx = resolve_session_context(source)
+    eff_database = (
+        database
+        if database is not None
+        else (ctx.database if ctx is not None else getattr(source, "database", None))
+    )
+    eff_graph_name = (
+        graph_name
+        if graph_name is not None
+        else (ctx.graph_name if ctx is not None else getattr(source, "graph_name", None))
+    )
+    eff_dialect = (
+        dialect
+        if dialect is not None
+        else (ctx.dialect if ctx is not None else getattr(source, "dialect", None))
+    )
     result: dict[str, Any] = json.loads(
-        introspect_schema_json(_introspection_uri(source), sample_size)
+        introspect_schema_json(
+            _introspection_uri(source),
+            sample_size,
+            database=eff_database,
+            graph_name=eff_graph_name,
+            dialect=eff_dialect,
+        )
     )
     return result
 

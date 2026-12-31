@@ -22,6 +22,10 @@ pub enum DatabaseProtocol {
     Redis,
     /// In-memory / embedded C-ABI DuckDB engine (`duckdb://`).
     DuckDb,
+    /// Embedded Relate graph database (`relate://`, `relatedb://`).
+    Relate,
+    /// In-memory mock bridge endpoint (`mock://`).
+    Mock,
 }
 
 impl DatabaseProtocol {
@@ -31,7 +35,7 @@ impl DatabaseProtocol {
             Self::Bolt => Some(7687),
             Self::Postgres => Some(5432),
             Self::Redis => Some(6379),
-            Self::DuckDb => None,
+            Self::DuckDb | Self::Relate | Self::Mock => None,
         }
     }
 
@@ -39,7 +43,7 @@ impl DatabaseProtocol {
     pub fn is_network(&self) -> bool {
         match self {
             Self::Bolt | Self::Postgres | Self::Redis => true,
-            Self::DuckDb => false,
+            Self::DuckDb | Self::Relate | Self::Mock => false,
         }
     }
 
@@ -49,7 +53,7 @@ impl DatabaseProtocol {
             Self::Bolt => Some("bolt"),
             Self::Postgres => Some("postgres"),
             Self::Redis => Some("redis"),
-            Self::DuckDb => None,
+            Self::DuckDb | Self::Relate | Self::Mock => None,
         }
     }
 
@@ -59,7 +63,7 @@ impl DatabaseProtocol {
             Self::Bolt => cfg!(feature = "bolt"),
             Self::Postgres => cfg!(feature = "postgres"),
             Self::Redis => cfg!(feature = "redis"),
-            Self::DuckDb => true,
+            Self::DuckDb | Self::Relate | Self::Mock => true,
         }
     }
 
@@ -82,6 +86,8 @@ impl fmt::Display for DatabaseProtocol {
             Self::Postgres => write!(f, "PostgreSQL"),
             Self::Redis => write!(f, "Redis/FalkorDB"),
             Self::DuckDb => write!(f, "DuckDB"),
+            Self::Relate => write!(f, "Relate"),
+            Self::Mock => write!(f, "Mock"),
         }
     }
 }
@@ -112,6 +118,164 @@ pub struct ParsedUri {
     pub backend_hint: Option<String>,
     /// Raw unparsed connection string.
     pub raw: String,
+    /// Parsed Redis logical database index (`?db=N` or all-digit `/N` path segment).
+    logical_db: Option<u32>,
+}
+
+/// Structured result of [`ParsedUri::parse_outcome`] so callers can distinguish missing or
+/// unsupported URI schemes without inspecting error message strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UriParseOutcome {
+    /// URI parsed and validated successfully.
+    Parsed(Box<ParsedUri>),
+    /// Input was empty or had no `scheme://` separator (and was not bare `duckdb`).
+    MissingScheme,
+    /// Input had a syntactically valid `scheme://` not supported by Voyager.
+    UnsupportedScheme(String),
+}
+
+enum UriParseError {
+    MissingScheme { empty: bool },
+    UnsupportedScheme(String),
+    Other(NetError),
+}
+
+impl UriParseError {
+    fn into_net_error(self, trimmed_raw: &str) -> NetError {
+        match self {
+            Self::MissingScheme { empty: true } => {
+                NetError::InvalidUri("Connection URI cannot be empty".to_string())
+            }
+            Self::MissingScheme { empty: false } => NetError::InvalidUri(format!(
+                "Malformed URI '{}': relative URL without a base",
+                redact_malformed_uri(trimmed_raw)
+            )),
+            Self::UnsupportedScheme(other) => NetError::InvalidUri(format!(
+                "Unsupported database URI scheme '{}'. Supported schemes: bolt://, neo4j://, memgraph://, postgresql://, age://, redis://, falkordb://, falkor://, valkey://, duckdb://, relate://, relatedb://, mock:// (TLS: bolt+s, bolt+ssc, neo4j+s, neo4j+ssc, memgraph+s, memgraph+ssc, postgresql+s, postgresql+ssc, age+s, age+ssc, rediss, falkordbs, valkeys)",
+                other
+            )),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+/// Returns whether `dialect` explicitly requests Apache AGE.
+pub fn dialect_requests_age(dialect: Option<&str>) -> bool {
+    dialect.is_some_and(|d| {
+        matches!(
+            d.trim().to_ascii_lowercase().as_str(),
+            "age" | "apache_age" | "postgres_age"
+        )
+    })
+}
+
+fn is_postgres_scheme(scheme_lower: &str) -> bool {
+    matches!(
+        scheme_lower,
+        "postgresql"
+            | "postgres"
+            | "age"
+            | "postgresql+s"
+            | "postgres+s"
+            | "age+s"
+            | "postgresql+ssc"
+            | "postgres+ssc"
+            | "age+ssc"
+    )
+}
+
+fn parse_redis_logical_db(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u32>().ok()
+}
+
+fn validate_redis_ssl_cert_reqs(scheme: &str, tls: TlsMode, value: &str) -> Result<()> {
+    let norm = value.to_ascii_lowercase();
+    match tls {
+        TlsMode::Required => {
+            if norm == "required" {
+                Ok(())
+            } else if matches!(norm.as_str(), "none" | "optional") {
+                Err(NetError::InvalidUri(format!(
+                    "ssl_cert_reqs={value} does not match verified TLS ({scheme}://); remove 'ssl_cert_reqs' or use 'redis://host?tls=insecure' for unverified TLS"
+                )))
+            } else {
+                Err(NetError::InvalidUri(format!(
+                    "invalid ssl_cert_reqs value '{value}' (expected 'required' for verified TLS, or 'none' with 'redis://host?tls=insecure')"
+                )))
+            }
+        }
+        TlsMode::SelfSigned => {
+            if norm == "none" {
+                Ok(())
+            } else if matches!(norm.as_str(), "required" | "optional") {
+                Err(NetError::InvalidUri(format!(
+                    "ssl_cert_reqs={value} conflicts with unverified TLS (?tls=insecure); use 'rediss://' (or '?tls=true') for verified TLS, or 'ssl_cert_reqs=none'"
+                )))
+            } else {
+                Err(NetError::InvalidUri(format!(
+                    "invalid ssl_cert_reqs value '{value}' (expected 'none' for unverified TLS, or 'required' with 'rediss://')"
+                )))
+            }
+        }
+        TlsMode::Disabled => {
+            if norm == "none" {
+                Ok(())
+            } else if matches!(norm.as_str(), "required" | "optional") {
+                Err(NetError::InvalidUri(format!(
+                    "ssl_cert_reqs={value} requires TLS, which plaintext '{scheme}://' does not enable; use 'rediss://' (or '?tls=true') for verified TLS"
+                )))
+            } else {
+                Err(NetError::InvalidUri(format!(
+                    "invalid ssl_cert_reqs value '{value}' (expected 'none' on plaintext '{scheme}://', or use 'rediss://')"
+                )))
+            }
+        }
+    }
+}
+
+fn has_any_tls_param(params: &HashMap<String, String>) -> bool {
+    crate::tls::TLS_PARAMETERS
+        .iter()
+        .any(|key| params.contains_key(*key))
+}
+
+fn first_non_empty_param<'a>(
+    params: &'a HashMap<String, String>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        params
+            .get(*key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    })
+}
+
+pub(crate) fn rewrite_empty_pg_host_for_url(trimmed: &str) -> std::borrow::Cow<'_, str> {
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return std::borrow::Cow::Borrowed(trimmed);
+    };
+    if !is_postgres_scheme(&scheme_raw.to_ascii_lowercase()) {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let (userinfo_len, hostport) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (user.len() + 1, hp),
+        None => (0, authority),
+    };
+    if hostport.is_empty() || hostport.starts_with(':') {
+        let insert_at = scheme_raw.len() + 3 + userinfo_len;
+        return std::borrow::Cow::Owned(format!(
+            "{}localhost{}",
+            &trimmed[..insert_at],
+            &trimmed[insert_at..]
+        ));
+    }
+    std::borrow::Cow::Borrowed(trimmed)
 }
 
 impl ParsedUri {
@@ -126,45 +290,141 @@ impl ParsedUri {
     ///   - `vn:bolt://...` / `voy:bolt://...` (shorthands for voyager-drivers, native engine)
     pub fn parse(raw_uri: &str) -> Result<Self> {
         let trimmed = raw_uri.trim();
-        if trimmed.is_empty() {
-            return Err(NetError::InvalidUri(
-                "Connection URI cannot be empty".to_string(),
-            ));
+        Self::parse_internal(trimmed).map_err(|e| e.into_net_error(trimmed))
+    }
+
+    /// Parses a raw connection URI string, returning a structured [`UriParseOutcome`] for
+    /// missing or unsupported schemes instead of requiring callers to inspect error text.
+    pub fn parse_outcome(raw_uri: &str) -> Result<UriParseOutcome> {
+        let trimmed = raw_uri.trim();
+        match Self::parse_internal(trimmed) {
+            Ok(parsed) => Ok(UriParseOutcome::Parsed(Box::new(parsed))),
+            Err(UriParseError::MissingScheme { .. }) => Ok(UriParseOutcome::MissingScheme),
+            Err(UriParseError::UnsupportedScheme(scheme)) => {
+                Ok(UriParseOutcome::UnsupportedScheme(scheme))
+            }
+            Err(UriParseError::Other(err)) => Err(err),
+        }
+    }
+
+    fn parse_internal(raw_trimmed: &str) -> std::result::Result<Self, UriParseError> {
+        if raw_trimmed.is_empty() {
+            return Err(UriParseError::MissingScheme { empty: true });
         }
 
         // Handle optional JDBC/SQLAlchemy-style namespace prefix
-        let (trimmed, backend_hint) = strip_uri_prefix(trimmed);
+        let (trimmed, backend_hint) = strip_uri_prefix(raw_trimmed);
         let backend_hint = backend_hint.map(str::to_string);
 
-        // Handle duckdb in-memory path or file path
-        if trimmed.starts_with("duckdb://") || trimmed == "duckdb" {
-            let path = trimmed.strip_prefix("duckdb://").unwrap_or("");
-            let db_name = if path.is_empty() || path == ":memory:" {
-                None
-            } else {
-                Some(path.to_string())
-            };
+        // Handle bare "duckdb" shorthand
+        if trimmed.eq_ignore_ascii_case("duckdb") {
             return Ok(Self {
                 protocol: DatabaseProtocol::DuckDb,
                 host: "localhost".to_string(),
                 port: None,
                 auth: Auth::None,
-                database: db_name,
+                database: None,
                 tls: TlsMode::Disabled,
                 params: HashMap::new(),
                 backend_hint,
-                raw: raw_uri.trim().to_string(),
+                raw: raw_trimmed.to_string(),
+                logical_db: None,
             });
         }
 
-        reject_unencoded_password(trimmed)?;
+        if !trimmed.contains("://") {
+            return Err(UriParseError::MissingScheme {
+                empty: trimmed.is_empty(),
+            });
+        }
 
-        let parsed = Url::parse(trimmed).map_err(|e| {
-            NetError::InvalidUri(format!(
+        // Handle embedded file-or-memory schemes (`duckdb://`, `relate://`, `relatedb://`)
+        // whose authority may be `:memory:` or a filesystem path with optional query parameters.
+        if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+            let scheme = scheme_raw.to_ascii_lowercase();
+            if matches!(scheme.as_str(), "duckdb" | "relate" | "relatedb") {
+                let protocol = if scheme == "duckdb" {
+                    DatabaseProtocol::DuckDb
+                } else {
+                    DatabaseProtocol::Relate
+                };
+                if rest.contains('#') {
+                    return Err(UriParseError::Other(NetError::InvalidUri(
+                        "Malformed URI: embedded URIs do not support '#' fragments; use '%23' for a literal '#' in the path or query".to_string(),
+                    )));
+                }
+                let (path_raw, query_raw) = match rest.split_once('?') {
+                    Some((p, q)) => (p, Some(q)),
+                    None => (rest, None),
+                };
+                let path_decoded = decode_uri_component(path_raw, "database or graph name")
+                    .map_err(UriParseError::Other)?;
+                let db_name = if path_decoded.is_empty() || path_decoded == ":memory:" {
+                    None
+                } else {
+                    Some(path_decoded)
+                };
+                let mut params: HashMap<String, String> = HashMap::new();
+                if let Some(q) = query_raw {
+                    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                        insert_query_param(&mut params, &k, &v, false)
+                            .map_err(UriParseError::Other)?;
+                    }
+                }
+                let tls = crate::tls::resolve_uri_tls(&scheme, TlsMode::Disabled, &params)
+                    .map_err(UriParseError::Other)?;
+                if tls != TlsMode::Disabled || has_any_tls_param(&params) {
+                    return Err(UriParseError::Other(NetError::InvalidUri(format!(
+                        "Embedded {protocol} URIs ({scheme}://) do not support TLS"
+                    ))));
+                }
+                return Ok(Self {
+                    protocol,
+                    host: "localhost".to_string(),
+                    port: None,
+                    auth: Auth::None,
+                    database: db_name,
+                    tls: TlsMode::Disabled,
+                    params,
+                    backend_hint,
+                    raw: raw_trimmed.to_string(),
+                    logical_db: None,
+                });
+            }
+        }
+
+        reject_unencoded_password(trimmed).map_err(UriParseError::Other)?;
+
+        if let Some((scheme_raw, rest)) = trimmed.split_once("://")
+            && is_postgres_scheme(&scheme_raw.to_ascii_lowercase())
+        {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+            if hostport.contains(',') {
+                return Err(UriParseError::Other(NetError::InvalidUri(
+                    "Multi-host PostgreSQL URIs are not supported (single host only); pass an existing psycopg connection to create_bridge for multi-host failover".to_string(),
+                )));
+            }
+        }
+
+        // `mock://` and PostgreSQL Unix-socket URIs (`postgresql:///db`, `postgresql://u@/db`)
+        // may omit their host; supply `localhost` only for `Url::parse` while keeping `raw` untouched.
+        let parse_target: std::borrow::Cow<'_, str> = if let Some((scheme_raw, rest)) =
+            trimmed.split_once("://")
+            && scheme_raw.eq_ignore_ascii_case("mock")
+            && (rest.is_empty() || rest.starts_with(['?', '/', '#']))
+        {
+            std::borrow::Cow::Owned(format!("mock://localhost{rest}"))
+        } else {
+            rewrite_empty_pg_host_for_url(trimmed)
+        };
+
+        let parsed = Url::parse(&parse_target).map_err(|e| {
+            UriParseError::Other(NetError::InvalidUri(format!(
                 "Malformed URI '{}': {}",
                 redact_malformed_uri(trimmed),
                 e
-            ))
+            )))
         })?;
 
         let scheme = parsed.scheme().to_lowercase();
@@ -181,14 +441,15 @@ impl ParsedUri {
             "postgresql+ssc" | "postgres+ssc" | "age+ssc" => {
                 (DatabaseProtocol::Postgres, TlsMode::SelfSigned)
             }
-            "redis" | "falkordb" | "valkey" => (DatabaseProtocol::Redis, TlsMode::Disabled),
+            "redis" | "falkordb" | "falkor" | "valkey" => {
+                (DatabaseProtocol::Redis, TlsMode::Disabled)
+            }
             "rediss" | "falkordbs" | "valkeys" => (DatabaseProtocol::Redis, TlsMode::Required),
             "duckdb" => (DatabaseProtocol::DuckDb, TlsMode::Disabled),
+            "relate" | "relatedb" => (DatabaseProtocol::Relate, TlsMode::Disabled),
+            "mock" => (DatabaseProtocol::Mock, TlsMode::Disabled),
             other => {
-                return Err(NetError::InvalidUri(format!(
-                    "Unsupported database URI scheme '{}'. Supported schemes: bolt://, neo4j://, memgraph://, postgresql://, age://, redis://, falkordb://, valkey://, duckdb:// (TLS: bolt+s, bolt+ssc, neo4j+s, neo4j+ssc, memgraph+s, memgraph+ssc, postgresql+s, postgresql+ssc, age+s, age+ssc, rediss, falkordbs, valkeys)",
-                    other
-                )));
+                return Err(UriParseError::UnsupportedScheme(other.to_string()));
             }
         };
 
@@ -197,11 +458,13 @@ impl ParsedUri {
 
         // Extract authentication from URI userInfo. `url` keeps userinfo percent-encoded,
         // so decode each component exactly once before it reaches the wire protocol.
-        let username = decode_uri_component(parsed.username(), "user name")?;
+        let username =
+            decode_uri_component(parsed.username(), "user name").map_err(UriParseError::Other)?;
         let password = parsed
             .password()
             .map(|password| decode_uri_component(password, "password"))
-            .transpose()?;
+            .transpose()
+            .map_err(UriParseError::Other)?;
         let auth = if !username.is_empty() || password.is_some() {
             Auth::Basic {
                 username,
@@ -212,23 +475,22 @@ impl ParsedUri {
             Auth::None
         };
 
-        // Extract query parameters. TLS parameter names are matched case-insensitively
+        // Extract query parameters. TLS and Voyager parameter names are matched case-insensitively
         // (stored lower-cased), and a TLS parameter given twice must repeat the same value.
+        let is_redis = protocol == DatabaseProtocol::Redis;
         let mut params: HashMap<String, String> = HashMap::new();
         for (k, v) in parsed.query_pairs() {
-            let lower = k.to_ascii_lowercase();
-            if crate::tls::TLS_PARAMETERS.contains(&lower.as_str()) {
-                if let Some(previous) = params.get(&lower)
-                    && *previous != v
-                {
-                    return Err(NetError::InvalidUri(format!(
-                        "TLS parameter '{lower}' is given more than once with different values ('{previous}' and '{v}')"
-                    )));
-                }
-                params.insert(lower, v.into_owned());
-            } else {
-                params.insert(k.into_owned(), v.into_owned());
-            }
+            insert_query_param(&mut params, &k, &v, is_redis).map_err(UriParseError::Other)?;
+        }
+
+        if is_redis
+            && let Some(db_str) = params.get("db")
+            && parse_redis_logical_db(db_str).is_none()
+        {
+            return Err(UriParseError::Other(NetError::InvalidUri(format!(
+                "Invalid Redis logical database '?db={db_str}': expected an integer between 0 and {}",
+                u32::MAX
+            ))));
         }
 
         // Database catalog / graph extraction. Decode the path once as UTF-8 so a
@@ -237,7 +499,13 @@ impl ParsedUri {
         let path = decode_uri_component(
             parsed.path().trim_start_matches('/'),
             "database or graph name",
-        )?;
+        )
+        .map_err(UriParseError::Other)?;
+        let logical_db = if is_redis {
+            parse_redis_logical_db(&path)
+        } else {
+            None
+        };
         let mut database = if !path.is_empty() { Some(path) } else { None };
 
         // Override the target database if ?database= is present. For Redis/FalkorDB,
@@ -246,23 +514,31 @@ impl ParsedUri {
         // catalog (either a SQL/PGQ property graph or an Apache AGE graph); they must
         // not replace the database sent in the startup message. They stay available in
         // `params` for introspection and graph selection.
-        if let Some(db_param) = params.get("database")
-            && !db_param.is_empty()
+        if let Some(db_param) = first_non_empty_param(&params, &["database"]) {
+            database = Some(db_param.to_string());
+        } else if is_redis
+            && let Some(graph_param) = first_non_empty_param(&params, &["graph", "graph_name"])
         {
-            database = Some(db_param.clone());
-        } else if protocol == DatabaseProtocol::Redis
-            && let Some(graph_param) = params.get("graph").or_else(|| params.get("graph_name"))
-            && !graph_param.is_empty()
-        {
-            database = Some(graph_param.clone());
+            database = Some(graph_param.to_string());
         }
 
         // Resolve the TLS mode from the scheme and the TLS parameters (?ssl=, ?tls=,
         // ?sslmode=, ?sslrootcert=system). A parameter may strengthen a TLS scheme but never
         // weaken it, and contradictory parameters are rejected.
-        let tls = crate::tls::resolve_uri_tls(&scheme, default_tls, &params)?;
+        let tls = crate::tls::resolve_uri_tls(&scheme, default_tls, &params)
+            .map_err(UriParseError::Other)?;
+        if is_redis && let Some(cert_reqs) = params.get("ssl_cert_reqs") {
+            validate_redis_ssl_cert_reqs(&scheme, tls, cert_reqs).map_err(UriParseError::Other)?;
+        }
+        if protocol == DatabaseProtocol::Mock
+            && (tls != TlsMode::Disabled || has_any_tls_param(&params))
+        {
+            return Err(UriParseError::Other(NetError::InvalidUri(
+                "Mock URIs (mock://) do not support TLS".to_string(),
+            )));
+        }
 
-        protocol.ensure_enabled()?;
+        protocol.ensure_enabled().map_err(UriParseError::Other)?;
 
         Ok(Self {
             protocol,
@@ -273,7 +549,8 @@ impl ParsedUri {
             tls,
             params,
             backend_hint,
-            raw: raw_uri.trim().to_string(),
+            raw: raw_trimmed.to_string(),
+            logical_db,
         })
     }
 
@@ -291,9 +568,45 @@ impl ParsedUri {
         }
     }
 
+    /// Returns the lowercase URI scheme after stripping any Voyager namespace prefix.
+    pub fn scheme(&self) -> String {
+        let (trimmed, _) = strip_uri_prefix(self.raw.trim());
+        if trimmed.eq_ignore_ascii_case("duckdb") {
+            return "duckdb".to_string();
+        }
+        trimmed
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
+    /// Returns the resolved graph name from `?graph=` / `?graph_name=`, falling back
+    /// to `database` on Redis/FalkorDB URIs.
+    pub fn graph_name(&self) -> Option<&str> {
+        if let Some(graph) = first_non_empty_param(&self.params, &["graph", "graph_name"]) {
+            return Some(graph);
+        }
+        if self.protocol == DatabaseProtocol::Redis {
+            return self.database.as_deref().filter(|value| !value.is_empty());
+        }
+        None
+    }
+
+    /// Returns the Redis logical database index (`?db=N` wins; otherwise an all-digit
+    /// path segment `/N`), or `None` when unset or not a Redis/FalkorDB URI.
+    pub fn logical_database(&self) -> Option<u32> {
+        if self.protocol != DatabaseProtocol::Redis {
+            return None;
+        }
+        if let Some(db_str) = self.params.get("db") {
+            return parse_redis_logical_db(db_str);
+        }
+        self.logical_db
+    }
+
     /// Returns whether the URI explicitly names FalkorDB through the
-    /// `falkordb://` or `falkordbs://` scheme, optionally behind a documented
-    /// Voyager namespace prefix (for example `voyager:falkordb://` or
+    /// `falkordb://`, `falkordbs://`, or `falkor://` scheme, optionally behind a
+    /// documented Voyager namespace prefix (for example `voyager:falkordb://` or
     /// `voyager+native:falkordbs://`). Plain `redis://`/`rediss://` and
     /// `valkey://` URIs return `false`.
     pub fn targets_falkordb(&self) -> bool {
@@ -301,7 +614,9 @@ impl ParsedUri {
         let Some((scheme, _)) = trimmed.split_once("://") else {
             return false;
         };
-        scheme.eq_ignore_ascii_case("falkordb") || scheme.eq_ignore_ascii_case("falkordbs")
+        scheme.eq_ignore_ascii_case("falkordb")
+            || scheme.eq_ignore_ascii_case("falkordbs")
+            || scheme.eq_ignore_ascii_case("falkor")
     }
 
     /// Whether this PostgreSQL URI explicitly targets Apache AGE: an `age://`, `age+s://`,
@@ -324,6 +639,45 @@ impl ParsedUri {
                     || (key.eq_ignore_ascii_case("dialect") && value.eq_ignore_ascii_case("age"))
             })
     }
+}
+
+/// Inserts a query parameter while keeping TLS and Voyager parameter keys lower-cased
+/// and rejecting duplicate TLS parameters with conflicting values.
+fn insert_query_param(
+    params: &mut HashMap<String, String>,
+    k: &str,
+    v: &str,
+    is_redis: bool,
+) -> Result<()> {
+    let lower = k.to_ascii_lowercase();
+    if crate::tls::TLS_PARAMETERS.contains(&lower.as_str()) {
+        if let Some(previous) = params.get(&lower)
+            && *previous != v
+        {
+            return Err(NetError::InvalidUri(format!(
+                "TLS parameter '{lower}' is given more than once with different values ('{previous}' and '{v}')"
+            )));
+        }
+        params.insert(lower, v.to_string());
+    } else if matches!(
+        lower.as_str(),
+        "database" | "graph" | "graph_name" | "age" | "dialect"
+    ) || (is_redis && matches!(lower.as_str(), "db" | "ssl_cert_reqs"))
+    {
+        if is_redis
+            && lower == "ssl_cert_reqs"
+            && let Some(previous) = params.get(&lower)
+            && !previous.eq_ignore_ascii_case(v)
+        {
+            return Err(NetError::InvalidUri(format!(
+                "TLS parameter 'ssl_cert_reqs' is given more than once with different values ('{previous}' and '{v}')"
+            )));
+        }
+        params.insert(lower, v.to_string());
+    } else {
+        params.insert(k.to_string(), v.to_string());
+    }
+    Ok(())
 }
 
 /// Strips a documented Voyager namespace prefix and reports the backend hint it implies.
@@ -506,7 +860,8 @@ pub fn inject_uri_credentials(
         return Ok(trimmed.to_string());
     }
 
-    let mut parsed = Url::parse(rest).map_err(|e| {
+    let parse_target = rewrite_empty_pg_host_for_url(rest);
+    let mut parsed = Url::parse(&parse_target).map_err(|e| {
         NetError::InvalidUri(format!(
             "Malformed URI '{}': {}",
             redact_malformed_uri(rest),
@@ -515,7 +870,8 @@ pub fn inject_uri_credentials(
     })?;
 
     if let Some(user) = username {
-        parsed.set_username(user).map_err(|_| {
+        let escaped_user = user.replace('%', "%25");
+        parsed.set_username(&escaped_user).map_err(|_| {
             NetError::InvalidUri("URI scheme does not support a username".to_string())
         })?;
     }
@@ -525,7 +881,8 @@ pub fn inject_uri_credentials(
                 "A password requires a username in the URI or profile".to_string(),
             ));
         }
-        parsed.set_password(Some(pass)).map_err(|_| {
+        let escaped_pass = pass.replace('%', "%25");
+        parsed.set_password(Some(&escaped_pass)).map_err(|_| {
             NetError::InvalidUri("URI scheme does not support a password".to_string())
         })?;
     }
@@ -862,7 +1219,7 @@ mod tests {
                 "bolt://127.0.0.1:7687",
                 Some("neo4j"),
                 Some("p@ss:/?#%pw"),
-                "bolt://neo4j:p%40ss%3A%2F%3F%23%pw@127.0.0.1:7687",
+                "bolt://neo4j:p%40ss%3A%2F%3F%23%25pw@127.0.0.1:7687",
             ),
             (
                 "voyager:postgresql://127.0.0.1:5456/voyager_graph",
@@ -916,6 +1273,67 @@ mod tests {
         .expect_err("malformed URI must fail");
         let msg = malformed_err.to_string();
         assert!(!msg.contains("SUPER_SECRET_19"), "leaked secret: {msg}");
+
+        // Literal percent sequences round-trip through inject_uri_credentials -> ParsedUri::parse.
+        for literal_pw in ["p%20w", "100%", "a%2Fb"] {
+            let injected = inject_uri_credentials(
+                "postgresql://127.0.0.1:5456/voyager_graph",
+                Some("user%20name"),
+                Some(literal_pw),
+            )
+            .expect("inject literal percent password");
+            let parsed = ParsedUri::parse(&injected).expect("round-trip injected URI");
+            assert_eq!(
+                parsed.auth,
+                Auth::Basic {
+                    username: "user%20name".to_string(),
+                    password: literal_pw.to_string(),
+                    realm: None,
+                },
+                "literal_pw={literal_pw}, injected={injected}"
+            );
+        }
+    }
+
+    #[cfg(feature = "redis")]
+    #[test]
+    fn redis_ssl_cert_reqs_matches_resolved_tls_mode() {
+        for ok_uri in [
+            "redis://127.0.0.1:6379?ssl_cert_reqs=none",
+            "rediss://127.0.0.1:6379?ssl_cert_reqs=required",
+            "redis://127.0.0.1:6379?tls=true&ssl_cert_reqs=required",
+            "redis://127.0.0.1:6379?tls=insecure&ssl_cert_reqs=none",
+            "falkordbs://127.0.0.1:6379?ssl_cert_reqs=REQUIRED",
+        ] {
+            ParsedUri::parse(ok_uri).expect("matching ssl_cert_reqs must parse");
+        }
+
+        for (bad_uri, expected_hint) in [
+            (
+                "rediss://127.0.0.1:6379?ssl_cert_reqs=none",
+                "redis://host?tls=insecure",
+            ),
+            (
+                "rediss://127.0.0.1:6379?ssl_cert_reqs=optional",
+                "redis://host?tls=insecure",
+            ),
+            ("redis://127.0.0.1:6379?ssl_cert_reqs=required", "rediss://"),
+            ("redis://127.0.0.1:6379?ssl_cert_reqs=optional", "rediss://"),
+            (
+                "redis://127.0.0.1:6379?tls=insecure&ssl_cert_reqs=required",
+                "rediss://",
+            ),
+            (
+                "redis://127.0.0.1:6379?tls=insecure&ssl_cert_reqs=optional",
+                "rediss://",
+            ),
+            ("rediss://127.0.0.1:6379?ssl_cert_reqs=bogus", "required"),
+        ] {
+            let err = ParsedUri::parse(bad_uri).expect_err("mismatched ssl_cert_reqs must fail");
+            assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidUri, "{bad_uri}");
+            let msg = err.to_string();
+            assert!(msg.contains(expected_hint), "{bad_uri} -> {msg}");
+        }
     }
 
     #[test]

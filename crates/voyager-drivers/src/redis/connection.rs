@@ -227,10 +227,8 @@ impl RedisConnection {
             }
         }
 
-        // 3. If database index was specified as a numeric index in query params, switch db
-        if let Some(db_str) = self.uri.params.get("db")
-            && let Ok(db_idx) = db_str.parse::<u32>()
-        {
+        // 3. Switch to logical database index when specified via ?db=N or all-digit path /N
+        if let Some(db_idx) = self.uri.logical_database() {
             write_command(&mut self.stream, &["SELECT", &db_idx.to_string()]).await?;
             let resp = read_resp_value(&mut self.stream, &mut self.buffer).await?;
             if let RespValue::Error(err) = resp {

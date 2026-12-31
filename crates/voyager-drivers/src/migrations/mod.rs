@@ -1498,7 +1498,8 @@ fn apply_database_to_raw_uri(raw: &str, database: &str) -> Result<String> {
             break;
         }
     }
-    let mut parsed = Url::parse(rest).map_err(|e| {
+    let parse_target = crate::uri::rewrite_empty_pg_host_for_url(rest);
+    let mut parsed = Url::parse(&parse_target).map_err(|e| {
         NetError::InvalidUri(format!(
             "Malformed URI '{}': {e}",
             redact_connection_credentials(rest)
@@ -1509,7 +1510,7 @@ fn apply_database_to_raw_uri(raw: &str, database: &str) -> Result<String> {
     if parsed.query().is_some() {
         let kept_pairs: Vec<(String, String)> = parsed
             .query_pairs()
-            .filter(|(k, _)| k != "database")
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("database"))
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         if kept_pairs.is_empty() {
@@ -1519,15 +1520,6 @@ fn apply_database_to_raw_uri(raw: &str, database: &str) -> Result<String> {
         }
     }
     Ok(format!("{prefix}{parsed}"))
-}
-
-fn dialect_requests_age(dialect: Option<&str>) -> bool {
-    dialect.is_some_and(|d| {
-        matches!(
-            d.trim().to_ascii_lowercase().as_str(),
-            "age" | "apache_age" | "postgres_age"
-        )
-    })
 }
 
 fn apply_uri_overrides(
@@ -1589,12 +1581,31 @@ impl BackendDialect {
 }
 
 fn ensure_supported_uri(uri: &ParsedUri) -> Result<()> {
-    if uri.protocol == DatabaseProtocol::DuckDb {
-        return Err(NetError::CoreError(Error::UnsupportedFeature {
-            dialect: "DuckDB".to_string(),
-            feature: "network schema migrations (embedded DuckDB has no network URI connection)"
-                .to_string(),
-        }));
+    match uri.protocol {
+        DatabaseProtocol::DuckDb => {
+            return Err(NetError::CoreError(Error::UnsupportedFeature {
+                dialect: "DuckDB".to_string(),
+                feature:
+                    "network schema migrations (embedded DuckDB has no network URI connection)"
+                        .to_string(),
+            }));
+        }
+        DatabaseProtocol::Relate => {
+            return Err(NetError::CoreError(Error::UnsupportedFeature {
+                dialect: "Relate".to_string(),
+                feature:
+                    "network schema migrations (embedded Relate has no network URI connection)"
+                        .to_string(),
+            }));
+        }
+        DatabaseProtocol::Mock => {
+            return Err(NetError::CoreError(Error::UnsupportedFeature {
+                dialect: "Mock".to_string(),
+                feature: "network schema migrations (mock endpoint has no network URI connection)"
+                    .to_string(),
+            }));
+        }
+        _ => {}
     }
     uri.protocol.ensure_enabled()?;
     Ok(())
@@ -1773,7 +1784,7 @@ async fn open_connection_full(
     let effective_uri = apply_uri_overrides(uri, graph_name_override, database_override)?;
     let is_age = effective_uri.uses_age()
         || (effective_uri.protocol == DatabaseProtocol::Postgres
-            && dialect_requests_age(dialect_override));
+            && crate::uri::dialect_requests_age(dialect_override));
     let connect_uri = match &effective_uri.auth {
         crate::config::Auth::Basic {
             username, password, ..
@@ -1857,7 +1868,9 @@ async fn open_connection_full(
                 (EngineTarget::PostgresPgq, BackendDialect::PostgresPgq)
             }
         }
-        DatabaseProtocol::DuckDb => unreachable!("handled in ensure_supported_uri"),
+        DatabaseProtocol::DuckDb | DatabaseProtocol::Relate | DatabaseProtocol::Mock => {
+            unreachable!("handled in ensure_supported_uri")
+        }
     };
 
     let identity = match resolve_migration_target_identity(
@@ -4772,7 +4785,7 @@ pub async fn drift_report(
         options.database.as_deref(),
     )?;
     if effective_uri.protocol == DatabaseProtocol::Postgres
-        && dialect_requests_age(options.dialect.as_deref())
+        && crate::uri::dialect_requests_age(options.dialect.as_deref())
     {
         effective_uri
             .params
@@ -5125,14 +5138,18 @@ mod tests {
             Some("my_graph")
         );
 
-        // F3: database_override updates Redis params["graph"] too so it cannot diverge from database.
-        let redis_query = ParsedUri::parse("redis://127.0.0.1:6379?graph=g").unwrap();
+        // F3: database_override updates Redis params["graph"] too so it cannot diverge from database,
+        // and preserves the Redis logical database index (/3 or ?db=N).
+        let redis_query = ParsedUri::parse("redis://127.0.0.1:6379/3?graph=g").unwrap();
         let fk_retargeted = apply_uri_overrides(&redis_query, None, Some("h")).unwrap();
         assert_eq!(fk_retargeted.database.as_deref(), Some("h"));
         assert_eq!(
             fk_retargeted.params.get("graph").map(String::as_str),
             Some("h")
         );
+        assert_eq!(fk_retargeted.logical_database(), Some(3));
+        let reparsed_fk = ParsedUri::parse(&fk_retargeted.raw).unwrap();
+        assert_eq!(reparsed_fk.logical_database(), Some(3));
 
         // N2: database_override updates Bolt raw URI and removes stale ?database= query params.
         let bolt_uri =

@@ -17,9 +17,10 @@ from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterator, 
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast, overload
-from urllib.parse import parse_qs, unquote, urlsplit
 
 from voyager_ogm._arrow_builder import AgeColumnHint, records_to_arrow
+from voyager_ogm._context import SessionContext
+from voyager_ogm._voyager_rs import ParsedUri
 from voyager_ogm._voyager_rs import dialect_is_cypher_family as _dialect_is_cypher_family
 from voyager_ogm._voyager_rs import dialect_is_falkordb as _dialect_is_falkordb
 from voyager_ogm.bridge import (
@@ -191,8 +192,19 @@ def _server_product_is_redis_or_valkey(product: object) -> bool:
     return isinstance(product, str) and product.strip().lower() in ("redis", "valkey")
 
 
+def _parse_uri_or_none(uri: str) -> ParsedUri | None:
+    """Parses ``uri`` via ``ParsedUri.parse``, returning ``None`` when invalid."""
+    try:
+        return ParsedUri.parse(uri)
+    except VoyagerError:
+        return None
+
+
 def _uri_scheme(uri: str) -> str | None:
     """Returns the lowercase scheme from a connection URI, stripping Voyager prefixes."""
+    parsed = _parse_uri_or_none(uri)
+    if parsed is not None:
+        return parsed.scheme
     stripped = _strip_uri_namespace_prefix(uri)
     if "://" not in stripped:
         return None
@@ -214,31 +226,16 @@ def _default_dialect_for_uri(uri: str) -> str | None:
     ``create_bridge``, so they default to the ``falkordb`` dialect. An explicit
     ``dialect=`` argument always overrides this.
     """
-    scheme = _uri_scheme(uri)
-    if scheme is None:
+    parsed = _parse_uri_or_none(uri)
+    if parsed is None:
         return None
-    if scheme in ("age", "age+s", "age+ssc"):
+    if parsed.uses_age():
         return "age"
-    if scheme in (
-        "postgresql",
-        "postgres",
-        "postgresql+s",
-        "postgres+s",
-        "postgresql+ssc",
-        "postgres+ssc",
-    ):
+    if parsed.protocol == "postgres":
         return "sql_pgq"
-    if scheme == "duckdb":
+    if parsed.protocol == "duckdb":
         return "duck_pgq"
-    if scheme in (
-        "falkordb",
-        "falkordbs",
-        "falkor",
-        "redis",
-        "rediss",
-        "valkey",
-        "valkeys",
-    ):
+    if parsed.protocol == "redis":
         return "falkordb"
     return None
 
@@ -258,19 +255,13 @@ _FALKOR_URI_SCHEMES = frozenset(
 
 def _graph_name_from_uri(uri: str) -> str | None:
     """Extracts the graph name from a connection URI (``?graph=``/``?graph_name=`` or FalkorDB path)."""
-    stripped = _strip_uri_namespace_prefix(uri)
-    if "://" not in stripped:
+    parsed = _parse_uri_or_none(uri)
+    if parsed is None:
         return None
-    parsed = urlsplit(stripped)
-    if parsed.query:
-        qs = parse_qs(parsed.query)
-        query_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
-        if query_graph:
-            return query_graph
-    scheme = parsed.scheme.lower()
-    if scheme in _FALKOR_URI_SCHEMES:
-        path_graph = unquote(parsed.path.lstrip("/"))
-        return path_graph or "voyager_graph"
+    if parsed.graph_name is not None:
+        return parsed.graph_name
+    if parsed.protocol == "redis":
+        return "voyager_graph"
     return None
 
 
@@ -1327,7 +1318,14 @@ class _SessionBase:
             self._optimization_level = optimization_level or cfg.optimization_level
 
         self._requested_backend = backend.lower() if isinstance(backend, str) else "auto"
-        self._uri_scheme: str | None = _uri_scheme(bridge) if isinstance(bridge, str) else None
+        self._parsed_uri: ParsedUri | None = (
+            _parse_uri_or_none(bridge) if isinstance(bridge, str) else None
+        )
+        self._uri_scheme: str | None = (
+            self._parsed_uri.scheme
+            if self._parsed_uri is not None
+            else (_uri_scheme(bridge) if isinstance(bridge, str) else None)
+        )
         self._acquire_timeout = acquire_timeout
         self._native_client: Any = None
         self._circuit_cooldown_seconds = circuit_cooldown_seconds
@@ -1379,7 +1377,7 @@ class _SessionBase:
         elif (
             self._requested_backend in ("native", "auto")
             and isinstance(bridge, str)
-            and not bridge.startswith("mock://")
+            and self._uri_scheme != "mock"
             and not is_embedded_auto_uri
         ):
             if fallback == "mock":
@@ -1547,9 +1545,16 @@ class _SessionBase:
         self._is_explicit_mock = (
             bridge is None
             or fallback == "mock"
-            or (isinstance(bridge, str) and bridge.startswith("mock://"))
+            or self._uri_scheme == "mock"
             or isinstance(bridge, (MockBridge, AsyncMockBridge))
         )
+
+        bridge_read_only = getattr(self._bridge, "read_only", False)
+        if isinstance(bridge_read_only, bool) and bridge_read_only:
+            self._read_only = True
+        native_read_only = getattr(self._native_client, "read_only", False)
+        if isinstance(native_read_only, bool) and native_read_only:
+            self._read_only = True
 
         if dialect is None:
             bridge_dialect = getattr(self._bridge, "dialect", None)
@@ -1591,6 +1596,49 @@ class _SessionBase:
 
         self._graph_name = resolved_graph
         self._closed: bool = False
+        native_uri = getattr(self._native_client, "uri", None)
+        if isinstance(native_uri, str) and (
+            "://" in native_uri or _parse_uri_or_none(native_uri) is not None
+        ):
+            context_uri: str | None = native_uri
+        elif self._parsed_uri is not None:
+            context_uri = self._parsed_uri.raw
+        elif isinstance(bridge, str) and "://" in bridge:
+            context_uri = bridge
+        else:
+            bridge_uri = getattr(bridge, "uri", None)
+            context_uri = (
+                bridge_uri
+                if isinstance(bridge_uri, str)
+                and ("://" in bridge_uri or _parse_uri_or_none(bridge_uri) is not None)
+                else None
+            )
+        bridge_database = getattr(self._bridge, "database", None)
+        if not isinstance(bridge_database, str) or not bridge_database:
+            bridge_database = None
+        context_database = (
+            self._default_database
+            if self._default_database is not None
+            else (
+                self._parsed_uri.database
+                if self._parsed_uri is not None and self._parsed_uri.protocol != "redis"
+                else bridge_database
+            )
+        )
+        self._context = SessionContext(
+            dialect=self._dialect,
+            database=context_database,
+            graph_name=self._graph_name,
+            read_only=self._read_only,
+            protected=self._protected,
+            allow_destructive=self._allow_destructive,
+            uri=context_uri,
+        )
+
+    @property
+    def context(self) -> SessionContext:
+        """Returns the immutable session configuration context."""
+        return self._context
 
     @property
     def _active_transaction(self) -> Any:
@@ -7315,18 +7363,19 @@ class Session(_SessionBase):
         self._check_read_only_write("index creation DDL")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_index_ddl(
-            *models, dialect=self._dialect, graph_name=target_graph
+            *models, dialect=ctx.dialect, graph_name=target_graph
         )
         applied: list[str] = []
         for stmt in statements:
             try:
                 self.execute(stmt)
             except Exception as exc:
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=False):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=False):
                     continue
                 raise
             applied.append(stmt)
@@ -7366,12 +7415,13 @@ class Session(_SessionBase):
             _raise_enterprise_constraint_error,
         )
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_constraint_ddl(
             *models,
-            dialect=self._dialect,
+            dialect=ctx.dialect,
             include_type_constraints=include_type_constraints,
             graph_name=target_graph,
         )
@@ -7387,7 +7437,7 @@ class Session(_SessionBase):
                         first_err = exc
                     skipped.append(stmt)
                     continue
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=False):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=False):
                     continue
                 raise
             applied.append(stmt)
@@ -7412,18 +7462,19 @@ class Session(_SessionBase):
         self._check_destructive_operation("DROP INDEX")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_drop_index_ddl(
-            *models, dialect=self._dialect, graph_name=target_graph
+            *models, dialect=ctx.dialect, graph_name=target_graph
         )
         dropped: list[str] = []
         for stmt in statements:
             try:
                 self.execute(stmt)
             except Exception as exc:
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=True):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=True):
                     continue
                 raise
             dropped.append(stmt)
@@ -7448,12 +7499,13 @@ class Session(_SessionBase):
         self._check_destructive_operation("DROP CONSTRAINT")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_drop_constraint_ddl(
             *models,
-            dialect=self._dialect,
+            dialect=ctx.dialect,
             include_type_constraints=include_type_constraints,
             graph_name=target_graph,
         )
@@ -7462,7 +7514,7 @@ class Session(_SessionBase):
             try:
                 self.execute(stmt)
             except Exception as exc:
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=True):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=True):
                     continue
                 raise
             dropped.append(stmt)
@@ -7499,14 +7551,16 @@ class Session(_SessionBase):
         self._check_read_only_write("schema DDL application")
         from voyager_ogm.schema import SchemaManager
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         return SchemaManager.apply_schema(
             self,
             *models,
             include_type_constraints=include_type_constraints,
             graph_name=target_graph,
+            context=ctx,
         )
 
     def vector_search(
@@ -9680,18 +9734,19 @@ class AsyncSession(_SessionBase):
         self._check_read_only_write("index creation DDL")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_index_ddl(
-            *models, dialect=self._dialect, graph_name=target_graph
+            *models, dialect=ctx.dialect, graph_name=target_graph
         )
         applied: list[str] = []
         for stmt in statements:
             try:
                 await self.execute(stmt)
             except Exception as exc:
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=False):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=False):
                     continue
                 raise
             applied.append(stmt)
@@ -9731,12 +9786,13 @@ class AsyncSession(_SessionBase):
             _raise_enterprise_constraint_error,
         )
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_constraint_ddl(
             *models,
-            dialect=self._dialect,
+            dialect=ctx.dialect,
             include_type_constraints=include_type_constraints,
             graph_name=target_graph,
         )
@@ -9752,7 +9808,7 @@ class AsyncSession(_SessionBase):
                         first_err = exc
                     skipped.append(stmt)
                     continue
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=False):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=False):
                     continue
                 raise
             applied.append(stmt)
@@ -9777,18 +9833,19 @@ class AsyncSession(_SessionBase):
         self._check_destructive_operation("DROP INDEX")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_drop_index_ddl(
-            *models, dialect=self._dialect, graph_name=target_graph
+            *models, dialect=ctx.dialect, graph_name=target_graph
         )
         dropped: list[str] = []
         for stmt in statements:
             try:
                 await self.execute(stmt)
             except Exception as exc:
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=True):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=True):
                     continue
                 raise
             dropped.append(stmt)
@@ -9813,12 +9870,13 @@ class AsyncSession(_SessionBase):
         self._check_destructive_operation("DROP CONSTRAINT")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         statements = SchemaManager.generate_drop_constraint_ddl(
             *models,
-            dialect=self._dialect,
+            dialect=ctx.dialect,
             include_type_constraints=include_type_constraints,
             graph_name=target_graph,
         )
@@ -9827,7 +9885,7 @@ class AsyncSession(_SessionBase):
             try:
                 await self.execute(stmt)
             except Exception as exc:
-                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=True):
+                if _is_idempotent_ddl_error(exc, dialect=ctx.dialect, is_drop=True):
                     continue
                 raise
             dropped.append(stmt)
@@ -9864,14 +9922,16 @@ class AsyncSession(_SessionBase):
         self._check_read_only_write("schema DDL application")
         from voyager_ogm.schema import SchemaManager
 
-        target_graph = graph_name if graph_name is not None else self._graph_name
+        ctx = self._context
+        target_graph = graph_name if graph_name is not None else ctx.graph_name
         if target_graph is not None:
-            validate_graph_name(target_graph, dialect=self._dialect)
+            validate_graph_name(target_graph, dialect=ctx.dialect)
         return await SchemaManager.apply_schema_async(
             self,
             *models,
             include_type_constraints=include_type_constraints,
             graph_name=target_graph,
+            context=ctx,
         )
 
     async def vector_search(

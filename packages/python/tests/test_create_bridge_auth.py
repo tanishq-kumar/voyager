@@ -207,7 +207,7 @@ def test_age_scheme_rewrite(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_age_s_sslmode_rewrite(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test age+s:// URI is rewritten to postgresql:// and sslmode=require is passed."""
+    """Test age+s:// uses verify-full and age+ssc:// uses require."""
     pytest.importorskip("psycopg")  # not installed on Python 3.14 (see pyproject.toml markers)
     mock_connect = MagicMock()
     mock_conn = MockConnection()
@@ -220,7 +220,13 @@ def test_age_s_sslmode_rewrite(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_connect.assert_called_once()
     args, kwargs = mock_connect.call_args
     assert args[0].startswith("postgresql://")
-    assert kwargs.get("sslmode") == "require" or "sslmode=require" in args[0]
+    assert kwargs.get("sslmode") == "verify-full" and "sslmode=verify-full" in args[0]
+
+    mock_connect.reset_mock()
+    create_bridge("age+ssc://postgres:voyagerpass123@127.0.0.1:5455/voyager_graph")
+    args_ssc, kwargs_ssc = mock_connect.call_args
+    assert args_ssc[0].startswith("postgresql://")
+    assert kwargs_ssc.get("sslmode") == "require" and "sslmode=require" in args_ssc[0]
 
 
 # ---------------------------------------------------------------------------

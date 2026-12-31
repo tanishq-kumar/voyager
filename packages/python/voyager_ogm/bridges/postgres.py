@@ -36,6 +36,7 @@ from voyager_ogm.bridges.base import (
     SyncBridgeStreamAsAsync,
     _validate_savepoint_name,
     apply_bridge_options,
+    validate_call_options,
     validate_graph_name,
     validate_pagination_parameters,
 )
@@ -824,6 +825,7 @@ class PostgresBridge:
         *,
         dialect: str | None = None,
         read_only: bool = False,
+        query_timeout: float | None = None,
     ) -> None:
         """Initializes PostgresBridge.
 
@@ -834,7 +836,10 @@ class PostgresBridge:
                 When omitted, defaults to ``"age"`` if AGE initialization succeeded on
                 ``connection`` and ``"sql_pgq"`` otherwise.
             read_only: Begin read-only transactions and reject writes on every statement.
+            query_timeout: Optional default per-call timeout in seconds (e.g. from URI
+                ``?query_timeout=``). Explicit per-call ``timeout`` wins.
         """
+        _, clean_qt, _, _ = validate_call_options(timeout=query_timeout)
         if graph_name is not None:
             if dialect is not None:
                 validate_graph_name(graph_name, dialect=dialect)
@@ -852,6 +857,7 @@ class PostgresBridge:
         self._conn = connection
         self._graph_name: str | None = None
         self.read_only = bool(read_only)
+        self.query_timeout: float | None = clean_qt
         if self.read_only:
             _pg_require_read_only_caller_connection(self.conn)
         setup_postgres_age(self.conn, force=False, read_only=self.read_only)
@@ -1320,11 +1326,12 @@ class PostgresBridge:
         bookmarks: Sequence[str] | None = None,
         in_transaction: bool = False,
     ) -> float | None:
+        effective_timeout = timeout if timeout is not None else self.query_timeout
         _, to, _, _ = apply_bridge_options(
             self._pg_engine_name(),
             supported=frozenset({"timeout"}),
             database=database,
-            timeout=timeout,
+            timeout=effective_timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
             in_transaction=in_transaction,
@@ -2009,6 +2016,7 @@ class AsyncPostgresBridge:
         *,
         dialect: str | None = None,
         read_only: bool = False,
+        query_timeout: float | None = None,
     ) -> None:
         """Initializes AsyncPostgresBridge.
 
@@ -2017,12 +2025,28 @@ class AsyncPostgresBridge:
             graph_name: Optional Apache AGE graph name to target.
             dialect: Optional default query dialect (e.g. ``"age"`` or ``"sql_pgq"``).
             read_only: Enforce PostgreSQL read-only transactions.
+            query_timeout: Optional default per-call timeout in seconds (e.g. from URI
+                ``?query_timeout=``). Explicit per-call ``timeout`` wins.
         """
         self.sync_bridge = PostgresBridge(
-            connection, graph_name=graph_name, dialect=dialect, read_only=read_only
+            connection,
+            graph_name=graph_name,
+            dialect=dialect,
+            read_only=read_only,
+            query_timeout=query_timeout,
         )
         self.conn = connection
         self._conn = connection
+
+    @property
+    def query_timeout(self) -> float | None:
+        """Default per-call timeout in seconds, or None."""
+        return self.sync_bridge.query_timeout
+
+    @query_timeout.setter
+    def query_timeout(self, value: float | None) -> None:
+        _, clean_qt, _, _ = validate_call_options(timeout=value)
+        self.sync_bridge.query_timeout = clean_qt
 
     @property
     def read_only(self) -> bool:

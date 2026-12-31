@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
+from voyager_ogm._context import SessionContext, resolve_session_context
 from voyager_ogm._voyager_rs import (
     NativeSchemaRegistry,
     VoyagerError,
@@ -499,7 +500,13 @@ def _pgq_ddl_dialect_for_session(session: Any, dialect: str | None) -> str:
             return "postgres"
         return dialect
     session_dialect = (
-        str(getattr(session, "dialect", "") or getattr(session, "_dialect", "")).strip().lower()
+        (
+            ctx.dialect
+            if (ctx := resolve_session_context(session)) is not None
+            else str(getattr(session, "dialect", "") or getattr(session, "_dialect", ""))
+        )
+        .strip()
+        .lower()
     )
     if session_dialect in _DUCKDB_DIALECTS:
         return "duckdb"
@@ -528,6 +535,18 @@ def _validate_duckpgq_graph_name(graph_name: str) -> str:
             code="INVALID_INPUT",
             context={"dialect": "duckdb", "layer": "schema"},
         ) from exc
+
+
+def _session_ddl_settings(
+    session: Any, context: SessionContext | None = None
+) -> tuple[str, str | None]:
+    """Returns ``(dialect, graph_name)`` from ``context``, ``session.context``, or session attributes."""
+    ctx = context if context is not None else resolve_session_context(session)
+    if ctx is not None:
+        return ctx.dialect, ctx.graph_name
+    dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
+    graph = getattr(session, "graph_name", getattr(session, "_graph_name", None))
+    return dialect, graph
 
 
 class SchemaManager:
@@ -674,9 +693,12 @@ class SchemaManager:
         return emit_memgraph_drop_node_ddl(model)
 
     @classmethod
-    def _validate_cypher_dialect(cls, session: Session, op_name: str) -> None:
+    def _validate_cypher_dialect(
+        cls, session: Session, op_name: str, *, context: SessionContext | None = None
+    ) -> None:
         """Validates that the session dialect supports openCypher constraint/drop DDL."""
-        dialect = getattr(session, "dialect", "cypher").strip().lower()
+        raw_dialect, _ = _session_ddl_settings(session, context=context)
+        dialect = raw_dialect.strip().lower()
         is_drop = "drop" in op_name.lower()
         verb = "DROP CONSTRAINT" if is_drop else "CREATE CONSTRAINT"
         if dialect in _PGQ_DIALECTS | _DUCKDB_DIALECTS:
@@ -882,6 +904,7 @@ class SchemaManager:
             dialect: Target dialect ('cypher', 'postgres', etc.). Defaults to 'cypher'.
             include_type_constraints: Whether to include Property Type constraints.
             graph_name: Optional Apache AGE graph schema target.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executable DROP CONSTRAINT statement strings.
@@ -909,6 +932,7 @@ class SchemaManager:
         *models: type[Node] | type[Relationship] | dict[str, Any] | str,
         include_type_constraints: bool = False,
         graph_name: str | None = None,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Applies only CONSTRAINT statements to the database session.
 
@@ -924,6 +948,7 @@ class SchemaManager:
             *models: Model classes, schema dicts, or model names.
             include_type_constraints: Whether to include Property Type constraints.
             graph_name: Optional Apache AGE graph schema target.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed constraint queries.
@@ -937,12 +962,8 @@ class SchemaManager:
                 include_type_constraints=include_type_constraints,
                 graph_name=graph_name,
             )
-        dialect = getattr(session, "dialect", "cypher")
-        target_graph = (
-            graph_name
-            if graph_name is not None
-            else getattr(session, "graph_name", getattr(session, "_graph_name", None))
-        )
+        dialect, ctx_graph = _session_ddl_settings(session, context=context)
+        target_graph = graph_name if graph_name is not None else ctx_graph
         statements = cls.generate_constraint_ddl(
             *models,
             dialect=dialect,
@@ -975,6 +996,7 @@ class SchemaManager:
         session: Session,
         *models: type[Node] | type[Relationship] | dict[str, Any] | str,
         graph_name: str | None = None,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Applies only INDEX creation statements to the database session.
 
@@ -982,18 +1004,15 @@ class SchemaManager:
             session: Active Voyager database session.
             *models: Model classes, schema dicts, or model names.
             graph_name: Optional Apache AGE graph schema target.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed index queries.
         """
         if hasattr(session, "create_indexes"):
             return session.create_indexes(*models, graph_name=graph_name)
-        dialect = getattr(session, "dialect", "cypher")
-        target_graph = (
-            graph_name
-            if graph_name is not None
-            else getattr(session, "graph_name", getattr(session, "_graph_name", None))
-        )
+        dialect, ctx_graph = _session_ddl_settings(session, context=context)
+        target_graph = graph_name if graph_name is not None else ctx_graph
         applied = cls.generate_index_ddl(*models, dialect=dialect, graph_name=target_graph)
         for stmt in applied:
             try:
@@ -1011,6 +1030,7 @@ class SchemaManager:
         *models: type[Node] | type[Relationship] | dict[str, Any] | str,
         include_type_constraints: bool = False,
         graph_name: str | None = None,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Drops only the generated CONSTRAINT statements from the database session.
 
@@ -1023,6 +1043,7 @@ class SchemaManager:
             *models: Model classes, schema dicts, or model names.
             include_type_constraints: Whether to drop Property Type constraints.
             graph_name: Optional Apache AGE graph schema target.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed drop constraint queries.
@@ -1033,12 +1054,8 @@ class SchemaManager:
                 include_type_constraints=include_type_constraints,
                 graph_name=graph_name,
             )
-        dialect = getattr(session, "dialect", "cypher")
-        target_graph = (
-            graph_name
-            if graph_name is not None
-            else getattr(session, "graph_name", getattr(session, "_graph_name", None))
-        )
+        dialect, ctx_graph = _session_ddl_settings(session, context=context)
+        target_graph = graph_name if graph_name is not None else ctx_graph
         dropped = cls.generate_drop_constraint_ddl(
             *models,
             dialect=dialect,
@@ -1060,6 +1077,7 @@ class SchemaManager:
         session: Session,
         *models: type[Node] | type[Relationship] | dict[str, Any] | str,
         graph_name: str | None = None,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Drops only INDEX statements from the database session.
 
@@ -1067,18 +1085,15 @@ class SchemaManager:
             session: Active Voyager database session.
             *models: Model classes, schema dicts, or model names.
             graph_name: Optional Apache AGE graph schema target.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed drop index queries.
         """
         if hasattr(session, "drop_indexes"):
             return session.drop_indexes(*models, graph_name=graph_name)
-        dialect = getattr(session, "dialect", "cypher")
-        target_graph = (
-            graph_name
-            if graph_name is not None
-            else getattr(session, "graph_name", getattr(session, "_graph_name", None))
-        )
+        dialect, ctx_graph = _session_ddl_settings(session, context=context)
+        target_graph = graph_name if graph_name is not None else ctx_graph
         dropped = cls.generate_drop_index_ddl(*models, dialect=dialect, graph_name=target_graph)
         for stmt in dropped:
             try:
@@ -1096,6 +1111,7 @@ class SchemaManager:
         *models: type[Node] | type[Relationship] | dict[str, Any] | str,
         include_type_constraints: bool = False,
         graph_name: str | None = None,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Applies declarative constraints and indexes (including vector indexes) to the session.
 
@@ -1113,6 +1129,7 @@ class SchemaManager:
             *models: Optional Node and Relationship model classes, schema dicts, or model names.
             include_type_constraints: Whether to include Property Type constraints (e.g. :: STRING).
             graph_name: Optional Apache AGE graph schema target.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed DDL query statement strings.
@@ -1120,12 +1137,8 @@ class SchemaManager:
         Raises:
             VoyagerError: If one or more constraints require Neo4j Enterprise Edition.
         """
-        dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
-        target_graph = (
-            graph_name
-            if graph_name is not None
-            else getattr(session, "graph_name", getattr(session, "_graph_name", None))
-        )
+        dialect, ctx_graph = _session_ddl_settings(session, context=context)
+        target_graph = graph_name if graph_name is not None else ctx_graph
         applied: list[str] = []
         skipped: list[str] = []
         first_err: BaseException | None = None
@@ -1172,6 +1185,7 @@ class SchemaManager:
         *models: type[Node] | type[Relationship] | dict[str, Any] | str,
         include_type_constraints: bool = False,
         graph_name: str | None = None,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Asynchronously applies declarative constraints and indexes (including vector indexes) to the session.
 
@@ -1189,6 +1203,7 @@ class SchemaManager:
             *models: Optional Node and Relationship model classes, schema dicts, or model names.
             include_type_constraints: Whether to include Property Type constraints (e.g. :: STRING).
             graph_name: Optional Apache AGE graph schema target.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed DDL query statement strings.
@@ -1196,12 +1211,8 @@ class SchemaManager:
         Raises:
             VoyagerError: If one or more constraints require Neo4j Enterprise Edition.
         """
-        dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
-        target_graph = (
-            graph_name
-            if graph_name is not None
-            else getattr(session, "graph_name", getattr(session, "_graph_name", None))
-        )
+        dialect, ctx_graph = _session_ddl_settings(session, context=context)
+        target_graph = graph_name if graph_name is not None else ctx_graph
         applied: list[str] = []
         skipped: list[str] = []
         first_err: BaseException | None = None
@@ -1247,6 +1258,7 @@ class SchemaManager:
         session: Session,
         *models: type[Node] | type[Relationship],
         include_type_constraints: bool = False,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Applies all generated DDL constraint statements to the database session.
 
@@ -1254,6 +1266,7 @@ class SchemaManager:
             session: Active Voyager database session.
             *models: Model classes to generate and apply constraints for.
             include_type_constraints: Whether to include Property Type constraints.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed DDL queries.
@@ -1261,18 +1274,19 @@ class SchemaManager:
         Raises:
             NotImplementedError: If the session dialect does not support openCypher constraint DDL.
         """
-        dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
+        ctx = context if context is not None else resolve_session_context(session)
+        dialect, target_graph = _session_ddl_settings(session, context=ctx)
         if dialect.strip().lower() in _FALKORDB_DIALECTS:
             if not models:
                 return []
-            target_graph = getattr(session, "graph_name", getattr(session, "_graph_name", None))
             return cls.apply_schema(
                 session,
                 *models,
                 include_type_constraints=include_type_constraints,
                 graph_name=target_graph,
+                context=ctx,
             )
-        cls._validate_cypher_dialect(session, "create_all")
+        cls._validate_cypher_dialect(session, "create_all", context=ctx)
         applied: list[str] = []
         for model in models:
             for stmt in cls.generate_ddl(
@@ -1292,6 +1306,7 @@ class SchemaManager:
         session: Session,
         *models: type[Node] | type[Relationship],
         include_type_constraints: bool = False,
+        context: SessionContext | None = None,
     ) -> list[str]:
         """Drops the generated constraints and indexes for the specified models.
 
@@ -1304,6 +1319,7 @@ class SchemaManager:
             session: Active Voyager database session.
             *models: Model classes to drop constraints for.
             include_type_constraints: Whether to drop Property Type constraints.
+            context: Optional ``SessionContext`` carrying dialect and graph defaults.
 
         Returns:
             List of executed DROP queries.
@@ -1314,20 +1330,23 @@ class SchemaManager:
         check = getattr(session, "_check_destructive_operation", None)
         if callable(check):
             check("schema drop")
-        dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
+        ctx = context if context is not None else resolve_session_context(session)
+        dialect, target_graph = _session_ddl_settings(session, context=ctx)
         if dialect.strip().lower() in _FALKORDB_DIALECTS:
             if not models:
                 return []
-            target_graph = getattr(session, "graph_name", getattr(session, "_graph_name", None))
             falkor_dropped = cls.drop_constraints(
                 session,
                 *models,
                 include_type_constraints=include_type_constraints,
                 graph_name=target_graph,
+                context=ctx,
             )
-            falkor_dropped.extend(cls.drop_indexes(session, *models, graph_name=target_graph))
+            falkor_dropped.extend(
+                cls.drop_indexes(session, *models, graph_name=target_graph, context=ctx)
+            )
             return falkor_dropped
-        cls._validate_cypher_dialect(session, "drop_all")
+        cls._validate_cypher_dialect(session, "drop_all", context=ctx)
         dropped: list[str] = []
         for model in models:
             for stmt in cls.generate_drop_ddl(

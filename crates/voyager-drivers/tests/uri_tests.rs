@@ -265,3 +265,132 @@ fn test_parsed_uri_uses_age_table() {
         assert_eq!(parsed.uses_age(), expected, "{raw}");
     }
 }
+
+#[test]
+fn test_bridge_schemes_and_helpers() {
+    let falkor = ParsedUri::parse("falkor://127.0.0.1:6379?graph=g1").expect("parse falkor://");
+    assert_eq!(falkor.protocol, DatabaseProtocol::Redis);
+    assert_eq!(falkor.scheme(), "falkor");
+    assert_eq!(falkor.database.as_deref(), Some("g1"));
+    assert_eq!(falkor.graph_name(), Some("g1"));
+    assert!(falkor.targets_falkordb());
+
+    let duck = ParsedUri::parse("duckdb://:memory:?read_only=true").expect("parse duckdb");
+    assert_eq!(duck.protocol, DatabaseProtocol::DuckDb);
+    assert_eq!(duck.scheme(), "duckdb");
+    assert_eq!(duck.database, None);
+    assert_eq!(
+        duck.params.get("read_only").map(String::as_str),
+        Some("true")
+    );
+
+    let duck_file = ParsedUri::parse("duckdb:///tmp/test.duckdb").expect("parse duckdb file");
+    assert_eq!(duck_file.database.as_deref(), Some("/tmp/test.duckdb"));
+
+    let relate = ParsedUri::parse("relate://my_db?graph=social").expect("parse relate");
+    assert_eq!(relate.protocol, DatabaseProtocol::Relate);
+    assert_eq!(relate.scheme(), "relate");
+    assert_eq!(relate.database.as_deref(), Some("my_db"));
+    assert_eq!(relate.graph_name(), Some("social"));
+
+    let relatedb = ParsedUri::parse("relatedb:///var/lib/relate/db").expect("parse relatedb");
+    assert_eq!(relatedb.protocol, DatabaseProtocol::Relate);
+    assert_eq!(relatedb.scheme(), "relatedb");
+    assert_eq!(relatedb.database.as_deref(), Some("/var/lib/relate/db"));
+
+    let mock = ParsedUri::parse("mock://").expect("parse bare mock");
+    assert_eq!(mock.protocol, DatabaseProtocol::Mock);
+    assert_eq!(mock.scheme(), "mock");
+    assert_eq!(mock.host, "localhost");
+
+    assert!(ParsedUri::parse("duckdb://:memory:?tls=true").is_err());
+    assert!(ParsedUri::parse("duckdb://:memory:?tls_server_name=x").is_err());
+    assert!(ParsedUri::parse("duckdb://:memory:?tls_ca_file=/a.pem").is_err());
+    assert!(ParsedUri::parse("relate:///tmp/db?tls=true").is_err());
+    assert!(ParsedUri::parse("relate://:memory:?tls_server_name=x").is_err());
+    assert!(ParsedUri::parse("mock://?tls=true").is_err());
+    assert!(ParsedUri::parse("mock://?tls_server_name=x").is_err());
+    assert!(ParsedUri::parse("MOCK://").is_ok());
+    assert!(ParsedUri::parse("duckdb").is_ok());
+}
+
+#[test]
+fn test_redis_logical_database_and_pg_multi_host_and_embedded_rules() {
+    // Redis logical database: ?db=N wins; else all-digit /N path; graph_name unchanged.
+    let p1 = ParsedUri::parse("redis://127.0.0.1:6379/3?graph=g").unwrap();
+    assert_eq!(p1.logical_database(), Some(3));
+    assert_eq!(p1.graph_name(), Some("g"));
+
+    let p2 = ParsedUri::parse("redis://127.0.0.1:6379/3").unwrap();
+    assert_eq!(p2.logical_database(), Some(3));
+    assert_eq!(p2.graph_name(), Some("3"));
+
+    let p3 = ParsedUri::parse("redis://127.0.0.1:6379/3?db=5").unwrap();
+    assert_eq!(p3.logical_database(), Some(5));
+    assert_eq!(p3.graph_name(), Some("3"));
+
+    let p4 = ParsedUri::parse("redis://127.0.0.1:6379/g1?db=2").unwrap();
+    assert_eq!(p4.logical_database(), Some(2));
+    assert_eq!(p4.graph_name(), Some("g1"));
+
+    let p5 = ParsedUri::parse("redis://127.0.0.1:6379/g1").unwrap();
+    assert_eq!(p5.logical_database(), None);
+    assert_eq!(p5.graph_name(), Some("g1"));
+
+    for bad_db in [
+        "redis://127.0.0.1:6379?db=abc",
+        "redis://127.0.0.1:6379?db=-1",
+        "redis://127.0.0.1:6379?db=",
+        "redis://127.0.0.1:6379?db=+2",
+        "redis://127.0.0.1:6379?db=4294967296",
+    ] {
+        let err = ParsedUri::parse(bad_db).unwrap_err();
+        assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidUri, "{bad_db}");
+    }
+
+    // PostgreSQL multi-host authorities are refused; empty-host Unix socket URIs stay valid.
+    for multi in [
+        "postgresql://h1:1,h2:2/db",
+        "postgresql://h1,h2/db",
+        "postgresql://u:pw@h1,h2/db",
+        "age://h1,h2/db",
+    ] {
+        let err = ParsedUri::parse(multi).unwrap_err();
+        assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidUri, "{multi}");
+    }
+    let pg_sock1 = ParsedUri::parse("postgresql:///db").unwrap();
+    assert_eq!(pg_sock1.database.as_deref(), Some("db"));
+    let pg_sock2 = ParsedUri::parse("postgresql://u@/db?host=/var/run/postgresql").unwrap();
+    assert_eq!(pg_sock2.database.as_deref(), Some("db"));
+    assert_eq!(
+        pg_sock2.params.get("host").map(String::as_str),
+        Some("/var/run/postgresql")
+    );
+
+    // Embedded paths: raw '#' refused with '%23' hint; 100%.db preserved; %FF refused.
+    for frag in [
+        "duckdb:///abs/a#b.duckdb",
+        "relate:///abs/a#b",
+        "relatedb:///abs/a#b",
+    ] {
+        let err = ParsedUri::parse(frag).unwrap_err();
+        assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidUri, "{frag}");
+        assert!(err.to_string().contains("%23"), "{frag}: {err}");
+    }
+    assert_eq!(
+        ParsedUri::parse("duckdb:///abs/100%.db")
+            .unwrap()
+            .database
+            .as_deref(),
+        Some("/abs/100%.db")
+    );
+    assert_eq!(
+        ParsedUri::parse("relate:///abs/100%.db")
+            .unwrap()
+            .database
+            .as_deref(),
+        Some("/abs/100%.db")
+    );
+    assert!(ParsedUri::parse("duckdb:///abs/%FF.db").is_err());
+    assert!(ParsedUri::parse("relate:///abs/%FF.db").is_err());
+}
