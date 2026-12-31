@@ -2160,7 +2160,7 @@ requires-dist = [
     { name = "networkx", marker = "extra == 'analytics'", specifier = ">=3.0.0" },
     { name = "polars", specifier = ">=1.0.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'age'", specifier = ">=3.1.0" },
-    { name = "pyarrow", specifier = ">=15.0.0" },
+    { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "relate-db", marker = "extra == 'relate'", specifier = ">=1.0.0" },
     { name = "sqlalchemy", marker = "extra == 'sqlalchemy'", specifier = ">=2.0.0" },
     { name = "traitlets", marker = "extra == 'notebook'", specifier = ">=5.0.0" },
