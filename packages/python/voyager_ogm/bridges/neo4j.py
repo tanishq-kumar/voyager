@@ -15,6 +15,10 @@ import polars as pl
 from voyager_ogm.bridges._governance import (
     reject_bolt_read_only_mutation as _reject_bolt_read_only_mutation,
 )
+from voyager_ogm.bridges._transaction import (
+    _AsyncBridgeTransactionMixin,
+    _SyncBridgeTransactionMixin,
+)
 from voyager_ogm.bridges.base import (
     AsyncBridgeStream,
     BridgeResult,
@@ -41,7 +45,6 @@ from voyager_ogm.errors import (
     ReadOnlyViolation,
     VoyagerError,
     VoyagerRuntimeError,
-    _transaction_error,
     emit_driver_option_ignored_warning,
     wrap_driver_error,
 )
@@ -1341,7 +1344,7 @@ class Neo4jBoltBridge:
             self.driver.close()
 
 
-class Neo4jBoltTransaction:
+class Neo4jBoltTransaction(_SyncBridgeTransactionMixin):
     """Explicit Bolt transaction holding one Neo4j/Memgraph driver session.
 
     Construction raises ``UNSUPPORTED_FEATURE`` for FalkorDB over Bolt, whose
@@ -1395,9 +1398,6 @@ class Neo4jBoltTransaction:
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
         self._session = driver.session(**session_kwargs)
-        self._state = "ACTIVE"
-        self._open_stream = False
-        self._active_stream: Any = None
         begin_kwargs: dict[str, Any] = {}
         if tx_metadata is not None:
             begin_kwargs["metadata"] = dict(tx_metadata)
@@ -1407,27 +1407,19 @@ class Neo4jBoltTransaction:
             self._tx = self._session.begin_transaction(**begin_kwargs)
         except Exception as exc:
             self._session.close()
-            self._state = "ROLLED_BACK"
             if timeout is not None and _is_bolt_timeout_exception(exc):
                 raise wrap_driver_error(
                     exc, code="TIMEOUT", engine=self._engine, backend="bridge"
                 ) from exc
             raise
+        super().__init__(supports_savepoints=False)
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph transactions and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "_engine", None), getattr(self, "_dialect", None))
 
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state ('ACTIVE', 'FAILED', 'COMMITTED', 'ROLLED_BACK')."""
-        return self._state
-
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        if self._state != "ACTIVE":
-            return False
+    def _is_driver_alive(self) -> bool:
+        """Returns whether the underlying Bolt transaction is still open."""
         closed = getattr(self._tx, "closed", None)
         if callable(closed):
             try:
@@ -1436,14 +1428,9 @@ class Neo4jBoltTransaction:
                 return True
         return True
 
-    @property
-    def supports_savepoints(self) -> bool:
-        """Bolt transactions (Neo4j/Memgraph) have no savepoints."""
-        return False
-
-    def _mark_failed(self) -> None:
-        """Marks the transaction aborted after a statement/driver error."""
-        self._state = "FAILED"
+    def _restore_connection(self) -> None:
+        """Closes the leased driver session."""
+        self._close_session()
 
     def _close_session(self) -> None:
         """Closes the leased driver session without masking the active error."""
@@ -1451,19 +1438,6 @@ class Neo4jBoltTransaction:
             self._session.close()
         except Exception:
             pass
-
-    def _ensure_no_open_stream(self) -> None:
-        """Fails fast when a stream is open on this transaction."""
-        if self._open_stream:
-            raise _transaction_error(
-                "an active stream is open on this transaction; close or exhaust it first",
-                engine=self._engine_name(),
-            )
-
-    def _clear_open_stream(self) -> None:
-        """Clears the open-stream fail-fast flag."""
-        self._open_stream = False
-        self._active_stream = None
 
     def _reject_statement_options(
         self,
@@ -1488,6 +1462,33 @@ class Neo4jBoltTransaction:
             in_transaction=True,
             fixed_database=self._database,
         )
+
+    def _precheck_statement(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: Mapping[str, Any] | None,
+        bookmarks: Sequence[str] | None,
+    ) -> str:
+        """Validates read-only policy, pagination, and options before Bolt I/O."""
+        self._ensure_executable()
+        engine = self._engine_name()
+        _reject_bolt_read_only_mutation(
+            statement,
+            client_side_check=self._bolt_read_only,
+            product=self._read_only_product,
+        )
+        validate_pagination_parameters(statement, parameters, dialect=engine)
+        self._reject_statement_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return engine
 
     def stream(
         self,
@@ -1514,34 +1515,18 @@ class Neo4jBoltTransaction:
         Returns:
             A server-streaming bridge stream yielding record dictionaries.
         """
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute query on inactive transaction", engine=self._engine_name()
-            )
-        self._ensure_no_open_stream()
-        _reject_bolt_read_only_mutation(
+        self._precheck_statement(
             statement,
-            client_side_check=self._bolt_read_only,
-            product=self._read_only_product,
-        )
-        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
-        self._reject_statement_options(
+            parameters,
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
         fetch_size = max(1, int(fetch_size))
-        try:
-            result = self._tx.run(statement, _adapt_bolt_parameters(parameters or {}))
-        except BaseException:
-            self._mark_failed()
-            raise
+        result = self._run_sync_op(
+            lambda: self._tx.run(statement, _adapt_bolt_parameters(parameters or {}))
+        )
         columns = _bolt_result_keys(result)
         consumed_summary = [False]
 
@@ -1570,7 +1555,6 @@ class Neo4jBoltTransaction:
             finally:
                 self._clear_open_stream()
 
-        self._open_stream = True
         stream = GeneratorBridgeStream(
             _chunks(),
             columns=columns,
@@ -1578,7 +1562,7 @@ class Neo4jBoltTransaction:
             close_callback=_close,
             gc_callback=self._clear_open_stream,
         )
-        self._active_stream = stream
+        self._track_open_stream(stream)
         return stream
 
     def execute(
@@ -1592,34 +1576,17 @@ class Neo4jBoltTransaction:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Runs a Cypher statement inside the transaction."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute query on inactive transaction", engine=self._engine_name()
-            )
-        self._ensure_no_open_stream()
-        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
-        self._reject_statement_options(
+        engine = self._precheck_statement(
+            statement,
+            parameters,
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
-        engine = self._engine_name()
-        _reject_bolt_read_only_mutation(
-            statement,
-            client_side_check=self._bolt_read_only,
-            product=self._read_only_product,
+        return self._run_sync_op(
+            lambda: _bolt_execute(self._tx.run, statement, parameters, engine=engine)
         )
-        try:
-            return _bolt_execute(self._tx.run, statement, parameters, engine=engine)
-        except BaseException:
-            self._mark_failed()
-            raise
 
     def execute_to_arrow(
         self,
@@ -1671,42 +1638,39 @@ class Neo4jBoltTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Runs a bulk plan on the transaction's driver transaction."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute bulk plan on inactive transaction", engine=self._engine_name()
-            )
-        self._ensure_no_open_stream()
-        start_time = time.perf_counter()
-        statement = ""
-        total_records = 0
-        total_batches = 0
+        self._ensure_executable(action="execute bulk plan")
+        if isinstance(plan_or_statement, str):
+            batch_list = list(batches or ())
+            for _ in batch_list:
+                _reject_bolt_read_only_mutation(
+                    plan_or_statement,
+                    client_side_check=self._bolt_read_only,
+                    product=self._read_only_product,
+                )
+        else:
+            batch_items = list(plan_or_statement)
+            for batch_item in batch_items:
+                _reject_bolt_read_only_mutation(
+                    batch_item.statement,
+                    client_side_check=self._bolt_read_only,
+                    product=self._read_only_product,
+                )
 
-        try:
+        start_time = time.perf_counter()
+
+        def _run() -> BulkExecutionResult:
+            statement = ""
+            total_records = 0
+            total_batches = 0
             if isinstance(plan_or_statement, str):
                 statement = plan_or_statement
-                batch_list = batches or []
                 total_batches = len(batch_list)
                 for b in batch_list:
-                    _reject_bolt_read_only_mutation(
-                        statement,
-                        client_side_check=self._bolt_read_only,
-                        product=self._read_only_product,
-                    )
                     total_records += len(b.get("batch", []))
                     _consume_bolt_result(self._tx.run(statement, _adapt_bolt_parameters(b)))
             else:
                 statement = plan_or_statement.statement
-                for batch_item in plan_or_statement:
-                    _reject_bolt_read_only_mutation(
-                        batch_item.statement,
-                        client_side_check=self._bolt_read_only,
-                        product=self._read_only_product,
-                    )
+                for batch_item in batch_items:
                     total_batches += 1
                     total_records += len(batch_item.parameters.get("batch", []))
                     _consume_bolt_result(
@@ -1714,86 +1678,34 @@ class Neo4jBoltTransaction:
                             batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
                         )
                     )
-        except ReadOnlyViolation:
-            raise
-        except BaseException:
-            self._mark_failed()
-            raise
+            return BulkExecutionResult(
+                total_batches=total_batches,
+                total_records=total_records,
+                duration_seconds=time.perf_counter() - start_time,
+                statement=statement,
+            )
 
-        return BulkExecutionResult(
-            total_batches=total_batches,
-            total_records=total_records,
-            duration_seconds=time.perf_counter() - start_time,
-            statement=statement,
-        )
+        return self._run_sync_op(_run)
 
     def commit(self) -> None:
         """Commits the Bolt transaction and closes the driver session."""
-        self._ensure_no_open_stream()
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back instead of committing",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot commit inactive transaction", engine=self._engine_name()
-            )
-        try:
-            self._tx.commit()
-            self._state = "COMMITTED"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            self._close_session()
+        self._run_sync_commit(self._tx.commit)
 
     def rollback(self) -> None:
         """Rolls the Bolt transaction back and closes the driver session."""
-        if self._state not in ("ACTIVE", "FAILED"):
-            raise _transaction_error(
-                "Cannot rollback inactive transaction", engine=self._engine_name()
-            )
-        stream = self._active_stream
-        self._active_stream = None
-        if stream is not None:
-            try:
-                stream.close()
-            except Exception:
-                pass
-        self._open_stream = False
-        try:
-            self._tx.rollback()
-            self._state = "ROLLED_BACK"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            self._close_session()
+        self._run_sync_rollback(self._tx.rollback)
 
     def savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise _transaction_error(
-            "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints",
-            engine=self._engine_name(),
-        )
+        self._prepare_savepoint(name)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise _transaction_error(
-            "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints",
-            engine=self._engine_name(),
-        )
+        self._prepare_rollback_to_savepoint(name)
 
     def release_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise _transaction_error(
-            "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints",
-            engine=self._engine_name(),
-        )
+        self._prepare_release_savepoint(name)
 
 
 class AsyncNeo4jBoltBridge:
@@ -2424,7 +2336,7 @@ class AsyncNeo4jBoltBridge:
                 self.driver.close()
 
 
-class AsyncNeo4jBoltTransaction:
+class AsyncNeo4jBoltTransaction(_AsyncBridgeTransactionMixin):
     """Explicit async Bolt transaction holding one driver session.
 
     Construction raises ``UNSUPPORTED_FEATURE`` for FalkorDB over Bolt when the
@@ -2519,9 +2431,7 @@ class AsyncNeo4jBoltTransaction:
         self._falkordb_checked = checked
         self._session = session
         self._tx = tx
-        self._state = "ACTIVE"
-        self._open_stream = False
-        self._active_stream: Any = None
+        super().__init__(supports_savepoints=False)
 
     async def _ensure_not_falkordb_bolt(self) -> None:
         """Refuses FalkorDB over Bolt, whose Bolt listener ignores ``ROLLBACK``."""
@@ -2557,16 +2467,8 @@ class AsyncNeo4jBoltTransaction:
         """Returns `'memgraph'` for Memgraph transactions and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "_engine", None), getattr(self, "_dialect", None))
 
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state."""
-        return self._state
-
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        if self._state != "ACTIVE":
-            return False
+    def _is_driver_alive(self) -> bool:
+        """Returns whether the underlying async Bolt transaction is still open."""
         closed = getattr(self._tx, "closed", None)
         if callable(closed):
             try:
@@ -2575,10 +2477,9 @@ class AsyncNeo4jBoltTransaction:
                 return True
         return True
 
-    @property
-    def supports_savepoints(self) -> bool:
-        """Bolt transactions have no savepoints."""
-        return False
+    async def _restore_connection_async(self) -> None:
+        """Closes the leased async driver session."""
+        await self._close_session()
 
     def cancel(self) -> bool:
         """Cancels the async driver transaction via ``AsyncTransaction.cancel()`` if active."""
@@ -2589,14 +2490,10 @@ class AsyncNeo4jBoltTransaction:
             return False
         try:
             cancel_fn()
-            self._state = "FAILED"
+            self._mark_failed()
             return True
         except Exception:
             return False
-
-    def _mark_failed(self) -> None:
-        """Marks the transaction aborted after a statement/driver error."""
-        self._state = "FAILED"
 
     async def _close_session(self) -> None:
         """Closes the leased driver session without masking the active error."""
@@ -2604,19 +2501,6 @@ class AsyncNeo4jBoltTransaction:
             await self._session.close()
         except Exception:
             pass
-
-    def _ensure_no_open_stream(self) -> None:
-        """Fails fast when a stream is open on this transaction."""
-        if self._open_stream:
-            raise _transaction_error(
-                "an active stream is open on this transaction; close or exhaust it first",
-                engine=self._engine_name(),
-            )
-
-    def _clear_open_stream(self) -> None:
-        """Clears the open-stream fail-fast flag."""
-        self._open_stream = False
-        self._active_stream = None
 
     def _reject_statement_options(
         self,
@@ -2641,6 +2525,39 @@ class AsyncNeo4jBoltTransaction:
             in_transaction=True,
             fixed_database=self._database,
         )
+
+    async def _precheck_statement(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: Mapping[str, Any] | None,
+        bookmarks: Sequence[str] | None,
+    ) -> str:
+        """Validates FalkorDB guard, read-only policy, pagination, and options."""
+        self._ensure_executable()
+        try:
+            await self._resolve_read_only()
+            await self._ensure_not_falkordb_bolt()
+        except asyncio.CancelledError:
+            self._mark_failed()
+            raise
+        engine = self._engine_name()
+        _reject_bolt_read_only_mutation(
+            statement,
+            client_side_check=self._bolt_read_only,
+            product=self._read_only_product,
+        )
+        validate_pagination_parameters(statement, parameters, dialect=engine)
+        self._reject_statement_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return engine
 
     async def stream(
         self,
@@ -2667,39 +2584,24 @@ class AsyncNeo4jBoltTransaction:
         Returns:
             An async server-streaming bridge stream yielding record dictionaries.
         """
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute query on inactive transaction", engine=self._engine_name()
-            )
-        self._ensure_no_open_stream()
-        await self._resolve_read_only()
-        await self._ensure_not_falkordb_bolt()
-        _reject_bolt_read_only_mutation(
+        await self._precheck_statement(
             statement,
-            client_side_check=self._bolt_read_only,
-            product=self._read_only_product,
-        )
-        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
-        self._reject_statement_options(
+            parameters,
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
         fetch_size = max(1, int(fetch_size))
-        try:
-            result = await _await_if_needed(
+
+        async def _open() -> tuple[Any, Any]:
+            res = await _await_if_needed(
                 self._tx.run(statement, _adapt_bolt_parameters(parameters or {}))
             )
-            keys = await _await_if_needed(result.keys()) if hasattr(result, "keys") else ()
-        except BaseException:
-            self._mark_failed()
-            raise
+            res_keys = await _await_if_needed(res.keys()) if hasattr(res, "keys") else ()
+            return res, res_keys
+
+        result, keys = await self._run_async_op(_open)
         columns = tuple(str(key) for key in keys)
         consumed_summary = [False]
 
@@ -2737,7 +2639,6 @@ class AsyncNeo4jBoltTransaction:
             finally:
                 self._clear_open_stream()
 
-        self._open_stream = True
         stream = AsyncBridgeStream(
             _chunks(),
             columns=columns,
@@ -2745,7 +2646,7 @@ class AsyncNeo4jBoltTransaction:
             close_callback=_close,
             gc_callback=self._clear_open_stream,
         )
-        self._active_stream = stream
+        self._track_open_stream(stream)
         return stream
 
     async def execute(
@@ -2759,36 +2660,17 @@ class AsyncNeo4jBoltTransaction:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Runs a Cypher statement inside the transaction."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute query on inactive transaction", engine=self._engine_name()
-            )
-        self._ensure_no_open_stream()
-        await self._resolve_read_only()
-        await self._ensure_not_falkordb_bolt()
-        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
-        self._reject_statement_options(
+        engine = await self._precheck_statement(
+            statement,
+            parameters,
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
-        engine = self._engine_name()
-        _reject_bolt_read_only_mutation(
-            statement,
-            client_side_check=self._bolt_read_only,
-            product=self._read_only_product,
+        return await self._run_async_op(
+            lambda: _bolt_execute_async(self._tx.run, statement, parameters, engine=engine)
         )
-        try:
-            return await _bolt_execute_async(self._tx.run, statement, parameters, engine=engine)
-        except BaseException:
-            self._mark_failed()
-            raise
 
     async def execute_to_arrow(
         self,
@@ -2840,46 +2722,48 @@ class AsyncNeo4jBoltTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Runs a bulk plan on the transaction's driver transaction."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute bulk plan on inactive transaction", engine=self._engine_name()
-            )
-        self._ensure_no_open_stream()
-        await self._resolve_read_only()
-        await self._ensure_not_falkordb_bolt()
-        start_time = time.perf_counter()
-        statement = ""
-        total_records = 0
-        total_batches = 0
-
+        self._ensure_executable(action="execute bulk plan")
         try:
+            await self._resolve_read_only()
+            await self._ensure_not_falkordb_bolt()
+        except asyncio.CancelledError:
+            self._mark_failed()
+            raise
+
+        if isinstance(plan_or_statement, str):
+            batch_list = list(batches or ())
+            for _ in batch_list:
+                _reject_bolt_read_only_mutation(
+                    plan_or_statement,
+                    client_side_check=self._bolt_read_only,
+                    product=self._read_only_product,
+                )
+        else:
+            batch_items = list(plan_or_statement)
+            for batch_item in batch_items:
+                _reject_bolt_read_only_mutation(
+                    batch_item.statement,
+                    client_side_check=self._bolt_read_only,
+                    product=self._read_only_product,
+                )
+
+        start_time = time.perf_counter()
+
+        async def _run() -> BulkExecutionResult:
+            statement = ""
+            total_records = 0
+            total_batches = 0
             if isinstance(plan_or_statement, str):
                 statement = plan_or_statement
-                batch_list = batches or []
                 total_batches = len(batch_list)
                 for b in batch_list:
-                    _reject_bolt_read_only_mutation(
-                        statement,
-                        client_side_check=self._bolt_read_only,
-                        product=self._read_only_product,
-                    )
                     total_records += len(b.get("batch", []))
                     await _consume_bolt_result_async(
                         await self._tx.run(statement, _adapt_bolt_parameters(b))
                     )
             else:
                 statement = plan_or_statement.statement
-                for batch_item in plan_or_statement:
-                    _reject_bolt_read_only_mutation(
-                        batch_item.statement,
-                        client_side_check=self._bolt_read_only,
-                        product=self._read_only_product,
-                    )
+                for batch_item in batch_items:
                     total_batches += 1
                     total_records += len(batch_item.parameters.get("batch", []))
                     await _consume_bolt_result_async(
@@ -2887,18 +2771,14 @@ class AsyncNeo4jBoltTransaction:
                             batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
                         )
                     )
-        except ReadOnlyViolation:
-            raise
-        except BaseException:
-            self._mark_failed()
-            raise
+            return BulkExecutionResult(
+                total_batches=total_batches,
+                total_records=total_records,
+                duration_seconds=time.perf_counter() - start_time,
+                statement=statement,
+            )
 
-        return BulkExecutionResult(
-            total_batches=total_batches,
-            total_records=total_records,
-            duration_seconds=time.perf_counter() - start_time,
-            statement=statement,
-        )
+        return await self._run_async_op(_run)
 
     async def commit(self) -> None:
         """Commits the transaction and closes the driver session.
@@ -2906,24 +2786,7 @@ class AsyncNeo4jBoltTransaction:
         Raises ``UNSUPPORTED_FEATURE`` if the server product is FalkorDB over Bolt.
         """
         await self._ensure_not_falkordb_bolt()
-        self._ensure_no_open_stream()
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back instead of committing",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot commit inactive transaction", engine=self._engine_name()
-            )
-        try:
-            await self._tx.commit()
-            self._state = "COMMITTED"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            await self._close_session()
+        await self._run_async_commit(lambda: _await_if_needed(self._tx.commit()))
 
     async def rollback(self) -> None:
         """Rolls the transaction back and closes the driver session.
@@ -2931,47 +2794,16 @@ class AsyncNeo4jBoltTransaction:
         Raises ``UNSUPPORTED_FEATURE`` if the server product is FalkorDB over Bolt.
         """
         await self._ensure_not_falkordb_bolt()
-        if self._state not in ("ACTIVE", "FAILED"):
-            raise _transaction_error(
-                "Cannot rollback inactive transaction", engine=self._engine_name()
-            )
-        stream = self._active_stream
-        self._active_stream = None
-        if stream is not None:
-            try:
-                await stream.close()
-            except Exception:
-                pass
-        self._open_stream = False
-        try:
-            await self._tx.rollback()
-            self._state = "ROLLED_BACK"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            await self._close_session()
+        await self._run_async_rollback(lambda: _await_if_needed(self._tx.rollback()))
 
     async def savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise _transaction_error(
-            "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints",
-            engine=self._engine_name(),
-        )
+        self._prepare_savepoint(name)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise _transaction_error(
-            "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints",
-            engine=self._engine_name(),
-        )
+        self._prepare_rollback_to_savepoint(name)
 
     async def release_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise _transaction_error(
-            "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints",
-            engine=self._engine_name(),
-        )
+        self._prepare_release_savepoint(name)
