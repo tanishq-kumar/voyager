@@ -41,6 +41,10 @@ from voyager_ogm.bridges._duckdb_arrow import (
     _parse_duckdb_timetz_python,
 )
 from voyager_ogm.bridges._governance import enforce_duckdb_read_only
+from voyager_ogm.bridges._transaction import (
+    _AsyncWrappedTransactionBase,
+    _SyncBridgeTransactionMixin,
+)
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BridgeStreamChunk,
@@ -1536,7 +1540,7 @@ class DuckDbBridge:
             self.con.close()
 
 
-class DuckDbBridgeTransaction:
+class DuckDbBridgeTransaction(_SyncBridgeTransactionMixin):
     """Explicit DuckDB / DuckPGQ transaction holding one connection.
 
     DuckDB has no savepoints and no nested transactions: ``BEGIN`` inside an
@@ -1568,53 +1572,20 @@ class DuckDbBridgeTransaction:
                 f"a transaction (DuckDB has no nested transactions): {exc}",
                 engine="duckdb",
             ) from exc
-        self._state = "ACTIVE"
-        self._open_stream = False
-        self._active_stream: Any = None
+        super().__init__(supports_savepoints=False)
 
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state ('ACTIVE', 'FAILED', 'COMMITTED', 'ROLLED_BACK')."""
-        return self._state
+    def _engine_name(self) -> str:
+        """Returns the DuckDB engine identifier for error contexts."""
+        return "duckdb"
 
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        return self._state == "ACTIVE"
+    def _is_driver_alive(self) -> bool:
+        """Returns whether the DuckDB connection has not been marked closed."""
+        return getattr(self._bridge.con, "closed", False) is not True
 
-    @property
-    def supports_savepoints(self) -> bool:
-        """DuckDB has no savepoints."""
-        return False
-
-    def _mark_failed(self) -> None:
-        """Marks the transaction aborted after a statement/driver error."""
-        self._state = "FAILED"
-
-    def _ensure_executable(self) -> None:
-        """Rejects further statements once the transaction has failed."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine="duckdb",
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute query on inactive transaction", engine="duckdb"
-            )
-
-    def _ensure_no_open_stream(self) -> None:
-        """Fails fast when a stream is open on this transaction's connection."""
-        if self._open_stream:
-            raise _transaction_error(
-                "an active stream is open on this transaction; close or exhaust it first",
-                engine="duckdb",
-            )
-
-    def _clear_open_stream(self) -> None:
-        """Clears the open-stream fail-fast flag."""
-        self._open_stream = False
-        self._active_stream = None
+    def _validate_pagination(self, statement: str, parameters: DuckDbParameters | None) -> None:
+        """Rejects invalid pagination values before anything reaches DuckDB."""
+        if isinstance(parameters, Mapping):
+            validate_pagination_parameters(statement, parameters, dialect=self._bridge.dialect)
 
     def stream(
         self,
@@ -1637,9 +1608,11 @@ class DuckDbBridgeTransaction:
             A DuckDB Arrow batch stream or an empty buffered stream.
         """
         self._ensure_executable()
-        self._ensure_no_open_stream()
         bridge = self._bridge
-        try:
+        self._validate_pagination(statement, parameters)
+        fetch_size = max(1, int(fetch_size))
+
+        def _open() -> Any:
             bridge._enforce_read_only(statement)
             analysis = _analyze_statement(statement)
             bridge._ensure_duckpgq_for_statement(statement, analysis)
@@ -1648,34 +1621,24 @@ class DuckDbBridgeTransaction:
             )
             bridge._enforce_read_only(stmt)
             params = _adapt_duckdb_parameters(stmt, params)
-            fetch_size = max(1, int(fetch_size))
-            stream: BufferedBridgeStream | DuckDbArrowStream
             if analysis.property_graph_ddl and not params:
                 bridge._warn_property_graph_ddl_in_transaction(statement, analysis)
                 result = bridge._execute_property_graph_ddl(stmt, bridge.con)
                 description = tuple(result.description) if result.description else ()
                 if not description:
-                    stream = BufferedBridgeStream.from_records(
+                    return BufferedBridgeStream.from_records(
                         [], fetch_size, close_callback=self._clear_open_stream
                     )
-                else:
-                    with warnings.catch_warnings():
-                        warnings.filterwarnings(
-                            "ignore", message="Arrow output on a DB-API result.*"
-                        )
-                        reader = result.to_arrow_reader(batch_size=fetch_size)
-                    stream = DuckDbArrowStream(
-                        reader, description, on_close=self._clear_open_stream
-                    )
-            else:
-                stream = bridge._open_arrow_stream(
-                    bridge.con, stmt, params, fetch_size, on_close=self._clear_open_stream
-                )
-        except BaseException:
-            self._mark_failed()
-            raise
-        self._open_stream = True
-        self._active_stream = stream
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Arrow output on a DB-API result.*")
+                    reader = result.to_arrow_reader(batch_size=fetch_size)
+                return DuckDbArrowStream(reader, description, on_close=self._clear_open_stream)
+            return bridge._open_arrow_stream(
+                bridge.con, stmt, params, fetch_size, on_close=self._clear_open_stream
+            )
+
+        stream = self._run_sync_op(_open)
+        self._track_open_stream(stream)
         return stream
 
     def execute(
@@ -1683,34 +1646,28 @@ class DuckDbBridgeTransaction:
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction through the DuckPGQ bridge."""
         self._ensure_executable()
-        self._ensure_no_open_stream()
-        try:
-            return self._bridge.execute(statement, parameters, _in_transaction=True)
-        except BaseException:
-            self._mark_failed()
-            raise
+        self._validate_pagination(statement, parameters)
+        return self._run_sync_op(
+            lambda: self._bridge.execute(statement, parameters, _in_transaction=True)
+        )
 
     def execute_to_polars(
         self, statement: str, parameters: DuckDbParameters | None = None
     ) -> pl.DataFrame:
         """Executes a statement through the DuckPGQ bridge and returns Polars."""
         self._ensure_executable()
-        self._ensure_no_open_stream()
-        try:
-            return self._bridge.execute_to_polars(statement, parameters, _in_transaction=True)
-        except BaseException:
-            self._mark_failed()
-            raise
+        self._validate_pagination(statement, parameters)
+        return self._run_sync_op(
+            lambda: self._bridge.execute_to_polars(statement, parameters, _in_transaction=True)
+        )
 
     def execute_to_arrow(self, statement: str, parameters: DuckDbParameters | None = None) -> Any:
         """Executes a statement through the DuckPGQ bridge and returns Arrow."""
         self._ensure_executable()
-        self._ensure_no_open_stream()
-        try:
-            return self._bridge.execute_to_arrow(statement, parameters, _in_transaction=True)
-        except BaseException:
-            self._mark_failed()
-            raise
+        self._validate_pagination(statement, parameters)
+        return self._run_sync_op(
+            lambda: self._bridge.execute_to_arrow(statement, parameters, _in_transaction=True)
+        )
 
     def execute_bulk(
         self,
@@ -1718,61 +1675,30 @@ class DuckDbBridgeTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Executes a bulk plan inside the transaction."""
-        self._ensure_executable()
-        self._ensure_no_open_stream()
-        try:
-            return self._bridge.execute_bulk(plan_or_statement, batches, _in_transaction=True)
-        except BaseException:
-            self._mark_failed()
-            raise
+        self._ensure_executable(action="execute bulk plan")
+        return self._run_sync_op(
+            lambda: self._bridge.execute_bulk(plan_or_statement, batches, _in_transaction=True)
+        )
 
     def commit(self) -> None:
         """Commits the transaction."""
-        self._ensure_no_open_stream()
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back instead of committing",
-                engine="duckdb",
-            )
-        if not self.is_active:
-            raise _transaction_error("Cannot commit inactive transaction", engine="duckdb")
-        try:
-            self._bridge.con.execute("COMMIT")
-            self._state = "COMMITTED"
-        except BaseException:
-            self._mark_failed()
-            raise
+        self._run_sync_commit(lambda: self._bridge.con.execute("COMMIT"))
 
     def rollback(self) -> None:
         """Rolls the transaction back, closing any open stream first."""
-        if self._state not in ("ACTIVE", "FAILED"):
-            raise _transaction_error("Cannot rollback inactive transaction", engine="duckdb")
-        stream = self._active_stream
-        self._active_stream = None
-        if stream is not None:
-            try:
-                stream.close()
-            except Exception:
-                pass
-        self._open_stream = False
-        try:
-            self._bridge.con.execute("ROLLBACK")
-            self._state = "ROLLED_BACK"
-        except BaseException:
-            self._mark_failed()
-            raise
+        self._run_sync_rollback(lambda: self._bridge.con.execute("ROLLBACK"))
 
     def savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise _transaction_error(self._savepoint_error_message, engine="duckdb")
+        self._prepare_savepoint(name)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise _transaction_error(self._savepoint_error_message, engine="duckdb")
+        self._prepare_rollback_to_savepoint(name)
 
     def release_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise _transaction_error(self._savepoint_error_message, engine="duckdb")
+        self._prepare_release_savepoint(name)
 
 
 class AsyncDuckDbBridge:
@@ -1931,27 +1857,13 @@ class AsyncDuckDbBridge:
         await asyncio.to_thread(self.sync_bridge.close)
 
 
-class AsyncDuckDbBridgeTransaction:
+class AsyncDuckDbBridgeTransaction(_AsyncWrappedTransactionBase):
     """Asynchronous wrapper around a synchronous DuckDB transaction."""
 
     def __init__(self, transaction: DuckDbBridgeTransaction) -> None:
         """Initializes the async transaction wrapper."""
-        self._sync = transaction
-
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state."""
-        return self._sync.state
-
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        return self._sync.is_active
-
-    @property
-    def supports_savepoints(self) -> bool:
-        """DuckDB has no savepoints."""
-        return False
+        super().__init__(transaction)
+        self._sync: DuckDbBridgeTransaction = transaction
 
     async def stream(
         self,
@@ -1969,22 +1881,16 @@ class AsyncDuckDbBridgeTransaction:
         Returns:
             An async wrapper over the transaction's DuckDB Arrow batch stream.
         """
-        try:
-            stream = await asyncio.to_thread(self._sync.stream, statement, parameters, fetch_size)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        stream = await self._await_sync(
+            asyncio.to_thread(self._sync.stream, statement, parameters, fetch_size)
+        )
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
     async def execute(
         self, statement: str, parameters: DuckDbParameters | None = None
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
-        try:
-            return await asyncio.to_thread(self._sync.execute, statement, parameters)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        return await self._await_sync(asyncio.to_thread(self._sync.execute, statement, parameters))
 
     @_mark_coroutine_function
     def execute_to_polars(
@@ -1997,12 +1903,9 @@ class AsyncDuckDbBridgeTransaction:
             pending_warnings: list[tuple[Any, ...]] = []
             try:
                 with defer_warnings_for_async() as pending_warnings:
-                    return await asyncio.to_thread(
-                        self._sync.execute_to_polars, statement, parameters
+                    return await self._await_sync(
+                        asyncio.to_thread(self._sync.execute_to_polars, statement, parameters)
                     )
-            except asyncio.CancelledError:
-                self._sync._mark_failed()
-                raise
             finally:
                 flush_deferred_warnings(pending_warnings, caller=caller)
 
@@ -2012,11 +1915,9 @@ class AsyncDuckDbBridgeTransaction:
         self, statement: str, parameters: DuckDbParameters | None = None
     ) -> Any:
         """Executes a statement and returns an Arrow table."""
-        try:
-            return await asyncio.to_thread(self._sync.execute_to_arrow, statement, parameters)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        return await self._await_sync(
+            asyncio.to_thread(self._sync.execute_to_arrow, statement, parameters)
+        )
 
     async def execute_bulk(
         self,
@@ -2024,39 +1925,29 @@ class AsyncDuckDbBridgeTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Executes a bulk plan inside the transaction."""
-        try:
-            return await asyncio.to_thread(self._sync.execute_bulk, plan_or_statement, batches)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        return await self._await_sync(
+            asyncio.to_thread(self._sync.execute_bulk, plan_or_statement, batches)
+        )
 
     async def commit(self) -> None:
         """Commits the transaction."""
-        try:
-            await asyncio.to_thread(self._sync.commit)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        await self._await_sync(asyncio.to_thread(self._sync.commit))
 
     async def rollback(self) -> None:
         """Rolls the transaction back."""
-        try:
-            await asyncio.to_thread(self._sync.rollback)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        await self._await_sync(asyncio.to_thread(self._sync.rollback))
 
     async def savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise _transaction_error(self._sync._savepoint_error_message, engine="duckdb")
+        self._sync.savepoint(name)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise _transaction_error(self._sync._savepoint_error_message, engine="duckdb")
+        self._sync.rollback_to_savepoint(name)
 
     async def release_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise _transaction_error(self._sync._savepoint_error_message, engine="duckdb")
+        self._sync.release_savepoint(name)
 
 
 def _duckdb_hashable_map_key(decoded_key: Any, raw_key: Any) -> Any:

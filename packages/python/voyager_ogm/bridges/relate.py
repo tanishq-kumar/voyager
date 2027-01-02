@@ -9,6 +9,10 @@ from typing import Any
 
 import polars as pl
 
+from voyager_ogm.bridges._transaction import (
+    _AsyncWrappedTransactionBase,
+    _SyncBridgeTransactionMixin,
+)
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BulkExecutionResult,
@@ -235,7 +239,7 @@ class RelateBridge:
             self.con.close()
 
 
-class RelateBridgeTransaction:
+class RelateBridgeTransaction(_SyncBridgeTransactionMixin):
     """Explicit Relate transaction driven by the connection's autocommit flag.
 
     Relate is DB-API based: setting ``autocommit = False`` groups statements
@@ -280,22 +284,19 @@ class RelateBridgeTransaction:
                     f"cannot begin a Relate transaction: {exc}",
                     engine="relate",
                 ) from exc
-        self._state = "ACTIVE"
+        super().__init__(supports_savepoints=False)
 
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state ('ACTIVE', 'FAILED', 'COMMITTED', 'ROLLED_BACK')."""
-        return self._state
+    def _engine_name(self) -> str:
+        """Returns the Relate engine identifier for error contexts."""
+        return "relate"
 
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        return self._state == "ACTIVE"
+    def _is_driver_alive(self) -> bool:
+        """Returns whether the Relate connection is still open."""
+        return getattr(self._bridge.con, "closed", False) is not True
 
-    @property
-    def supports_savepoints(self) -> bool:
-        """Relate has no savepoints."""
-        return False
+    def _restore_connection(self) -> None:
+        """Restores the Relate connection's original autocommit setting."""
+        self._restore_autocommit()
 
     @staticmethod
     def _transaction_open(conn: Any) -> bool:
@@ -337,33 +338,13 @@ class RelateBridgeTransaction:
             except Exception:
                 pass
 
-    def _mark_failed(self) -> None:
-        """Marks the transaction aborted after a statement/driver error."""
-        self._state = "FAILED"
-
-    def _ensure_executable(self) -> None:
-        """Rejects further statements once the transaction has failed."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine="relate",
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute query on inactive transaction",
-                engine="relate",
-            )
-
     def execute(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
         self._ensure_executable()
-        try:
-            return self._bridge.execute(statement, parameters)
-        except BaseException:
-            self._mark_failed()
-            raise
+        validate_pagination_parameters(statement, parameters, dialect="cypher")
+        return self._run_sync_op(lambda: self._bridge.execute(statement, parameters))
 
     def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
         """Executes a Cypher statement and returns a canonical Apache Arrow Table."""
@@ -374,11 +355,8 @@ class RelateBridgeTransaction:
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
         self._ensure_executable()
-        try:
-            return self._bridge.execute_to_polars(statement, parameters)
-        except BaseException:
-            self._mark_failed()
-            raise
+        validate_pagination_parameters(statement, parameters, dialect="cypher")
+        return self._run_sync_op(lambda: self._bridge.execute_to_polars(statement, parameters))
 
     def execute_bulk(
         self,
@@ -386,55 +364,28 @@ class RelateBridgeTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Executes a bulk plan inside the transaction."""
-        self._ensure_executable()
-        try:
-            return self._bridge.execute_bulk(plan_or_statement, batches)
-        except BaseException:
-            self._mark_failed()
-            raise
+        self._ensure_executable(action="execute bulk plan")
+        return self._run_sync_op(lambda: self._bridge.execute_bulk(plan_or_statement, batches))
 
     def commit(self) -> None:
         """Commits the transaction."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back instead of committing",
-                engine="relate",
-            )
-        if not self.is_active:
-            raise _transaction_error("Cannot commit inactive transaction", engine="relate")
-        try:
-            self._bridge.con.commit()
-            self._state = "COMMITTED"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            self._restore_autocommit()
+        self._run_sync_commit(self._bridge.con.commit)
 
     def rollback(self) -> None:
         """Rolls the transaction back."""
-        if self._state not in ("ACTIVE", "FAILED"):
-            raise _transaction_error("Cannot rollback inactive transaction", engine="relate")
-        try:
-            self._bridge.con.rollback()
-            self._state = "ROLLED_BACK"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            self._restore_autocommit()
+        self._run_sync_rollback(self._bridge.con.rollback)
 
     def savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise _transaction_error(self._savepoint_error_message, engine="relate")
+        self._prepare_savepoint(name)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise _transaction_error(self._savepoint_error_message, engine="relate")
+        self._prepare_rollback_to_savepoint(name)
 
     def release_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise _transaction_error(self._savepoint_error_message, engine="relate")
+        self._prepare_release_savepoint(name)
 
 
 class AsyncRelateBridge:
@@ -504,7 +455,7 @@ class AsyncRelateBridge:
         self.sync_bridge.close()
 
 
-class AsyncRelateBridgeTransaction:
+class AsyncRelateBridgeTransaction(_AsyncWrappedTransactionBase):
     """Asynchronous wrapper around a synchronous Relate transaction.
 
     Relate connections are thread-affine, so every call stays on the event-loop
@@ -513,55 +464,37 @@ class AsyncRelateBridgeTransaction:
 
     def __init__(self, transaction: RelateBridgeTransaction) -> None:
         """Initializes the async transaction wrapper."""
-        self._sync = transaction
+        super().__init__(transaction)
+        self._sync: RelateBridgeTransaction = transaction
 
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state."""
-        return self._sync.state
+    async def _run_cooperative(self, fn: Any, *, restore_on_cancel: bool = False) -> Any:
+        async def _call() -> Any:
+            await asyncio.sleep(0)
+            return fn()
 
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        return self._sync.is_active
-
-    @property
-    def supports_savepoints(self) -> bool:
-        """Relate has no savepoints."""
-        return False
+        return await self._await_sync(_call(), restore_on_cancel=restore_on_cancel)
 
     async def execute(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
-        await asyncio.sleep(0)
-        try:
-            return self._sync.execute(statement, parameters)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        return await self._run_cooperative(lambda: self._sync.execute(statement, parameters))
 
     async def execute_to_arrow(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> Any:
         """Executes a statement and returns a canonical Apache Arrow Table."""
-        await asyncio.sleep(0)
-        try:
-            return self._sync.execute_to_arrow(statement, parameters)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        return await self._run_cooperative(
+            lambda: self._sync.execute_to_arrow(statement, parameters)
+        )
 
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
-        await asyncio.sleep(0)
-        try:
-            return self._sync.execute_to_polars(statement, parameters)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        return await self._run_cooperative(
+            lambda: self._sync.execute_to_polars(statement, parameters)
+        )
 
     async def execute_bulk(
         self,
@@ -569,39 +502,26 @@ class AsyncRelateBridgeTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Executes a bulk plan inside the transaction."""
-        await asyncio.sleep(0)
-        try:
-            return self._sync.execute_bulk(plan_or_statement, batches)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        return await self._run_cooperative(
+            lambda: self._sync.execute_bulk(plan_or_statement, batches)
+        )
 
     async def commit(self) -> None:
         """Commits the transaction."""
-        await asyncio.sleep(0)
-        try:
-            self._sync.commit()
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        await self._run_cooperative(self._sync.commit, restore_on_cancel=True)
 
     async def rollback(self) -> None:
         """Rolls the transaction back."""
-        await asyncio.sleep(0)
-        try:
-            self._sync.rollback()
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        await self._run_cooperative(self._sync.rollback, restore_on_cancel=True)
 
     async def savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise _transaction_error(self._sync._savepoint_error_message, engine="relate")
+        self._sync.savepoint(name)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise _transaction_error(self._sync._savepoint_error_message, engine="relate")
+        self._sync.rollback_to_savepoint(name)
 
     async def release_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise _transaction_error(self._sync._savepoint_error_message, engine="relate")
+        self._sync.release_savepoint(name)

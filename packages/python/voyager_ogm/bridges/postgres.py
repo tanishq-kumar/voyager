@@ -23,6 +23,10 @@ from voyager_ogm._voyager_rs import (
 )
 from voyager_ogm.agtype import decode_agtype
 from voyager_ogm.bridges._governance import enforce_postgres_read_only
+from voyager_ogm.bridges._transaction import (
+    _AsyncWrappedTransactionBase,
+    _SyncBridgeTransactionMixin,
+)
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BridgeStreamChunk,
@@ -34,7 +38,6 @@ from voyager_ogm.bridges.base import (
     QuerySummary,
     ServerInfo,
     SyncBridgeStreamAsAsync,
-    _validate_savepoint_name,
     apply_bridge_options,
     validate_call_options,
     validate_graph_name,
@@ -1627,7 +1630,7 @@ class PostgresBridge:
             self.conn.close()
 
 
-class PostgresBridgeTransaction:
+class PostgresBridgeTransaction(_SyncBridgeTransactionMixin):
     """Explicit PostgreSQL / Apache AGE transaction holding one connection."""
 
     def __init__(self, bridge: PostgresBridge, *, default_timeout: float | None = None) -> None:
@@ -1652,32 +1655,7 @@ class PostgresBridgeTransaction:
         except Exception:
             self._restore_autocommit()
             raise
-        self._state = "ACTIVE"
-        self._open_stream = False
-        self._active_stream: Any = None
-
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state ('ACTIVE', 'FAILED', 'COMMITTED', 'ROLLED_BACK')."""
-        return self._state
-
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        if self._state != "ACTIVE":
-            return False
-        conn = self._bridge.conn
-        if _pg_connection_closed(conn):
-            return False
-        status = _pg_transaction_status(conn)
-        if status is None:
-            return True
-        return status in ("INTRANS", "ACTIVE")
-
-    @property
-    def supports_savepoints(self) -> bool:
-        """PostgreSQL/AGE supports real savepoints."""
-        return True
+        super().__init__(supports_savepoints=True)
 
     def ensure_pgq_support(self) -> None:
         """Ensures the PostgreSQL server supports SQL/PGQ (cached on the bridge/connection)."""
@@ -1689,35 +1667,24 @@ class PostgresBridgeTransaction:
             return False
         return self._bridge.cancel()
 
-    def _mark_failed(self) -> None:
-        """Marks the transaction aborted after a statement/driver error."""
-        self._state = "FAILED"
-
     def _engine_name(self) -> str:
         """Returns `'age'` for Apache AGE bridges and `'postgres'` otherwise."""
         dialect = (getattr(self._bridge, "dialect", None) or "").lower()
         return "age" if dialect in ("age", "apache_age", "postgres_age") else "postgres"
 
-    def _ensure_executable(self) -> None:
-        """Rejects further statements once the transaction has failed."""
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back before executing more statements",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot execute query on inactive transaction",
-                engine=self._engine_name(),
-            )
+    def _is_driver_alive(self) -> bool:
+        """Returns whether the psycopg connection is open and in a valid transaction."""
+        conn = self._bridge.conn
+        if _pg_connection_closed(conn):
+            return False
+        status = _pg_transaction_status(conn)
+        if status is None:
+            return True
+        return status in ("INTRANS", "ACTIVE")
 
-    def _ensure_no_open_stream(self) -> None:
-        """Fails fast when a stream is open on this transaction's connection."""
-        if self._open_stream:
-            raise _transaction_error(
-                "an active stream is open on this transaction; close or exhaust it first",
-                engine=self._engine_name(),
-            )
+    def _restore_connection(self) -> None:
+        """Restores the connection's original autocommit mode."""
+        self._restore_autocommit()
 
     def stream(
         self,
@@ -1732,7 +1699,6 @@ class PostgresBridgeTransaction:
     ) -> GeneratorBridgeStream:
         """Opens a server-side portal-like named cursor inside this transaction."""
         self._ensure_executable()
-        self._ensure_no_open_stream()
         to = self._bridge._validate_pg_options(
             database=database,
             timeout=timeout if timeout is not None else self._default_timeout,
@@ -1740,9 +1706,10 @@ class PostgresBridgeTransaction:
             bookmarks=bookmarks,
             in_transaction=True,
         )
+        validate_pagination_parameters(statement, parameters, dialect=self._bridge.dialect)
         fetch_size = max(1, int(fetch_size))
-        try:
-            stream = self._bridge._open_cursor_stream(
+        stream = self._run_sync_op(
+            lambda: self._bridge._open_cursor_stream(
                 self._bridge.conn,
                 statement,
                 parameters or {},
@@ -1750,17 +1717,9 @@ class PostgresBridgeTransaction:
                 on_close=self._clear_open_stream,
                 timeout=to,
             )
-        except BaseException:
-            self._mark_failed()
-            raise
-        self._open_stream = True
-        self._active_stream = stream
+        )
+        self._track_open_stream(stream)
         return stream
-
-    def _clear_open_stream(self) -> None:
-        """Clears the open-stream fail-fast flag."""
-        self._open_stream = False
-        self._active_stream = None
 
     def _restore_autocommit(self) -> None:
         """Restores the connection's original autocommit mode."""
@@ -1779,6 +1738,29 @@ class PostgresBridgeTransaction:
                 cur.execute(statement, parameters or None)
             return getattr(cur, "statusmessage", None)
 
+    def _prepare_statement_call(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: Mapping[str, Any] | None,
+        bookmarks: Sequence[str] | None,
+    ) -> float | None:
+        """Validates options, pagination, and read-only policy before execution."""
+        self._ensure_executable()
+        to = self._bridge._validate_pg_options(
+            database=database,
+            timeout=timeout if timeout is not None else self._default_timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            in_transaction=True,
+        )
+        validate_pagination_parameters(statement, parameters, dialect=self._bridge.dialect)
+        self._bridge._enforce_read_only(statement)
+        return to
+
     def execute(
         self,
         statement: str,
@@ -1790,23 +1772,21 @@ class PostgresBridgeTransaction:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
-        self._ensure_executable()
-        self._ensure_no_open_stream()
-        to = self._bridge._validate_pg_options(
+        to = self._prepare_statement_call(
+            statement,
+            parameters,
             database=database,
-            timeout=timeout if timeout is not None else self._default_timeout,
+            timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
-            in_transaction=True,
         )
-        self._bridge._enforce_read_only(statement)
-        stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
-        try:
+
+        def _run() -> list[dict[str, Any]]:
+            stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
             with self._bridge.conn.cursor() as cur:
                 return self._bridge._execute_cursor(cur, stmt, params, timeout=to)
-        except BaseException:
-            self._mark_failed()
-            raise
+
+        return self._run_sync_op(_run)
 
     def execute_to_arrow(
         self,
@@ -1819,23 +1799,21 @@ class PostgresBridgeTransaction:
         bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Executes a statement and returns a canonical Apache Arrow Table."""
-        self._ensure_executable()
-        self._ensure_no_open_stream()
-        to = self._bridge._validate_pg_options(
+        to = self._prepare_statement_call(
+            statement,
+            parameters,
             database=database,
-            timeout=timeout if timeout is not None else self._default_timeout,
+            timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
-            in_transaction=True,
         )
-        self._bridge._enforce_read_only(statement)
-        stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
-        try:
+
+        def _run() -> Any:
+            stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
             with self._bridge.conn.cursor() as cur:
                 return self._bridge._execute_cursor_arrow(cur, stmt, params, timeout=to)
-        except BaseException:
-            self._mark_failed()
-            raise
+
+        return self._run_sync_op(_run)
 
     def execute_to_polars(
         self,
@@ -1865,14 +1843,13 @@ class PostgresBridgeTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Executes a bulk plan inside the transaction."""
-        self._ensure_executable()
-        self._ensure_no_open_stream()
+        self._ensure_executable(action="execute bulk plan")
         start_time = time.perf_counter()
-        statement = ""
-        total_records = 0
-        total_batches = 0
 
-        try:
+        def _run() -> BulkExecutionResult:
+            statement = ""
+            total_records = 0
+            total_batches = 0
             with self._bridge._cancel_operation(None) as token, self._bridge.conn.cursor() as cur:
                 if isinstance(plan_or_statement, str):
                     statement = plan_or_statement
@@ -1899,111 +1876,56 @@ class PostgresBridgeTransaction:
                                 _execute_read_only_statement(self._bridge.conn, cur, stmt, params)
                             else:
                                 cur.execute(stmt, params or None)
-        except BaseException:
-            self._mark_failed()
-            raise
+            return BulkExecutionResult(
+                total_batches=total_batches,
+                total_records=total_records,
+                duration_seconds=time.perf_counter() - start_time,
+                statement=statement,
+            )
 
-        return BulkExecutionResult(
-            total_batches=total_batches,
-            total_records=total_records,
-            duration_seconds=time.perf_counter() - start_time,
-            statement=statement,
-        )
+        return self._run_sync_op(_run)
+
+    def _commit_driver(self) -> None:
+        """Checks PostgreSQL transaction status and commits on the connection."""
+        status = _pg_transaction_status(self._bridge.conn)
+        if status == "INERROR":
+            raise _transaction_error(
+                "transaction is aborted; PostgreSQL is in a failed state",
+                engine=self._engine_name(),
+            )
+        tag = self._execute_sql("COMMIT")
+        if tag is not None and tag.upper().startswith("ROLLBACK"):
+            raise _transaction_error(
+                "transaction is aborted; PostgreSQL converted COMMIT into ROLLBACK",
+                engine=self._engine_name(),
+            )
 
     def commit(self) -> None:
         """Commits the transaction."""
-        self._ensure_no_open_stream()
-        if self._state == "FAILED":
-            raise _transaction_error(
-                "transaction is aborted; roll back instead of committing",
-                engine=self._engine_name(),
-            )
-        if not self.is_active:
-            raise _transaction_error(
-                "Cannot commit inactive transaction",
-                engine=self._engine_name(),
-            )
-        try:
-            status = _pg_transaction_status(self._bridge.conn)
-            if status == "INERROR":
-                raise _transaction_error(
-                    "transaction is aborted; PostgreSQL is in a failed state",
-                    engine=self._engine_name(),
-                )
-            tag = self._execute_sql("COMMIT")
-            if tag is not None and tag.upper().startswith("ROLLBACK"):
-                raise _transaction_error(
-                    "transaction is aborted; PostgreSQL converted COMMIT into ROLLBACK",
-                    engine=self._engine_name(),
-                )
-            self._state = "COMMITTED"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            self._restore_autocommit()
+        self._run_sync_commit(self._commit_driver)
 
     def rollback(self) -> None:
         """Rolls the transaction back, closing any open stream first."""
-        if self._state not in ("ACTIVE", "FAILED"):
-            raise _transaction_error(
-                "Cannot rollback inactive transaction",
-                engine=self._engine_name(),
-            )
-        stream = self._active_stream
-        self._active_stream = None
-        if stream is not None:
-            try:
-                stream.close()
-            except Exception:
-                pass
-        self._open_stream = False
-        try:
-            self._execute_sql("ROLLBACK")
-            self._state = "ROLLED_BACK"
-        except BaseException:
-            self._mark_failed()
-            raise
-        finally:
-            self._restore_autocommit()
+        self._run_sync_rollback(lambda: self._execute_sql("ROLLBACK"))
 
     def savepoint(self, name: str) -> None:
         """Creates a real SAVEPOINT, marking the transaction FAILED on error."""
-        self._ensure_executable()
-        self._ensure_no_open_stream()
-        name = _validate_savepoint_name(name)
-        try:
-            self._execute_sql(f"SAVEPOINT {name}")
-        except BaseException:
-            self._mark_failed()
-            raise
+        name = self._prepare_savepoint(name)
+        self._run_sync_op(lambda: self._execute_sql(f"SAVEPOINT {name}"))
+        self._record_savepoint(name)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Rolls back to a real SAVEPOINT, restoring ACTIVE state on success."""
-        if self._state not in ("ACTIVE", "FAILED"):
-            raise _transaction_error(
-                "Cannot rollback to savepoint on inactive transaction",
-                engine=self._engine_name(),
-            )
-        self._ensure_no_open_stream()
-        name = _validate_savepoint_name(name)
-        try:
-            self._execute_sql(f"ROLLBACK TO SAVEPOINT {name}")
-            self._state = "ACTIVE"
-        except BaseException:
-            self._mark_failed()
-            raise
+        name = self._prepare_rollback_to_savepoint(name)
+        self._run_sync_op(lambda: self._execute_sql(f"ROLLBACK TO SAVEPOINT {name}"))
+        self._mark_active()
+        self._pop_savepoint_rollback(name, allow_missing=True)
 
     def release_savepoint(self, name: str) -> None:
         """Releases a real SAVEPOINT, marking the transaction FAILED on error."""
-        self._ensure_executable()
-        self._ensure_no_open_stream()
-        name = _validate_savepoint_name(name)
-        try:
-            self._execute_sql(f"RELEASE SAVEPOINT {name}")
-        except BaseException:
-            self._mark_failed()
-            raise
+        name = self._prepare_release_savepoint(name)
+        self._run_sync_op(lambda: self._execute_sql(f"RELEASE SAVEPOINT {name}"))
+        self._pop_savepoint_release(name, allow_missing=True)
 
 
 class AsyncPostgresBridge:
@@ -2224,27 +2146,13 @@ class AsyncPostgresBridge:
         return self.sync_bridge.cancel()
 
 
-class AsyncPostgresBridgeTransaction:
+class AsyncPostgresBridgeTransaction(_AsyncWrappedTransactionBase):
     """Asynchronous wrapper around a synchronous PostgreSQL/AGE transaction."""
 
     def __init__(self, transaction: PostgresBridgeTransaction) -> None:
         """Initializes the async transaction wrapper."""
-        self._sync = transaction
-
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state."""
-        return self._sync.state
-
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        return self._sync.is_active
-
-    @property
-    def supports_savepoints(self) -> bool:
-        """PostgreSQL/AGE supports real savepoints."""
-        return True
+        super().__init__(transaction)
+        self._sync: PostgresBridgeTransaction = transaction
 
     async def ensure_pgq_support(self) -> None:
         """Asynchronously ensures the PostgreSQL server supports SQL/PGQ (cached)."""
@@ -2265,8 +2173,8 @@ class AsyncPostgresBridgeTransaction:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
-        try:
-            return await _run_pg_async_cancelable(
+        return await self._await_sync(
+            _run_pg_async_cancelable(
                 lambda: self._sync.execute(
                     statement,
                     parameters,
@@ -2277,9 +2185,7 @@ class AsyncPostgresBridgeTransaction:
                 ),
                 self._sync._bridge,
             )
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        )
 
     async def stream(
         self,
@@ -2306,8 +2212,8 @@ class AsyncPostgresBridgeTransaction:
         Returns:
             An async wrapper over the transaction's server-side stream.
         """
-        try:
-            stream = await _run_pg_async_cancelable(
+        stream = await self._await_sync(
+            _run_pg_async_cancelable(
                 lambda: self._sync.stream(
                     statement,
                     parameters,
@@ -2319,9 +2225,7 @@ class AsyncPostgresBridgeTransaction:
                 ),
                 self._sync._bridge,
             )
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        )
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
     async def execute_to_arrow(
@@ -2335,8 +2239,8 @@ class AsyncPostgresBridgeTransaction:
         bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Executes a statement and returns a canonical Apache Arrow Table."""
-        try:
-            return await _run_pg_async_cancelable(
+        return await self._await_sync(
+            _run_pg_async_cancelable(
                 lambda: self._sync.execute_to_arrow(
                     statement,
                     parameters,
@@ -2347,9 +2251,7 @@ class AsyncPostgresBridgeTransaction:
                 ),
                 self._sync._bridge,
             )
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        )
 
     async def execute_to_polars(
         self,
@@ -2362,8 +2264,8 @@ class AsyncPostgresBridgeTransaction:
         bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
-        try:
-            return await _run_pg_async_cancelable(
+        return await self._await_sync(
+            _run_pg_async_cancelable(
                 lambda: self._sync.execute_to_polars(
                     statement,
                     parameters,
@@ -2374,9 +2276,7 @@ class AsyncPostgresBridgeTransaction:
                 ),
                 self._sync._bridge,
             )
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        )
 
     async def execute_bulk(
         self,
@@ -2384,38 +2284,28 @@ class AsyncPostgresBridgeTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Executes a bulk plan inside the transaction."""
-        try:
-            return await _run_pg_async_cancelable(
+        return await self._await_sync(
+            _run_pg_async_cancelable(
                 lambda: self._sync.execute_bulk(plan_or_statement, batches), self._sync._bridge
             )
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        )
 
     async def commit(self) -> None:
         """Commits the transaction."""
-        try:
-            await asyncio.to_thread(self._sync.commit)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        await self._await_sync(asyncio.to_thread(self._sync.commit))
 
     async def rollback(self) -> None:
         """Rolls the transaction back."""
-        try:
-            await asyncio.to_thread(self._sync.rollback)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        await self._await_sync(asyncio.to_thread(self._sync.rollback))
 
     async def savepoint(self, name: str) -> None:
         """Creates a real SAVEPOINT."""
-        await asyncio.to_thread(self._sync.savepoint, name)
+        await self._await_sync(asyncio.to_thread(self._sync.savepoint, name))
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Rolls back to a real SAVEPOINT."""
-        await asyncio.to_thread(self._sync.rollback_to_savepoint, name)
+        await self._await_sync(asyncio.to_thread(self._sync.rollback_to_savepoint, name))
 
     async def release_savepoint(self, name: str) -> None:
         """Releases a real SAVEPOINT."""
-        await asyncio.to_thread(self._sync.release_savepoint, name)
+        await self._await_sync(asyncio.to_thread(self._sync.release_savepoint, name))

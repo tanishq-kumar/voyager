@@ -8,6 +8,10 @@ from typing import Any
 
 import polars as pl
 
+from voyager_ogm.bridges._transaction import (
+    _AsyncWrappedTransactionBase,
+    _SyncBridgeTransactionMixin,
+)
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BufferedBridgeStream,
@@ -15,16 +19,14 @@ from voyager_ogm.bridges.base import (
     ServerInfo,
     SyncBridgeStreamAsAsync,
     _infer_record_columns,
-    _validate_savepoint_name,
     validate_graph_name,
 )
 from voyager_ogm.codecs import records_to_arrow, records_to_polars
-from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import unwrap_spatial_param
 
 
-class MockTransaction:
+class MockTransaction(_SyncBridgeTransactionMixin):
     """In-memory stand-in for a database transaction on MockBridge."""
 
     def __init__(self, bridge: MockBridge) -> None:
@@ -33,36 +35,12 @@ class MockTransaction:
         Args:
             bridge: Parent MockBridge that records executed statements.
         """
+        super().__init__(supports_savepoints=True)
         self._bridge = bridge
-        self._state = "ACTIVE"
-        self._savepoints: dict[str, int] = {}
-        self._open_stream = False
 
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state ('ACTIVE', 'FAILED', 'COMMITTED', 'ROLLED_BACK')."""
-        return self._state
-
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the mock transaction accepts statements."""
-        return self._state == "ACTIVE"
-
-    @property
-    def supports_savepoints(self) -> bool:
-        """Mock transactions support in-memory savepoints."""
-        return True
-
-    def _ensure_no_open_stream(self) -> None:
-        """Fails fast when a stream is open on this mock transaction."""
-        if self._open_stream:
-            raise _transaction_error(
-                "an active stream is open on this transaction; close or exhaust it first"
-            )
-
-    def _clear_open_stream(self) -> None:
-        """Clears the open-stream fail-fast flag."""
-        self._open_stream = False
+    def _engine_name(self) -> str:
+        """Returns the mock engine identifier for error contexts."""
+        return "mock"
 
     def stream(
         self,
@@ -80,42 +58,35 @@ class MockTransaction:
         Returns:
             A buffered stream over the mock rows.
         """
-        if not self.is_active:
-            raise _transaction_error("Cannot execute query on inactive transaction")
-        self._ensure_no_open_stream()
-        records = self._bridge.execute(statement, parameters)
-        self._open_stream = True
-        return BufferedBridgeStream.from_records(
+        self._ensure_executable()
+        records = self._run_sync_op(lambda: self._bridge.execute(statement, parameters))
+        stream = BufferedBridgeStream.from_records(
             records,
             fetch_size,
             close_callback=self._clear_open_stream,
             gc_callback=self._clear_open_stream,
         )
+        self._track_open_stream(stream)
+        return stream
 
     def execute(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
         """Executes a statement through the mock bridge."""
-        if not self.is_active:
-            raise _transaction_error("Cannot execute query on inactive transaction")
-        self._ensure_no_open_stream()
-        return self._bridge.execute(statement, parameters)
+        self._ensure_executable()
+        return self._run_sync_op(lambda: self._bridge.execute(statement, parameters))
 
     def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
         """Executes a statement through the mock bridge and returns an Arrow Table."""
-        if not self.is_active:
-            raise _transaction_error("Cannot execute query on inactive transaction")
-        self._ensure_no_open_stream()
-        return self._bridge.execute_to_arrow(statement, parameters)
+        self._ensure_executable()
+        return self._run_sync_op(lambda: self._bridge.execute_to_arrow(statement, parameters))
 
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
         """Executes a statement through the mock bridge and returns a DataFrame."""
-        if not self.is_active:
-            raise _transaction_error("Cannot execute query on inactive transaction")
-        self._ensure_no_open_stream()
-        return self._bridge.execute_to_polars(statement, parameters)
+        self._ensure_executable()
+        return self._run_sync_op(lambda: self._bridge.execute_to_polars(statement, parameters))
 
     def execute_bulk(
         self,
@@ -123,50 +94,33 @@ class MockTransaction:
         batches: Sequence[dict[str, Any]] | None = None,
     ) -> BulkExecutionResult:
         """Executes a bulk plan through the mock bridge."""
-        if not self.is_active:
-            raise _transaction_error("Cannot execute bulk plan on inactive transaction")
-        self._ensure_no_open_stream()
-        return self._bridge.execute_bulk(plan_or_statement, batches)
+        self._ensure_executable(action="execute bulk plan")
+        return self._run_sync_op(lambda: self._bridge.execute_bulk(plan_or_statement, batches))
 
     def commit(self) -> None:
         """Marks the mock transaction committed."""
-        self._ensure_no_open_stream()
-        if not self.is_active:
-            raise _transaction_error("Cannot commit inactive transaction")
-        self._state = "COMMITTED"
-        self._savepoints.clear()
+        self._run_sync_commit(lambda: None)
 
     def rollback(self) -> None:
         """Marks the mock transaction rolled back."""
-        if not self.is_active:
-            raise _transaction_error("Cannot rollback inactive transaction")
-        self._state = "ROLLED_BACK"
-        self._savepoints.clear()
+        self._run_sync_rollback(lambda: None)
 
     def savepoint(self, name: str) -> None:
         """Creates an in-memory savepoint and records the query log length."""
-        if not self.is_active:
-            raise _transaction_error("Cannot create savepoint on inactive transaction")
-        _validate_savepoint_name(name)
-        if name in self._savepoints:
-            raise _transaction_error(f"Savepoint {name!r} already exists")
-        self._savepoints[name] = len(self._bridge.executed_queries)
+        name = self._prepare_savepoint(name)
+        self._record_savepoint(name, len(self._bridge.executed_queries))
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Rolls the mock query log back to a savepoint."""
-        if not self.is_active:
-            raise _transaction_error("Cannot rollback savepoint on inactive transaction")
-        if name not in self._savepoints:
-            raise _transaction_error(f"Savepoint {name!r} does not exist")
-        del self._bridge.executed_queries[self._savepoints[name] :]
+        name = self._prepare_rollback_to_savepoint(name)
+        marker = self._pop_savepoint_rollback(name)
+        del self._bridge.executed_queries[marker:]
+        self._mark_active()
 
     def release_savepoint(self, name: str) -> None:
         """Releases an in-memory savepoint."""
-        if not self.is_active:
-            raise _transaction_error("Cannot release savepoint on inactive transaction")
-        if name not in self._savepoints:
-            raise _transaction_error(f"Savepoint {name!r} does not exist")
-        self._savepoints.pop(name, None)
+        name = self._prepare_release_savepoint(name)
+        self._pop_savepoint_release(name)
 
 
 class MockBridge:
@@ -349,27 +303,24 @@ class MockBridge:
         pass
 
 
-class AsyncMockTransaction:
+class AsyncMockTransaction(_AsyncWrappedTransactionBase):
     """Asynchronous in-memory stand-in for a database transaction."""
 
     def __init__(self, transaction: MockTransaction) -> None:
         """Initializes the async wrapper around a sync mock transaction."""
-        self._sync = transaction
+        super().__init__(transaction)
+        self._sync: MockTransaction = transaction
 
-    @property
-    def state(self) -> str:
-        """Returns the lifecycle state."""
-        return self._sync.state
-
-    @property
-    def is_active(self) -> bool:
-        """Returns whether the transaction accepts statements."""
-        return self._sync.is_active
-
-    @property
-    def supports_savepoints(self) -> bool:
-        """Mock transactions support in-memory savepoints."""
-        return True
+    async def stream(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        fetch_size: int = 1_000,
+    ) -> SyncBridgeStreamAsAsync:
+        """Slices the next canned mock result into asynchronous batches."""
+        return SyncBridgeStreamAsAsync(
+            self._sync.stream(statement, parameters, fetch_size), offload=False
+        )
 
     async def execute(
         self, statement: str, parameters: dict[str, Any] | None = None
